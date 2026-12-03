@@ -25,7 +25,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
-  CARGO_INCREMENTAL: '1'
+  # sccache rejects rustc while this is 1, and 1.88 incremental ICEs on the restored cache.
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   setup:

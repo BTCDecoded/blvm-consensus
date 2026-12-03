@@ -6245,10 +6245,6 @@ fn parse_one_data_push(script: &[u8], i: usize) -> Option<(usize, usize, usize)>
     } else {
         return None;
     };
-    // Consensus push limit. A larger element is not a successful parse.
-    if data_end - data_start > crate::constants::MAX_SCRIPT_ELEMENT_SIZE {
-        return None;
-    }
     Some((advance, data_start, data_end))
 }
 
@@ -6322,7 +6318,7 @@ impl AsRef<[u8]> for BorrowedPush<'_> {
 
 /// Push-only script as borrowed values. `OP_0` is an empty slice. `OP_RESERVED` is not a push.
 fn parse_borrowed_pushes(script_sig: &[u8]) -> Option<Vec<BorrowedPush<'_>>> {
-    use crate::constants::{MAX_SCRIPT_SIZE, MAX_STACK_SIZE};
+    use crate::constants::{MAX_SCRIPT_ELEMENT_SIZE, MAX_SCRIPT_SIZE, MAX_STACK_SIZE};
     if script_sig.len() > MAX_SCRIPT_SIZE {
         return None;
     }
@@ -6352,6 +6348,9 @@ fn parse_borrowed_pushes(script_sig: &[u8]) -> Option<Vec<BorrowedPush<'_>>> {
             continue;
         }
         let (advance, data_start, data_end) = parse_one_data_push(script_sig, i)?;
+        if data_end - data_start > MAX_SCRIPT_ELEMENT_SIZE {
+            return None;
+        }
         out.push(BorrowedPush::Borrowed(&script_sig[data_start..data_end]));
         if out.len() > MAX_STACK_SIZE {
             return None;
@@ -6463,10 +6462,11 @@ mod push_limit_tests {
     }
 
     #[test]
-    fn pushdata2_of_521_is_rejected() {
+    fn pushdata2_of_521_stays_push_only_and_leaves_the_fast_path() {
         let mut script = vec![0x4d, 0x09, 0x02];
         script.extend(std::iter::repeat(0u8).take(521));
-        assert!(!p2sh_push_only_check(&script));
+        assert!(p2sh_push_only_check(&script));
+        assert!(parse_borrowed_pushes(&script).is_none());
     }
 
     #[test]
