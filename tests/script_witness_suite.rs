@@ -8,7 +8,7 @@ use blvm_consensus::opcodes::{
     OP_0, OP_1, OP_1NEGATE, OP_2, OP_DROP, OP_ENDIF, OP_IF, OP_RESERVED, PUSH_20_BYTES,
     PUSH_32_BYTES,
 };
-use blvm_consensus::script::flags::SCRIPT_VERIFY_WITNESS;
+use blvm_consensus::script::flags::{SCRIPT_VERIFY_TAPROOT, SCRIPT_VERIFY_WITNESS};
 use blvm_consensus::script::{SigVersion, verify_script_with_context};
 use blvm_consensus::types::Network;
 use blvm_consensus::{
@@ -485,7 +485,7 @@ fn test_v1_program_before_taproot_ignores_witness() {
             &tx.inputs[0].script_sig,
             &script_pubkey,
             Some(&witness),
-            SCRIPT_VERIFY_WITNESS,
+            SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT,
             &tx,
             0,
             &prevouts,

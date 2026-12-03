@@ -1239,8 +1239,7 @@ pub fn try_verify_p2pkh_fast_path(
     let is_valid: Result<bool> = {
         let der_sig = &signature_bytes[..signature_bytes.len() - 1];
         if flags & 0x04 != 0
-            && !crate::bip_validation::check_bip66_network(signature_bytes, height, network)
-                .unwrap_or(false)
+            && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false)
         {
             Ok(false)
         } else if flags & 0x02 != 0 {
@@ -1409,10 +1408,7 @@ pub fn verify_p2pkh_inline_parsed(
     let strict_der = flags & 0x04 != 0;
     let enforce_low_s = flags & 0x08 != 0;
 
-    if strict_der
-        && !crate::bip_validation::check_bip66_network(signature_bytes, height, network)
-            .unwrap_or(false)
-    {
+    if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
         return Ok(false);
     }
 
@@ -1511,10 +1507,7 @@ pub fn verify_p2pk_inline(
     let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
     let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
 
-    if strict_der
-        && !crate::bip_validation::check_bip66_network(signature_bytes, height, network)
-            .unwrap_or(false)
-    {
+    if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
         return Ok(false);
     }
 
@@ -1587,6 +1580,9 @@ fn try_verify_p2sh_multisig_fast_path(
 ) -> Option<Result<bool>> {
     let _ = prevout_script_pubkeys;
     // P2SH scriptPubKey: OP_HASH160 PUSH_20 <20> OP_EQUAL
+    if (flags & flags::SCRIPT_VERIFY_P2SH) == 0 {
+        return None;
+    }
     if script_pubkey.len() != 23
         || script_pubkey[0] != OP_HASH160
         || script_pubkey[1] != PUSH_20_BYTES
@@ -1984,10 +1980,7 @@ fn verify_p2sh_p2pkh_redeem(
     let der_sig = &signature_bytes[..signature_bytes.len() - 1];
     let strict_der = flags & 0x04 != 0;
     let enforce_low_s = flags & 0x08 != 0;
-    if strict_der
-        && !crate::bip_validation::check_bip66_network(signature_bytes, height, network)
-            .unwrap_or(false)
-    {
+    if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
         return Ok(false);
     }
     crate::script::signature::reject_strictenc(
@@ -2343,10 +2336,7 @@ fn finish_p2wpkh_ecdsa(
     let enforce_low_s = flags & 0x08 != 0;
     let sighash_byte = signature_bytes[signature_bytes.len() - 1];
 
-    if strict_der
-        && !crate::bip_validation::check_bip66_network(signature_bytes, height, network)
-            .unwrap_or(false)
-    {
+    if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
         return Ok(false);
     }
 
@@ -2690,10 +2680,7 @@ fn try_collect_witness_ecdsa(
     let der_sig = &signature_bytes[..signature_bytes.len() - 1];
     let strict_der = flags & 0x04 != 0;
     let enforce_low_s = flags & 0x08 != 0;
-    if strict_der
-        && !crate::bip_validation::check_bip66_network(signature_bytes, height, network)
-            .unwrap_or(false)
-    {
+    if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
         return Some(Ok(false));
     }
     if let Err(err) = crate::script::signature::reject_strictenc(
@@ -3168,6 +3155,13 @@ pub(crate) fn try_verify_p2wsh_fast_path(
     Some(result)
 }
 
+/// Witness and Taproot bits together. Height is a separate gate: the connect
+/// mask sets `SCRIPT_VERIFY_TAPROOT` from genesis.
+pub(crate) fn taproot_script_flags(flags: u32) -> bool {
+    let need = flags::SCRIPT_VERIFY_WITNESS | flags::SCRIPT_VERIFY_TAPROOT;
+    flags & need == need
+}
+
 /// P2TR script-path tapscript P2PK fast path. Tapscript PUSH_32_BYTES <32-byte-pubkey> OP_CHECKSIG, witness [sig, script, control_block].
 #[cfg(feature = "production")]
 #[allow(clippy::too_many_arguments)]
@@ -3175,7 +3169,7 @@ fn try_verify_p2tr_scriptpath_p2pk_fast_path(
     script_sig: &ByteString,
     script_pubkey: &[u8],
     witness: &crate::witness::Witness,
-    _flags: u32,
+    flags: u32,
     tx: &Transaction,
     input_index: usize,
     prevout_values: &[i64],
@@ -3187,7 +3181,7 @@ fn try_verify_p2tr_scriptpath_p2pk_fast_path(
     use crate::activation::taproot_active_at_height;
     use crate::taproot::parse_taproot_script_path_witness;
 
-    if !taproot_active_at_height(block_height, network) {
+    if !taproot_script_flags(flags) || !taproot_active_at_height(block_height, network) {
         return None;
     }
     if script_pubkey.len() != 34 || script_pubkey[0] != OP_1 || script_pubkey[1] != PUSH_32_BYTES {
@@ -3304,7 +3298,7 @@ fn try_verify_p2tr_keypath_fast_path(
     script_sig: &ByteString,
     script_pubkey: &[u8],
     witness: &crate::witness::Witness,
-    _flags: u32,
+    flags: u32,
     tx: &Transaction,
     input_index: usize,
     prevout_values: &[i64],
@@ -3314,7 +3308,7 @@ fn try_verify_p2tr_keypath_fast_path(
     schnorr_collector: Option<&crate::bip348::SchnorrSignatureCollector>,
 ) -> Option<Result<bool>> {
     use crate::activation::taproot_active_at_height;
-    if !taproot_active_at_height(block_height, network) {
+    if !taproot_script_flags(flags) || !taproot_active_at_height(block_height, network) {
         return None;
     }
     // P2TR: 34 bytes = OP_1 PUSH_32_BYTES <32-byte output key>
@@ -3754,7 +3748,11 @@ pub fn verify_script_with_context_full(
         let run_fast_paths = !fast_paths_disabled();
         #[cfg(not(feature = "production"))]
         let run_fast_paths = true;
-        if run_fast_paths {
+        // A non-empty witness is not a P2SH-multisig spend. The check below
+        // this block rejects it; this fast path must not return first.
+        let witness_blocks_legacy = (flags & flags::SCRIPT_VERIFY_WITNESS) != 0
+            && witness.is_some_and(|w| !crate::witness::witness_stack_is_null(w));
+        if run_fast_paths && !witness_blocks_legacy {
             if let Some(result) = try_verify_p2sh_multisig_fast_path(
                 script_sig,
                 script_pubkey,
@@ -3862,13 +3860,20 @@ pub fn verify_script_with_context_full(
     // The byte check comes first so a non-matching output skips the activation lookup.
     use crate::activation::taproot_active_at_height;
     use crate::script::flags::{
-        SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, SCRIPT_VERIFY_WITNESS,
+        SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, SCRIPT_VERIFY_TAPROOT,
+        SCRIPT_VERIFY_WITNESS,
     };
     let witness_flag = flags & SCRIPT_VERIFY_WITNESS != 0;
+    let taproot_flag = flags & SCRIPT_VERIFY_TAPROOT != 0;
     let v1_32 =
         script_pubkey.len() == 34 && script_pubkey[0] == OP_1 && script_pubkey[1] == PUSH_32_BYTES;
-    let is_taproot =
-        redeem_script.is_none() && v1_32 && taproot_active_at_height(block_height, network);
+    // Height stays. The connect mask sets TAPROOT from genesis, so the flag
+    // alone would enforce Taproot before activation. Both are required.
+    let is_taproot = redeem_script.is_none()
+        && v1_32
+        && witness_flag
+        && taproot_flag
+        && taproot_active_at_height(block_height, network);
 
     // If Taproot, scriptSig must be empty
     if is_taproot && !script_sig.is_empty() {
@@ -6313,6 +6318,10 @@ impl AsRef<[u8]> for BorrowedPush<'_> {
 
 /// Push-only script as borrowed values. `OP_0` is an empty slice. `OP_RESERVED` is not a push.
 fn parse_borrowed_pushes(script_sig: &[u8]) -> Option<Vec<BorrowedPush<'_>>> {
+    use crate::constants::{MAX_SCRIPT_ELEMENT_SIZE, MAX_SCRIPT_SIZE, MAX_STACK_SIZE};
+    if script_sig.len() > MAX_SCRIPT_SIZE {
+        return None;
+    }
     let mut out = Vec::new();
     let mut i = 0;
     while i < script_sig.len() {
@@ -6322,6 +6331,9 @@ fn parse_borrowed_pushes(script_sig: &[u8]) -> Option<Vec<BorrowedPush<'_>>> {
         }
         if opcode == OP_0 {
             out.push(BorrowedPush::Borrowed(&[]));
+            if out.len() > MAX_STACK_SIZE {
+                return None;
+            }
             i += 1;
             continue;
         }
@@ -6329,11 +6341,20 @@ fn parse_borrowed_pushes(script_sig: &[u8]) -> Option<Vec<BorrowedPush<'_>>> {
             out.push(BorrowedPush::Number(script_num_encode(
                 script_num_from_opcode(opcode),
             )));
+            if out.len() > MAX_STACK_SIZE {
+                return None;
+            }
             i += 1;
             continue;
         }
         let (advance, data_start, data_end) = parse_one_data_push(script_sig, i)?;
+        if data_end - data_start > MAX_SCRIPT_ELEMENT_SIZE {
+            return None;
+        }
         out.push(BorrowedPush::Borrowed(&script_sig[data_start..data_end]));
+        if out.len() > MAX_STACK_SIZE {
+            return None;
+        }
         i += advance;
     }
     Some(out)
@@ -6427,6 +6448,32 @@ fn parse_redeem_multisig(redeem: &[u8]) -> Option<(u8, u8, Vec<&[u8]>)> {
         return None;
     }
     Some((m, n as u8, pubkeys))
+}
+
+#[cfg(test)]
+mod push_limit_tests {
+    use super::*;
+
+    #[test]
+    fn pushdata2_of_520_is_push_only() {
+        let mut script = vec![0x4d, 0x08, 0x02];
+        script.extend(std::iter::repeat(0u8).take(520));
+        assert!(p2sh_push_only_check(&script));
+    }
+
+    #[test]
+    fn pushdata2_of_521_stays_push_only_and_leaves_the_fast_path() {
+        let mut script = vec![0x4d, 0x09, 0x02];
+        script.extend(std::iter::repeat(0u8).take(521));
+        assert!(p2sh_push_only_check(&script));
+        assert!(parse_borrowed_pushes(&script).is_none());
+    }
+
+    #[test]
+    fn borrowed_pushes_reject_a_script_over_10_000_bytes() {
+        let script = vec![OP_0; crate::constants::MAX_SCRIPT_SIZE + 1];
+        assert!(parse_borrowed_pushes(&script).is_none());
+    }
 }
 
 #[cfg(test)]

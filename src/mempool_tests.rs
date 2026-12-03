@@ -2,6 +2,26 @@ use super::*;
 use crate::opcodes::*;
 
 #[test]
+fn mempool_script_flags_include_taproot() {
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [0; 32],
+                index: 0,
+            },
+            script_sig: vec![],
+            sequence: 0xffffffff,
+        }]
+        .into(),
+        outputs: vec![].into(),
+        lock_time: 0,
+    };
+    let flags = calculate_script_flags(&tx, None, Network::Mainnet);
+    assert_ne!(flags & crate::script::flags::SCRIPT_VERIFY_TAPROOT, 0);
+}
+
+#[test]
 fn sigop_adjusted_vsize_matches_core_rule() {
     // Weight wins: 400 weight, 1 sigop * 20 = 20. vsize = ceil(400/4) = 100.
     assert_eq!(sigop_adjusted_vsize(400, 1, DEFAULT_BYTES_PER_SIGOP), 100);

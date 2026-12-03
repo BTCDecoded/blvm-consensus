@@ -1328,6 +1328,16 @@ fn validate_production_transactions<'a, 'b>(
                             let ctx = &session.tx_contexts[c.tx_ctx_idx];
                             let tx = &session.block.transactions[ctx.tx_index];
                             let flags = ctx.flags;
+                            // BIP141: a non-empty witness on these legacy shapes is
+                            // SCRIPT_ERR_WITNESS_UNEXPECTED. Decline the fast path.
+                            let unexpected_witness = (flags
+                                & crate::script::flags::SCRIPT_VERIFY_WITNESS)
+                                != 0
+                                && session
+                                    .witness_buffer
+                                    .get(ctx.tx_index)
+                                    .and_then(|w| w.get(c.input_idx))
+                                    .is_some_and(|w| !w.is_empty());
                             let height = session.height;
                             let network = session.network;
                             let s = c.spk_offset as usize;
@@ -1347,7 +1357,8 @@ fn validate_production_transactions<'a, 'b>(
 
                             // P2PK fast path: push opcode equals the key length, then OP_CHECKSIG.
                             // Gate: script_sig must parse as exactly <sig> (1 push).
-                            if crate::script::canonical_p2pk_pubkey(script_pubkey).is_some()
+                            if !unexpected_witness
+                                && crate::script::canonical_p2pk_pubkey(script_pubkey).is_some()
                                 && crate::script::parse_p2pk_script_sig(
                                     tx.inputs[c.input_idx].script_sig.as_slice(),
                                 )
@@ -1395,7 +1406,8 @@ fn validate_production_transactions<'a, 'b>(
                             // Gate: script_sig must parse as exactly <sig> <pubkey> (2 pushes).
                             // Non-standard script_sigs (e.g. OP_0 <sig> <pubkey>) fall through to
                             // the full interpreter which handles them correctly.
-                            if spk_len == 25
+                            if !unexpected_witness
+                                && spk_len == 25
                                 && script_pubkey[0] == OP_DUP
                                 && script_pubkey[1] == OP_HASH160
                                 && script_pubkey[2] == PUSH_20_BYTES
@@ -1689,7 +1701,9 @@ fn validate_production_transactions<'a, 'b>(
 
                             // P2SH-multisig: defer ECDSA trials to SoA/GPU when collector present.
                             #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
-                            if spk_len == 23
+                            if !unexpected_witness
+                                && (flags & crate::script::flags::SCRIPT_VERIFY_P2SH) != 0
+                                && spk_len == 23
                                 && script_pubkey[0] == OP_HASH160
                                 && script_pubkey[1] == PUSH_20_BYTES
                                 && script_pubkey[22] == OP_EQUAL
@@ -1836,6 +1850,13 @@ fn validate_production_transactions<'a, 'b>(
                                 };
                                 let tx = &session.block.transactions[ctx.tx_index];
                                 let flags_s = ctx.flags;
+                                let unexpected_witness =
+                                    (flags_s & crate::script::flags::SCRIPT_VERIFY_WITNESS) != 0
+                                        && session
+                                            .witness_buffer
+                                            .get(ctx.tx_index)
+                                            .and_then(|w| w.get(c.input_idx))
+                                            .is_some_and(|w| !w.is_empty());
                                 let s = c.spk_offset as usize;
                                 let l = c.spk_len as usize;
                                 let script_pubkey = if s + l <= buffer.len() {
@@ -1850,7 +1871,8 @@ fn validate_production_transactions<'a, 'b>(
                                     0
                                 };
                                 // P2PK fast path: push opcode equals the key length, then OP_CHECKSIG.
-                                if crate::script::canonical_p2pk_pubkey(script_pubkey).is_some()
+                                if !unexpected_witness
+                                    && crate::script::canonical_p2pk_pubkey(script_pubkey).is_some()
                                     && crate::script::parse_p2pk_script_sig(
                                         tx.inputs[c.input_idx].script_sig.as_slice(),
                                     )
@@ -1896,7 +1918,8 @@ fn validate_production_transactions<'a, 'b>(
                                     continue;
                                 }
                                 // P2PKH fast path — parse once (avoid double parse in inline).
-                                if spk_len == 25
+                                if !unexpected_witness
+                                    && spk_len == 25
                                     && script_pubkey[0] == OP_DUP
                                     && script_pubkey[1] == OP_HASH160
                                     && script_pubkey[2] == PUSH_20_BYTES
@@ -2230,7 +2253,9 @@ fn validate_production_transactions<'a, 'b>(
                                 }
                                 // P2SH-multisig deferral (SoA/GPU) before interpreter fallback.
                                 #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
-                                if spk_len == 23
+                                if !unexpected_witness
+                                    && (flags_s & crate::script::flags::SCRIPT_VERIFY_P2SH) != 0
+                                    && spk_len == 23
                                     && script_pubkey[0] == OP_HASH160
                                     && script_pubkey[1] == PUSH_20_BYTES
                                     && script_pubkey[22] == OP_EQUAL

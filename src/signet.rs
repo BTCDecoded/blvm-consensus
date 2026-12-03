@@ -297,44 +297,60 @@ fn fetch_and_clear_commitment_section(script: &mut Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 
+fn signet_len_overflow() -> crate::error::ConsensusError {
+    crate::error::ConsensusError::BlockValidation("signet solution length overflow".into())
+}
+
+fn signet_truncated(what: &str) -> crate::error::ConsensusError {
+    crate::error::ConsensusError::BlockValidation(format!("signet {what} truncated").into())
+}
+
+/// Advance `offset` by `n` bytes that are already known to be inside `data`.
+fn signet_advance(data: &[u8], offset: &mut usize, n: usize) -> Result<()> {
+    let end = offset.checked_add(n).ok_or_else(signet_len_overflow)?;
+    if end > data.len() {
+        return Err(signet_truncated("solution"));
+    }
+    *offset = end;
+    Ok(())
+}
+
+fn signet_take<'a>(data: &'a [u8], offset: &mut usize, len: usize, what: &str) -> Result<&'a [u8]> {
+    let end = offset.checked_add(len).ok_or_else(signet_len_overflow)?;
+    let slice = data
+        .get(*offset..end)
+        .ok_or_else(|| signet_truncated(what))?;
+    *offset = end;
+    Ok(slice)
+}
+
 fn parse_signet_solution(data: &[u8]) -> Result<(Vec<u8>, Witness)> {
     let mut offset = 0;
     let (script_len, n) = decode_varint(&data[offset..]).map_err(|e| {
         crate::error::ConsensusError::BlockValidation(format!("signet scriptSig: {e}").into())
     })?;
-    offset += n;
-    let script_len = usize::try_from(script_len).map_err(|_| {
-        crate::error::ConsensusError::BlockValidation("signet scriptSig length".into())
-    })?;
-    if offset + script_len > data.len() {
-        return Err(crate::error::ConsensusError::BlockValidation(
-            "signet scriptSig truncated".into(),
-        ));
-    }
-    let script_sig = data[offset..offset + script_len].to_vec();
-    offset += script_len;
-    let (stack_len, n) = decode_varint(&data[offset..]).map_err(|e| {
+    signet_advance(data, &mut offset, n)?;
+    let script_len = usize::try_from(script_len).map_err(|_| signet_len_overflow())?;
+    let script_sig = signet_take(data, &mut offset, script_len, "scriptSig")?.to_vec();
+    let (stack_len, n) = decode_varint(data.get(offset..).unwrap_or_default()).map_err(|e| {
         crate::error::ConsensusError::BlockValidation(format!("signet witness: {e}").into())
     })?;
-    offset += n;
+    signet_advance(data, &mut offset, n)?;
+    let stack_len = usize::try_from(stack_len).map_err(|_| signet_len_overflow())?;
+    // Each item consumes at least its length varint.
+    if stack_len > data.len().saturating_sub(offset) {
+        return Err(signet_truncated("witness"));
+    }
     let mut witness = Witness::new();
     for _ in 0..stack_len {
-        let (item_len, n) = decode_varint(&data[offset..]).map_err(|e| {
+        let (item_len, n) = decode_varint(data.get(offset..).unwrap_or_default()).map_err(|e| {
             crate::error::ConsensusError::BlockValidation(
                 format!("signet witness item: {e}").into(),
             )
         })?;
-        offset += n;
-        let item_len = usize::try_from(item_len).map_err(|_| {
-            crate::error::ConsensusError::BlockValidation("signet witness item length".into())
-        })?;
-        if offset + item_len > data.len() {
-            return Err(crate::error::ConsensusError::BlockValidation(
-                "signet witness truncated".into(),
-            ));
-        }
-        witness.push(data[offset..offset + item_len].to_vec());
-        offset += item_len;
+        signet_advance(data, &mut offset, n)?;
+        let item_len = usize::try_from(item_len).map_err(|_| signet_len_overflow())?;
+        witness.push(signet_take(data, &mut offset, item_len, "witness item")?.to_vec());
     }
     if offset != data.len() {
         return Err(crate::error::ConsensusError::BlockValidation(
@@ -362,6 +378,13 @@ fn serialize_signet_block_data(
 mod tests {
     use super::*;
     use crate::types::BlockHeader;
+
+    #[test]
+    fn oversized_script_length_returns_an_error() {
+        let mut data = vec![0xff];
+        data.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse_signet_solution(&data).is_err());
+    }
 
     #[test]
     fn signet_challenge_none_for_mainnet() {

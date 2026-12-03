@@ -179,12 +179,16 @@ fn calculate_script_flags(
     // Check if witness data is present (optimization: just check bool, no witness needed)
     let has_witness = witnesses.map(|w| !w.is_empty()).unwrap_or(false);
     const MEMPOOL_POLICY_HEIGHT: u64 = 1_000_000; // All soft forks active at this height
-    crate::block::calculate_script_flags_for_block_network(
+    let mut flags = crate::block::calculate_script_flags_for_block_network(
         tx,
         has_witness,
         MEMPOOL_POLICY_HEIGHT,
         network,
-    )
+    );
+    // `calculate_script_flags_for_block` does not set this bit. Script verification
+    // requires it together with the height gate, and this height is past Taproot.
+    flags |= crate::script::flags::SCRIPT_VERIFY_TAPROOT;
+    flags
 }
 
 /// Variant of `is_standard_tx` that accepts an optional [`blvm_primitives::config::MempoolConfig`].

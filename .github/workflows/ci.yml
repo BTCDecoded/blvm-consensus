@@ -25,7 +25,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
-  CARGO_INCREMENTAL: '1'
+  # sccache rejects rustc while this is 1, and 1.88 incremental ICEs on the restored cache.
+  CARGO_INCREMENTAL: '0'
 
 jobs:
   setup:
@@ -270,6 +271,8 @@ jobs:
         # override is stale on shared self-hosted runners.
         run: |
           set -euo pipefail
+          # sccache refuses rustc -vV while CARGO_INCREMENTAL=1, and the runner cache sets that.
+          export CARGO_INCREMENTAL=0
           CHANNEL=$(grep -E '^channel\s*=' rust-toolchain.toml | head -1 | sed -E 's/.*=\s*"([^"]+)".*/\1/')
           test -n "$CHANNEL"
           rustup run "$CHANNEL" cargo install --force blvm-spec-lock --version '>=0.1, <1' --locked --features z3
