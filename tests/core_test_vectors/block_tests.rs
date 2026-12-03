@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! consensus block test vector integration
 //!
 //! Tests block validation using specification's test vectors.

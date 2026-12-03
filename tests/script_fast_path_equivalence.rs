@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! P4.2: script fast paths ≡ full VerifyScript interpreter (production builds).
 
 #![cfg(feature = "production")]

@@ -197,7 +197,7 @@ fn test_coinbase_value_overflow() {
     // Create block with coinbase that would overflow subsidy + fees
     // Use very large values that would cause overflow
     let subsidy = get_block_subsidy(0); // Initial subsidy
-    let large_fee = i64::MAX - subsidy + 1; // Fee that causes overflow when added to subsidy
+    let _large_fee = i64::MAX - subsidy + 1; // Fee that causes overflow when added to subsidy
 
     // Create a block where fees would overflow
     // This is tricky - we need to create a block where total_fees + subsidy would overflow

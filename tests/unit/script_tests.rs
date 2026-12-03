@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Unit tests for script execution functions
 
 use blvm_consensus::constants::MAX_STACK_SIZE;

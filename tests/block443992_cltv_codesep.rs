@@ -252,7 +252,7 @@ fn test_block443992_sighash_debug() {
         SighashType, calculate_transaction_sighash_single_input,
     };
     let tx = make_tx();
-    let prevout_script = hex(PREVOUT_SCRIPT_HEX);
+    let _prevout_script = hex(PREVOUT_SCRIPT_HEX);
     let redeem = hex(
         "2102fb6827937707bf432d85b094bc180ab93394ee013b3ecaafa04b9135e3ab6e50\
 ad74926404162c5658b15167762103db22e387923ad0552e1c4a4355324313af85926d4266c0eaa86f02eb1e01b2d2\

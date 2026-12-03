@@ -42,7 +42,7 @@ fn create_tx_with_sigops(_legacy_sigops: usize) -> Transaction {
 fn test_block_sigop_cost_at_maximum() {
     // Create a block with transactions that sum to exactly 80,000 sigop cost
     // This is a simplified test - actual sigop calculation is more complex
-    let block = Block {
+    let _block = Block {
         header: BlockHeader {
             version: 1,
             prev_block_hash: [0; 32],

@@ -1,7 +1,6 @@
 use super::*;
 use crate::constants::BIP147_ACTIVATION_MAINNET;
-
-use crate::opcodes::{OP_0, OP_1, OP_2, OP_CHECKMULTISIG, OP_CHECKSIG};
+use crate::opcodes::{OP_0, OP_1, OP_CHECKMULTISIG, OP_CHECKSIG};
 
 #[test]
 fn bip34_height_1_through_16_is_a_single_opcode() {

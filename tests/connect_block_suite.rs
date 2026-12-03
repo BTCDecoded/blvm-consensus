@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! COV-C-01: Programmatic connect_block vectors — weight, merkle, spend, multi-input paths.
 
 #[path = "integration/helpers.rs"]
@@ -246,8 +247,7 @@ fn build_segwit_p2sh_p2wsh_spend_block() -> (Block, Vec<Vec<Witness>>, UtxoSet) 
         },
     ]
     .into();
-
-    let mut block = block_with_txs_at(vec![coinbase, spend], timestamp, 4);
+    let block = block_with_txs_at(vec![coinbase, spend], timestamp, 4);
     (block, witnesses, utxo_set)
 }
 
@@ -314,8 +314,7 @@ fn build_segwit_p2wsh_spend_block() -> (Block, Vec<Vec<Witness>>, UtxoSet) {
         },
     ]
     .into();
-
-    let mut block = block_with_txs_at(vec![coinbase, spend], timestamp, 4);
+    let block = block_with_txs_at(vec![coinbase, spend], timestamp, 4);
     (block, witnesses, utxo_set)
 }
 
@@ -401,8 +400,7 @@ fn build_taproot_script_path_spend_block() -> (Block, Vec<Vec<Witness>>, UtxoSet
         },
     ]
     .into();
-
-    let mut block = block_with_txs_at(vec![coinbase, spend], timestamp, 4);
+    let block = block_with_txs_at(vec![coinbase, spend], timestamp, 4);
     (block, witnesses, utxo_set)
 }
 
@@ -432,7 +430,7 @@ fn build_segwit_witness_block(invalid_commitment: bool) -> (Block, Vec<Vec<Witne
         },
     ]
     .into();
-    let mut block = block_with_txs_at(vec![coinbase], 1_500_353_985, 4);
+    let block = block_with_txs_at(vec![coinbase], 1_500_353_985, 4);
     (block, witnesses)
 }
 
@@ -1379,7 +1377,7 @@ fn legacy_op1_spend_with_witness(spend_witness: Witness) -> (Block, Vec<Vec<Witn
         },
     ]
     .into();
-    let mut block = block_with_txs_at(vec![coinbase, spend], timestamp, 4);
+    let block = block_with_txs_at(vec![coinbase, spend], timestamp, 4);
     (block, witnesses, utxo_set)
 }
 
@@ -1434,7 +1432,7 @@ fn test_connect_rejects_negative_fee() {
     seed_op1_utxo(&mut utxo_set, 0xfb, 1_000, 0);
 
     let coinbase = coinbase_at_height(1, coinbase_value(1, 0));
-    let mut spend = spend_tx(0xfb, 1_000, 2_000);
+    let spend = spend_tx(0xfb, 1_000, 2_000);
     let mut block = block_with_txs(vec![coinbase, spend], 1_231_006_505);
 
     let (result, _, _) = connect(&mut block, utxo_set, 1).unwrap();

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Shared Core transaction vector loader (tx_valid.json / tx_invalid.json).
 
 use blvm_consensus::Transaction;

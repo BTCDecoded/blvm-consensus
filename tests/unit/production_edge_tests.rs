@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Edge case tests for production performance optimizations
 
 #[cfg(feature = "production")]

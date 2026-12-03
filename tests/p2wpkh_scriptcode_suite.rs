@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Regression: BIP143 scriptCode for P2WPKH must be the P2PKH expansion (25 bytes),
 //! not the witness program (22 bytes). Wrong scriptCode was the root cause of mass
 //! sort-merge failures from block 481824 (native and nested P2WPKH).

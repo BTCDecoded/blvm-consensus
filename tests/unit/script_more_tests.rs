@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use blvm_consensus::constants::{MAX_SCRIPT_OPS, MAX_STACK_SIZE};
 use blvm_consensus::opcodes::{OP_1, OP_NOP};
 use blvm_consensus::script::{SigVersion, eval_script, verify_script};

@@ -3,9 +3,7 @@
 //! Tests for consensus-critical resource limits that must be enforced deterministically
 //! at exact boundaries to prevent DoS attacks and ensure consensus compatibility.
 
-use blvm_consensus::constants::{
-    MAX_INPUTS, MAX_MONEY, MAX_OUTPUTS, MAX_SCRIPT_OPS, MAX_STACK_SIZE,
-};
+use blvm_consensus::constants::{MAX_INPUTS, MAX_OUTPUTS, MAX_SCRIPT_OPS, MAX_STACK_SIZE};
 use blvm_consensus::opcodes::*;
 use blvm_consensus::script::{SigVersion, StackElement, eval_script};
 use blvm_consensus::transaction::{calculate_transaction_size, check_transaction};
@@ -19,7 +17,7 @@ fn test_script_operation_limit_boundary() {
     let mut stack: Vec<StackElement> = vec![];
 
     // 200 operations should pass
-    let result = eval_script(&script_pass, &mut stack, 0, SigVersion::Base);
+    let _result = eval_script(&script_pass, &mut stack, 0, SigVersion::Base);
     // This might succeed or fail depending on stack state, but shouldn't fail due to op limit
 
     // Test exactly MAX_SCRIPT_OPS (201) - should fail
@@ -49,7 +47,7 @@ fn test_script_operation_limit_one_below() {
 
     // This should not fail due to operation limit
     // Note: It might fail for other reasons (stack state), but not op limit
-    let result = eval_script(&script, &mut stack, 0, SigVersion::Base);
+    let _result = eval_script(&script, &mut stack, 0, SigVersion::Base);
     // Don't assert success - might fail for other reasons, but shouldn't be op limit
 }
 
@@ -90,7 +88,7 @@ fn test_stack_size_limit_one_below() {
     let mut stack = Vec::new();
 
     // This should not fail due to stack limit
-    let result = eval_script(&script, &mut stack, 0, SigVersion::Base);
+    let _result = eval_script(&script, &mut stack, 0, SigVersion::Base);
     // Don't assert success - might fail for other reasons, but shouldn't be stack limit
 }
 
@@ -102,15 +100,15 @@ fn test_script_size_limit_boundary() {
 
     // Script size check happens before execution, so this should fail at check_transaction
     // For eval_script, we test that it can handle the size
-    let result = eval_script(&script, &mut stack, 0, SigVersion::Base);
+    let _result = eval_script(&script, &mut stack, 0, SigVersion::Base);
     // Result depends on execution, but size itself should be acceptable
 }
 
 #[test]
 fn test_script_size_limit_one_over() {
     // Test script exactly one byte over MAX_SCRIPT_SIZE - should fail
-    let script = vec![OP_1; MAX_SCRIPT_SIZE + 1]; // 10001 bytes
-    let mut stack: Vec<StackElement> = vec![];
+    let _script = vec![OP_1; MAX_SCRIPT_SIZE + 1]; // 10001 bytes
+    let _stack: Vec<StackElement> = vec![];
 
     // This should fail - but script size check is typically in transaction validation
     // For eval_script, it might execute but transaction validation would reject
@@ -124,8 +122,7 @@ fn test_transaction_size_limit_boundary() {
     // Create a transaction that approaches the size limit
     // This is complex - we'd need to create a large transaction
     // For now, test that check_transaction properly enforces the limit
-
-    let mut large_script = vec![OP_1; 10000]; // Large script
+    let large_script = vec![OP_1; 10000]; // Large script
 
     let tx = Transaction {
         version: 1,
@@ -212,8 +209,7 @@ fn test_coinbase_scriptsig_minimum_boundary() {
         .into(),
         lock_time: 0,
     };
-
-    let result = check_transaction(&coinbase).unwrap();
+    let _result = check_transaction(&coinbase).unwrap();
     // Bitcoin requires coinbase scriptSig to be 2-100 bytes
     // Should be invalid if < 2 bytes
 }
@@ -268,8 +264,7 @@ fn test_coinbase_scriptsig_over_maximum() {
         .into(),
         lock_time: 0,
     };
-
-    let result = check_transaction(&coinbase).unwrap();
+    let _result = check_transaction(&coinbase).unwrap();
     // Should be invalid if > 100 bytes
 }
 

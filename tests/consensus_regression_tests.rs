@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Consensus Regression Tests
 //!
 //! This file contains regression tests for all 16 consensus bugs fixed during
@@ -47,7 +48,7 @@ fn test_p2sh_scriptsig_push_only_validation() {
     let redeem_script = vec![OP_1]; // OP_1
 
     let flags = 0x01; // SCRIPT_VERIFY_P2SH
-    let result = verify_script(
+    let _result = verify_script(
         &valid_script_sig,
         &script_pubkey,
         Some(&redeem_script),
@@ -264,7 +265,7 @@ fn test_p2sh_redeem_script_sighash() {
     let script_pubkey = script_pubkey_vec;
 
     let pv: Vec<i64> = prevouts.iter().map(|p| p.value).collect();
-    let psp: Vec<&ByteString> = prevouts.iter().map(|p| &p.script_pubkey).collect();
+    let _psp: Vec<&ByteString> = prevouts.iter().map(|p| &p.script_pubkey).collect();
 
     let psp_refs: Vec<&[u8]> = prevouts
         .iter()

@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Tests for cache-based VM optimizations (script cache, hash cache)
 
 #[cfg(feature = "production")]

@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Tests for script opcode execution
 
 use blvm_consensus::constants::{MAX_SCRIPT_OPS, MAX_STACK_SIZE};

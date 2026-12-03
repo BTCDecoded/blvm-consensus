@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! blvm-node RPC Integration Tests
 //!
 //! Tests blvm-consensus validation via blvm-node's RPC interface.

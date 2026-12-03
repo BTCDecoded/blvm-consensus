@@ -1238,10 +1238,6 @@ mod property_tests {
         prop::collection::vec(prop::collection::vec(any::<u8>(), 0..10), 0..5)
     }
 
-    fn create_witnesses_strategy() -> impl Strategy<Value = Vec<Witness>> {
-        prop::collection::vec(create_witness_strategy(), 0..5)
-    }
-
     fn create_block_with_witnesses_strategy() -> impl Strategy<Value = (Block, Vec<Witness>)> {
         create_block_strategy().prop_flat_map(|block| {
             let n = block.transactions.len();

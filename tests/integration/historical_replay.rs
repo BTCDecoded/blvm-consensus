@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Historical Block Replay (Phase 3.1)
 //!
 //! Replays and validates historical Bitcoin blocks from genesis to tip.
@@ -294,7 +295,7 @@ mod tests {
 
     #[test]
     fn test_checkpoint_verification() {
-        let mut utxo_set = UtxoSet::default();
+        let utxo_set = UtxoSet::default();
         let expected_hash = calculate_utxo_set_hash(&utxo_set);
 
         assert!(verify_checkpoint(&utxo_set, &expected_hash));

@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Integration tests for mempool and mining functions
 
 #[path = "../test_helpers.rs"]

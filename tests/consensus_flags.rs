@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Script verification flag combination testing
 //!
 //! Tests all script verification flag combinations to ensure consensus correctness.

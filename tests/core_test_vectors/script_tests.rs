@@ -1,3 +1,4 @@
+#![allow(dead_code, deprecated)]
 //! Core `script_tests.json` integration (COV-C-02a subset).
 //!
 //! Runs legacy `P2SH,STRICTENC` cases with expected `OK` through `verify_script`.

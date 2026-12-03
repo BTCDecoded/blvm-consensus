@@ -161,8 +161,7 @@ fn test_proof_of_work_target_expansion() {
     // Expand target from bits
     let result = expand_target(header.bits);
     assert!(result.is_ok(), "Target expansion should succeed");
-
-    let target = result.unwrap();
+    let _target = result.unwrap();
     // Target should be non-zero for valid bits
     // (We can't easily check if it's zero without accessing private methods)
 }

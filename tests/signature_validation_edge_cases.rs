@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Script signature validation edge cases
 //!
 //! Tests for signature validation edge cases:

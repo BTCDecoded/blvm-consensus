@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Bitcoin Core JSON vector integration (COV-H-06).
 //!
 //! Wires the orphan `tests/core_test_vectors/` tree as a first-class test binary.

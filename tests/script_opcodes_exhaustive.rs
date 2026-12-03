@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Exhaustive script opcode testing
 //!
 //! Tests all script opcodes in all contexts with all verification flag combinations.

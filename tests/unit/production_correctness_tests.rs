@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Correctness parity tests for production performance optimizations
 //!
 //! These tests verify that production optimizations produce identical results
