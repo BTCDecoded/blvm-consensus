@@ -5,7 +5,7 @@
 //! which uses [`crate::secp256k1_backend::verify_ecdsa_batch`] (CPU batch + optional GPU).
 //!
 //! ## Opt-in accelerators
-//! - Lock-free SoA writes when constructed with `serial_ibd=true` (IBD path).
+//! - `serial_ibd` keeps the constructor shape. Rows live in one mutex either way.
 //! - `BLVM_ECDSA_FLUSH_CHUNK=N` (N≥64): async mid-block verify enqueue; join before accept.
 //!   Prefer `BLVM_SECP_GPU_SUBMITTERS=1` (GPU overlap when CUDA is linked).
 //! - `BLVM_ECDSA_WAVE=1`: park SoA via [`take_owned_soa`] for orch two-phase wave.
@@ -57,6 +57,8 @@ pub struct EcdsaSignatureCollector {
     soa: Option<std::sync::Arc<EcdsaSoAStorage>>,
     next_idx: AtomicUsize,
     overflow: crossbeam_queue::SegQueue<(usize, [u8; 32], [u8; 33], [u8; 64])>,
+    /// Kept so `new_with_capacity_mode` stays source-compatible. Storage is the mutex.
+    #[allow(dead_code)]
     serial_ibd: bool,
     inflight: std::sync::Mutex<Vec<InflightChunk>>,
     flushed_upto: AtomicUsize,
@@ -72,13 +74,8 @@ struct InflightChunk {
 #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
 struct EcdsaSoAStorage {
     inner: std::sync::Mutex<EcdsaSoAInner>,
-    serial_data: std::cell::UnsafeCell<EcdsaSoAInner>,
     next_slot: AtomicUsize,
 }
-
-// SAFETY: `serial_data` is only written when `serial_ibd=true` on a single thread.
-#[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
-unsafe impl Sync for EcdsaSoAStorage {}
 
 #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
 struct EcdsaSoAInner {
@@ -105,31 +102,19 @@ impl EcdsaSignatureCollector {
         Self::new_with_capacity_mode(cap, false)
     }
 
-    /// `serial_ibd=true`: lock-free SoA writes (IBD validate worker owns collector).
+    /// `serial_ibd` is accepted and stored. Both modes write the mutex-backed SoA.
     pub fn new_with_capacity_mode(cap: usize, serial_ibd: bool) -> Self {
         let soa = if cap == 0 {
             None
         } else {
-            let mk = || EcdsaSoAInner {
+            let inner = EcdsaSoAInner {
                 indices: vec![0; cap],
                 msgs: vec![[0u8; 32]; cap],
                 pubkeys: vec![[0u8; 33]; cap],
                 sigs: vec![[0u8; 64]; cap],
             };
-            // Serial IBD only touches `serial_data`; skip Mutex twin (~halve SoA RAM).
-            let mutex_inner = if serial_ibd {
-                EcdsaSoAInner {
-                    indices: Vec::new(),
-                    msgs: Vec::new(),
-                    pubkeys: Vec::new(),
-                    sigs: Vec::new(),
-                }
-            } else {
-                mk()
-            };
             Some(std::sync::Arc::new(EcdsaSoAStorage {
-                inner: std::sync::Mutex::new(mutex_inner),
-                serial_data: std::cell::UnsafeCell::new(mk()),
+                inner: std::sync::Mutex::new(inner),
                 next_slot: AtomicUsize::new(0),
             }))
         };
@@ -193,20 +178,7 @@ impl EcdsaSignatureCollector {
     ) {
         if let Some(ref soa) = self.soa {
             let slot = soa.next_slot.fetch_add(1, Ordering::Relaxed);
-            if self.serial_ibd {
-                // SAFETY: serial_ibd collectors are single-writer (IBD validate thread).
-                unsafe {
-                    let inner = &mut *soa.serial_data.get();
-                    if slot < inner.msgs.len() {
-                        inner.indices[slot] = global_index;
-                        inner.msgs[slot] = *msg;
-                        inner.pubkeys[slot] = *pubkey33;
-                        inner.sigs[slot] = *sig64;
-                        self.maybe_flush_async();
-                        return;
-                    }
-                }
-            } else if let Ok(mut inner) = soa.inner.lock() {
+            if let Ok(mut inner) = soa.inner.lock() {
                 if slot < inner.msgs.len() {
                     inner.indices[slot] = global_index;
                     inner.msgs[slot] = *msg;
@@ -243,21 +215,7 @@ impl EcdsaSignatureCollector {
             return;
         }
         let end_chunk = start + chunk;
-        let (indices, msgs, pks, sigs) = if self.serial_ibd {
-            unsafe {
-                let inner = &*soa.serial_data.get();
-                let n = end_chunk.min(inner.msgs.len());
-                if start >= n {
-                    return;
-                }
-                (
-                    inner.indices[start..n].to_vec(),
-                    inner.msgs[start..n].to_vec(),
-                    inner.pubkeys[start..n].to_vec(),
-                    inner.sigs[start..n].to_vec(),
-                )
-            }
-        } else if let Ok(inner) = soa.inner.lock() {
+        let (indices, msgs, pks, sigs) = if let Ok(inner) = soa.inner.lock() {
             let n = end_chunk.min(inner.msgs.len());
             if start >= n {
                 return;
@@ -310,18 +268,7 @@ impl EcdsaSignatureCollector {
             let count = soa.next_slot.load(Ordering::Relaxed);
             let start = self.flushed_upto.load(Ordering::Relaxed);
             if count > start {
-                if self.serial_ibd {
-                    unsafe {
-                        let inner = &*soa.serial_data.get();
-                        let n = count.min(inner.msgs.len());
-                        if start < n {
-                            indices.extend_from_slice(&inner.indices[start..n]);
-                            msgs.extend_from_slice(&inner.msgs[start..n]);
-                            pubkeys.extend_from_slice(&inner.pubkeys[start..n]);
-                            sigs.extend_from_slice(&inner.sigs[start..n]);
-                        }
-                    }
-                } else if let Ok(inner) = soa.inner.lock() {
+                if let Ok(inner) = soa.inner.lock() {
                     let n = count.min(inner.msgs.len());
                     if start < n {
                         indices.extend_from_slice(&inner.indices[start..n]);
@@ -394,21 +341,7 @@ impl EcdsaSignatureCollector {
             let count = soa.next_slot.load(Ordering::Relaxed);
             let start = self.flushed_upto.load(Ordering::Relaxed);
             if count > start {
-                if self.serial_ibd {
-                    unsafe {
-                        let inner = &*soa.serial_data.get();
-                        let n = count.min(inner.msgs.len());
-                        if start < n {
-                            let results = crate::secp256k1_backend::verify_ecdsa_batch(
-                                &inner.sigs[start..n],
-                                &inner.msgs[start..n],
-                                &inner.pubkeys[start..n],
-                            )?;
-                            merged
-                                .extend((start..n).map(|i| (inner.indices[i], results[i - start])));
-                        }
-                    }
-                } else {
+                {
                     let inner = soa.inner.lock().map_err(|_| {
                         ConsensusError::BlockValidation("ECDSA SoA lock poisoned".into())
                     })?;

@@ -129,6 +129,17 @@ fn scan_unexec_if(script: &[u8]) -> Option<ScriptTemplate> {
     })
 }
 
+/// BIP342 measures a push before the executed-branch test. A payload over 520
+/// bytes is not this template; the interpreter returns the push-size error.
+fn push_exceeds_element_limit(script: &[u8], pc: usize, adv: usize) -> bool {
+    let header = match script.get(pc).copied() {
+        Some(OP_PUSHDATA2) => 3,
+        Some(OP_PUSHDATA4) => 5,
+        _ => return false,
+    };
+    adv.saturating_sub(header) > crate::constants::MAX_SCRIPT_ELEMENT_SIZE
+}
+
 /// Exactly one `OP_0 OP_IF` … `OP_ENDIF` whose interior is data pushes only.
 fn find_single_unexec_if(script: &[u8]) -> Option<(usize, usize)> {
     let mut pc = 0usize;
@@ -157,14 +168,17 @@ fn find_single_unexec_if(script: &[u8]) -> Option<(usize, usize)> {
                     return None;
                 }
                 let adv = op_advance(script, inner);
-                if adv == 0 || inner + adv > script.len() {
+                if adv == 0
+                    || inner + adv > script.len()
+                    || push_exceeds_element_limit(script, inner, adv)
+                {
                     return None;
                 }
                 inner += adv;
             }
         } else {
             let adv = op_advance(script, pc);
-            if adv == 0 || pc + adv > script.len() {
+            if adv == 0 || pc + adv > script.len() || push_exceeds_element_limit(script, pc, adv) {
                 return None;
             }
             pc += adv;
@@ -336,7 +350,7 @@ pub fn try_verify_p2tr_unexec_if_fast_path(
     script_sig: &ByteString,
     script_pubkey: &[u8],
     witness: &crate::witness::Witness,
-    _flags: u32,
+    flags: u32,
     tx: &Transaction,
     input_index: usize,
     prevout_values: &[i64],
@@ -348,7 +362,9 @@ pub fn try_verify_p2tr_unexec_if_fast_path(
     use crate::activation::taproot_active_at_height;
     use crate::taproot::parse_taproot_script_path_witness;
 
-    if !taproot_active_at_height(block_height, network) {
+    if !crate::script::taproot_script_flags(flags)
+        || !taproot_active_at_height(block_height, network)
+    {
         return None;
     }
     if script_pubkey.len() != 34 || script_pubkey[0] != OP_1 || script_pubkey[1] != PUSH_32_BYTES {
@@ -407,6 +423,16 @@ pub fn try_verify_p2tr_unexec_if_fast_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unexec_if_declines_a_push_over_520_bytes() {
+        let mut body = vec![OP_PUSHDATA2, 0x09, 0x02];
+        body.extend(std::iter::repeat(0u8).take(521));
+        let mut script = vec![OP_0, OP_IF];
+        script.extend(body);
+        script.push(OP_ENDIF);
+        assert!(find_single_unexec_if(&script).is_none());
+    }
 
     fn push32_checksig(pk: [u8; 32]) -> Vec<u8> {
         let mut s = vec![PUSH_32_BYTES];

@@ -1689,6 +1689,67 @@ fn reserved_opcode_multisig_is_not_accepted_by_the_fast_path() {
     ));
 }
 
+#[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+#[test]
+fn p2sh_multisig_fast_path_rejects_a_nonempty_witness() {
+    use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input};
+    use secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
+
+    let secp = Secp256k1::new();
+    let secret = SecretKey::from_slice(&[52u8; 32]).expect("secret");
+    let pubkey = PublicKey::from_secret_key(&secp, &secret).serialize();
+    let mut redeem = vec![OP_1, PUSH_33_BYTES];
+    redeem.extend_from_slice(&pubkey);
+    redeem.push(OP_1);
+    redeem.push(OP_CHECKMULTISIG);
+    let redeem_hash = Ripemd160::digest(OptimizedSha256::new().hash(&redeem));
+    let mut p2sh = vec![OP_HASH160, PUSH_20_BYTES];
+    p2sh.extend_from_slice(&redeem_hash);
+    p2sh.push(OP_EQUAL);
+
+    let (mut tx, prevout_values, prevout_scripts) = minimal_tx_and_prevouts(&[], &p2sh);
+    let sighash = calculate_transaction_sighash_single_input(
+        &tx,
+        0,
+        &redeem,
+        prevout_values[0],
+        SighashType::ALL,
+        None,
+    )
+    .expect("sighash");
+    let msg = Message::from_digest_slice(&sighash).expect("digest");
+    let mut der = secp.sign_ecdsa(&msg, &secret).serialize_der().to_vec();
+    der.push(SighashType::ALL.0);
+    let mut script_sig = vec![OP_0];
+    script_sig.extend(serialize_push_data(&der));
+    script_sig.extend(serialize_push_data(&redeem));
+    tx.inputs[0].script_sig = script_sig.clone();
+    let refs: Vec<&[u8]> = prevout_scripts.iter().map(|s| s.as_slice()).collect();
+    let witness = vec![vec![0x01]];
+    let flags = flags::SCRIPT_VERIFY_P2SH | flags::SCRIPT_VERIFY_WITNESS;
+    let result = verify_script_with_context_full(
+        &script_sig,
+        &p2sh,
+        Some(&witness),
+        flags,
+        &tx,
+        0,
+        &prevout_values,
+        &refs,
+        Some(700_000),
+        None,
+        crate::types::Network::Mainnet,
+        SigVersion::Base,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(matches!(result, Ok(false)));
+}
+
 #[test]
 #[allow(deprecated)]
 fn verify_script_runs_the_p2sh_redeem_script() {

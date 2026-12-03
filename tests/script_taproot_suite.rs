@@ -111,7 +111,7 @@ fn test_p2tr_rejects_missing_witness() {
             &tx.inputs[0].script_sig,
             &prevouts[0].script_pubkey,
             None,
-            SCRIPT_VERIFY_WITNESS,
+            SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT,
             &tx,
             0,
             &prevouts,
