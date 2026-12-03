@@ -528,7 +528,7 @@ fn witness_program_false_payload_is_rejected() {
             &script_sig,
             script_pubkey,
             None,
-            0x801,
+            0x801 | crate::script::flags::SCRIPT_VERIFY_TAPROOT,
             &tx,
             0,
             &pv,
@@ -602,10 +602,10 @@ fn witness_program_false_payload_is_rejected() {
 #[test]
 fn p2sh_wrapped_v1_32_stays_upgradable_after_taproot() {
     use crate::constants::TAPROOT_ACTIVATION_MAINNET;
-    use crate::script::flags::{SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_WITNESS};
+    use crate::script::flags::{SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_TAPROOT, SCRIPT_VERIFY_WITNESS};
     use digest::Digest;
 
-    let flags = SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS;
+    let flags = SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT;
     let verify = |script_pubkey: &[u8], script_sig: &[u8]| {
         let script_sig = script_sig.to_vec();
         let (tx, pv, psp) = minimal_tx_and_prevouts(&script_sig, script_pubkey);
