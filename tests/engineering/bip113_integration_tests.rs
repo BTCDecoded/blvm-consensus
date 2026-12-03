@@ -4,8 +4,6 @@
 //! timestamp validation.
 
 use super::bip_test_helpers::*;
-use blvm_consensus::bip113::get_median_time_past;
-use blvm_consensus::*;
 
 #[test]
 fn test_median_time_past_single_block() {

@@ -547,7 +547,6 @@ fn test_cltv_csv_combined() {
 fn test_block_weight_with_segwit_and_taproot() {
     // Test block weight calculation with both SegWit and Taproot transactions
     use blvm_consensus::segwit::calculate_block_weight;
-    use blvm_consensus::taproot::*;
 
     let block = Block {
         header: create_test_header(1234567890, [0; 32]),

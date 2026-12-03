@@ -1369,6 +1369,7 @@ proptest! {
     ///   weight = 3 × base_size + total_size = 4 × base_size + witness_size
     ///   - weight >= base_size (always)
     ///   - weight >= witness_size (always)
+    #[allow(deprecated)]
     #[test]
     fn prop_witness_weight_calculation(
         base_size in 0u64..(MAX_BLOCK_SIZE as u64),
@@ -1407,6 +1408,7 @@ proptest! {
     ///   vsize = ceil(weight / 4)
     ///   - vsize >= weight / 4 (ceiling property)
     ///   - vsize <= (weight / 4) + 1 (ceiling property)
+    #[allow(deprecated)]
     #[test]
     fn prop_weight_to_vsize_round_trip(
         weight in 0u64..(4 * MAX_BLOCK_SIZE as u64)

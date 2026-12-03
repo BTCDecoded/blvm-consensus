@@ -8,8 +8,7 @@ use blvm_consensus::constants::{MAX_INPUTS, MAX_MONEY, MAX_OUTPUTS};
 use blvm_consensus::opcodes::{OP_1, OP_2};
 use blvm_consensus::types::*;
 use proptest::prelude::*;
-
-/// Property test: transaction with exactly MAX_MONEY output value
+// Property test: transaction with exactly MAX_MONEY output value
 proptest! {
     #[test]
     fn prop_max_money_output(
@@ -44,8 +43,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: transaction with zero outputs
+// Property test: transaction with zero outputs
 proptest! {
     #[test]
     fn prop_zero_outputs(
@@ -75,8 +73,7 @@ proptest! {
             "Transaction with zero outputs must be invalid");
     }
 }
-
-/// Property test: transaction with maximum inputs
+// Property test: transaction with maximum inputs
 proptest! {
     #[test]
     fn prop_max_inputs(
@@ -113,8 +110,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: transaction with maximum outputs
+// Property test: transaction with maximum outputs
 proptest! {
     #[test]
     fn prop_max_outputs(
@@ -151,8 +147,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: transaction with negative output values
+// Property test: transaction with negative output values
 proptest! {
     #[test]
     fn prop_negative_output_value(
@@ -182,8 +177,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: coinbase transaction edge cases
+// Property test: coinbase transaction edge cases
 proptest! {
     #[test]
     fn prop_coinbase_edge_cases(
@@ -216,8 +210,7 @@ proptest! {
         prop_assert_eq!(coinbase.inputs[0].prevout.index, 0xffffffff, "Coinbase input must have max index");
     }
 }
-
-/// Property test: duplicate input prevouts (double-spend attempt)
+// Property test: duplicate input prevouts (double-spend attempt)
 proptest! {
     #[test]
     fn prop_duplicate_prevouts(
@@ -255,8 +248,7 @@ proptest! {
             "Transaction with duplicate prevouts must be invalid (double-spend attempt)");
     }
 }
-
-/// Property test: transaction size boundaries
+// Property test: transaction size boundaries
 proptest! {
     #[test]
     fn prop_transaction_size_boundaries(

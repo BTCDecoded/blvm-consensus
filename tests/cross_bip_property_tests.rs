@@ -6,18 +6,14 @@
 use blvm_consensus::bip113;
 use blvm_consensus::locktime;
 use blvm_consensus::mempool;
-use blvm_consensus::opcodes::{
-    OP_0, OP_1, OP_2, OP_CHECKLOCKTIMEVERIFY, OP_CHECKMULTISIG, OP_CHECKSEQUENCEVERIFY,
-    PUSH_20_BYTES, PUSH_32_BYTES,
-};
+use blvm_consensus::opcodes::{OP_CHECKLOCKTIMEVERIFY, OP_CHECKSEQUENCEVERIFY};
 use blvm_consensus::witness;
 use blvm_consensus::*;
 use proptest::prelude::*;
-
-/// Property test: BIP65 + BIP112 in same script
-///
-/// Tests that CLTV and CSV can be used together in a single script
-/// and both validations work correctly.
+// Property test: BIP65 + BIP112 in same script
+//
+// Tests that CLTV and CSV can be used together in a single script
+// and both validations work correctly.
 proptest! {
     #[test]
     fn prop_bip65_bip112_combined(
@@ -27,7 +23,7 @@ proptest! {
         csv_value in 0u32..u32::MAX,
     ) {
         // Create a transaction with both CLTV and CSV requirements
-        let tx = Transaction {
+        let _tx = Transaction {
             version: 1,
             inputs: vec![TransactionInput {
                 prevout: OutPoint { hash: [0; 32], index: 0 },
@@ -61,10 +57,9 @@ proptest! {
         assert!(script.contains(&OP_CHECKSEQUENCEVERIFY)); // CSV opcode present
     }
 }
-
-/// Property test: BIP113 + BIP65 validation
-///
-/// Tests that median time-past (BIP113) is correctly used for timestamp CLTV validation (BIP65).
+// Property test: BIP113 + BIP65 validation
+//
+// Tests that median time-past (BIP113) is correctly used for timestamp CLTV validation (BIP65).
 proptest! {
     #[test]
     fn prop_bip113_bip65_integration(
@@ -107,11 +102,10 @@ proptest! {
         }
     }
 }
-
-/// Property test: SegWit + Taproot combinations
-///
-/// Tests that SegWit witness validation (BIP141) and Taproot validation (BIP340/341/342)
-/// work correctly when both are present in different transactions.
+// Property test: SegWit + Taproot combinations
+//
+// Tests that SegWit witness validation (BIP141) and Taproot validation (BIP340/341/342)
+// work correctly when both are present in different transactions.
 proptest! {
     #[test]
     fn prop_segwit_taproot_combined(
@@ -138,10 +132,9 @@ proptest! {
         prop_assert_eq!(taproot_ok, key_ok);
     }
 }
-
-/// Property test: BIP125 RBF + BIP152 Compact Blocks coordination
-///
-/// Tests that RBF conflict detection works correctly during compact block reconstruction.
+// Property test: BIP125 RBF + BIP152 Compact Blocks coordination
+//
+// Tests that RBF conflict detection works correctly during compact block reconstruction.
 proptest! {
     #[test]
     fn prop_bip125_bip152_coordination(
@@ -189,10 +182,9 @@ proptest! {
         prop_assert_eq!(mempool::signals_rbf(&tx1), signals);
     }
 }
-
-/// Property test: Locktime shared logic consistency
-///
-/// Tests that BIP65 (CLTV) and BIP112 (CSV) use shared locktime logic consistently.
+// Property test: Locktime shared logic consistency
+//
+// Tests that BIP65 (CLTV) and BIP112 (CSV) use shared locktime logic consistently.
 proptest! {
     #[test]
     fn prop_locktime_shared_logic_consistency(
@@ -220,10 +212,9 @@ proptest! {
         }
     }
 }
-
-/// Property test: Witness framework consistency
-///
-/// Tests that unified witness framework correctly handles both SegWit and Taproot.
+// Property test: Witness framework consistency
+//
+// Tests that unified witness framework correctly handles both SegWit and Taproot.
 proptest! {
     #[test]
     fn prop_witness_framework_consistency(

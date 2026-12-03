@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! P2SH scriptPubKey checks the hash of the pushed redeem script.
 
 use blvm_consensus::error::{ConsensusError, ScriptErrorCode};

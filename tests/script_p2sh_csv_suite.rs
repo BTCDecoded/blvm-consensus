@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! COV-C-02d: P2SH redeem and CSV script paths.
 
 #[path = "integration/helpers.rs"]

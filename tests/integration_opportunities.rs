@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Integration tests between different consensus systems
 //!
 //! These tests verify that different modules work together correctly

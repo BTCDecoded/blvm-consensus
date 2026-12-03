@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Comprehensive unit tests for blvm-consensus modules
 
 use blvm_consensus::economic::*;

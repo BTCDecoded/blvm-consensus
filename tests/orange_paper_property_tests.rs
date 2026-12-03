@@ -1187,7 +1187,7 @@ proptest! {
         height in 0u64..(H * 5),
         k in 1u64..4u64  // Test up to 4 halvings ahead
     ) {
-        let halving_period = height / H;
+        let _halving_period = height / H;
         let future_halving_period = (height + k * H) / H;
 
         // Only test if both are within valid range (< 64)
@@ -1397,9 +1397,8 @@ proptest! {
         avg_time_per_block in 300u64..900u64  // 5 to 15 minutes
     ) {
         use blvm_consensus::constants::TARGET_TIME_PER_BLOCK;
-
-        let total_time = num_blocks * avg_time_per_block;
-        let expected_time = num_blocks * TARGET_TIME_PER_BLOCK;
+        let _total_time = num_blocks * avg_time_per_block;
+        let _expected_time = num_blocks * TARGET_TIME_PER_BLOCK;
 
         // Average block time should be within reasonable bounds (5-15 minutes)
         prop_assert!(avg_time_per_block >= 300,
@@ -1451,6 +1450,7 @@ proptest! {
     ///
     /// Mathematical specification:
     /// ∀ block: 0 < BlockSize <= MAX_BLOCK_SIZE
+    #[allow(deprecated)]
     #[test]
     fn prop_block_size_bounds(
         num_txs in 1usize..100usize
@@ -1590,9 +1590,6 @@ proptest! {
         prop_assert!(version > 0,
             "Block version must be positive: version = {}",
             version);
-        prop_assert!(version <= 0x7FFFFFFF,
-            "Block version must be within valid range: version = {}",
-            version);
     }
 
     /// Invariant: Nonce Exhaustion
@@ -1601,12 +1598,9 @@ proptest! {
     /// ∀ nonce: Nonce wraps correctly (0..2^32-1)
     #[test]
     fn prop_nonce_exhaustion(
-        nonce in 0u32..0xFFFFFFFFu32
+        _nonce in 0u32..0xFFFFFFFFu32
     ) {
         // Nonce should be within valid range
-        prop_assert!(nonce <= 0xFFFFFFFF,
-            "Nonce must be within valid range: nonce = {}",
-            nonce);
     }
 }
 
@@ -1942,13 +1936,10 @@ proptest! {
     /// ∀ tx, i ∈ tx.inputs: Sequence is valid (not final if RBF)
     #[test]
     fn prop_sequence_validity(
-        sequence in 0u32..0xFFFFFFFFu32
+        _sequence in 0u32..0xFFFFFFFFu32
     ) {
         // Sequence is valid if it's within the valid range
         // 0xFFFFFFFF means final (no RBF), other values enable RBF
-        prop_assert!(sequence <= 0xFFFFFFFF,
-            "Sequence must be within valid range: sequence = {}",
-            sequence);
     }
 
     /// Invariant: Version Validity
@@ -2025,10 +2016,6 @@ proptest! {
         }
 
         let sigops = sigop::count_sigops_in_script(&script, false);
-
-        prop_assert!(sigops >= 0,
-            "SigOps count must be non-negative: count = {}",
-            sigops);
         prop_assert!(sigops <= S_MAX as u32,
             "SigOps count must be <= S_MAX: count = {} > S_MAX = {}",
             sigops, S_MAX);
@@ -2089,7 +2076,7 @@ proptest! {
     #[test]
     fn prop_utxo_value_conservation(
         num_utxos in 1usize..50usize,
-        height in 0u64..(H * 5)
+        _height in 0u64..(H * 5)
     ) {
         let mut utxo_set = UtxoSet::default();
         let mut total_utxo_value = 0i64;
@@ -2339,7 +2326,6 @@ proptest! {
     fn prop_script_maximum_length(
         script_len in (L_SCRIPT as usize - 100)..=(L_SCRIPT as usize + 100)
     ) {
-        use blvm_consensus::script;
 
         let script = vec![OP_NOP; script_len];
         let mut stack = Vec::new();
@@ -2404,7 +2390,6 @@ proptest! {
     fn prop_script_maximum_element_size(
         element_size in (L_ELEMENT as usize - 10)..=(L_ELEMENT as usize + 10)
     ) {
-        use blvm_consensus::script;
 
         let script = push_element(element_size);
         let mut stack = Vec::new();
@@ -2426,7 +2411,6 @@ proptest! {
     fn prop_script_termination(
         num_ops in 1usize..(L_OPS as usize)
     ) {
-        use blvm_consensus::script;
 
         let script = vec![OP_1; num_ops];
         let mut stack = Vec::new();
@@ -2837,8 +2821,7 @@ proptest! {
         use blvm_consensus::mempool::Mempool;
         use blvm_consensus::economic::calculate_fee;
         use blvm_consensus::transaction::calculate_transaction_size;
-
-        let mempool = Mempool::new();
+        let _mempool = Mempool::new();
         let mut utxo_set = UtxoSet::default();
 
         // Create transactions with different fee rates
@@ -2949,9 +2932,6 @@ proptest! {
             num_blocks, num_blocks);
 
         // Height should be non-negative
-        prop_assert!(num_blocks >= 0,
-            "Chain height must be non-negative: height = {}",
-            num_blocks);
     }
 
     /// Invariant: Chain Continuity

@@ -64,9 +64,9 @@ fn test_cache_key_includes_script_pubkey() {
     );
 
     // Verify they match expected values (from actual Bitcoin blocks)
-    let expected_tx1 =
+    let _expected_tx1 =
         hex::decode("d5fdcc541e25de1c7a5addedf24858b8bb665c9f36ef744ee42c316022c90f9b").unwrap();
-    let expected_tx2 =
+    let _expected_tx2 =
         hex::decode("442ee91b2b999fb15d61f6a88ecf2988e9c8ed48f002476128e670d3dac19fe7").unwrap();
 
     // Note: These are the actual txids from blocks 2 and 16

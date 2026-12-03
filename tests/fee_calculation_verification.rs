@@ -6,7 +6,7 @@
 //! Consensus-critical: Fee differences = different transaction acceptance
 
 use blvm_consensus::constants::*;
-use blvm_consensus::opcodes::{OP_1, OP_2, OP_3, OP_4};
+use blvm_consensus::opcodes::{OP_1, OP_2};
 use blvm_consensus::test_utils::create_test_utxo_set_two_outputs;
 use blvm_consensus::transaction::check_tx_inputs;
 use blvm_consensus::types::ValidationResult;

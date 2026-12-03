@@ -7,8 +7,7 @@ use blvm_consensus::constants::{
     DIFFICULTY_ADJUSTMENT_INTERVAL, MAX_TARGET, TARGET_TIME_PER_BLOCK,
 };
 use proptest::prelude::*;
-
-/// Property test: difficulty adjustment interval properties
+// Property test: difficulty adjustment interval properties
 proptest! {
     #[test]
     fn prop_difficulty_adjustment_interval_bounds(
@@ -18,7 +17,6 @@ proptest! {
         let is_adjustment_height = (height % DIFFICULTY_ADJUSTMENT_INTERVAL) == 0;
 
         // Height should be valid
-        prop_assert!(height >= 0);
 
         // Adjustment should occur at multiples of interval
         if is_adjustment_height && height > 0 {
@@ -28,8 +26,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: target is always positive and bounded
+// Property test: target is always positive and bounded
 proptest! {
     #[test]
     fn prop_target_bounds(
@@ -44,8 +41,7 @@ proptest! {
         prop_assert!(bits != 0);
     }
 }
-
-/// Property test: difficulty adjustment factor is clamped
+// Property test: difficulty adjustment factor is clamped
 proptest! {
     #[test]
     fn prop_difficulty_adjustment_clamping(
@@ -70,8 +66,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: work calculation is monotonically increasing
+// Property test: work calculation is monotonically increasing
 proptest! {
     #[test]
     fn prop_work_calculation_monotonic(
@@ -92,8 +87,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: difficulty adjustment respects bounds
+// Property test: difficulty adjustment respects bounds
 proptest! {
     #[test]
     fn prop_difficulty_adjustment_bounds(
@@ -116,8 +110,7 @@ proptest! {
         prop_assert!(prev_bits <= MAX_TARGET);
     }
 }
-
-/// Property test: proof-of-work hash is below target
+// Property test: proof-of-work hash is below target
 proptest! {
     #[test]
     fn prop_pow_hash_below_target(
@@ -133,8 +126,7 @@ proptest! {
         prop_assert!(hash_bytes.len() == 32);
     }
 }
-
-/// Property test: difficulty adjustment interval calculation
+// Property test: difficulty adjustment interval calculation
 proptest! {
     #[test]
     fn prop_difficulty_interval_calculation(
@@ -149,8 +141,7 @@ proptest! {
         prop_assert!((next_adjustment % DIFFICULTY_ADJUSTMENT_INTERVAL) == 0);
     }
 }
-
-/// Property test: target expansion respects maximum
+// Property test: target expansion respects maximum
 proptest! {
     #[test]
     fn prop_target_expansion_maximum(

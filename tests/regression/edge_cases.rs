@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Regression tests for edge cases and boundary conditions
 
 use blvm_consensus::constants::*;

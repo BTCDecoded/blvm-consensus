@@ -8,7 +8,7 @@ use blvm_consensus::{
     mining::calculate_merkle_root,
     optimizations::{prealloc_block_buffer, prealloc_tx_buffer},
     serialization::{block::serialize_block_header, transaction::serialize_transaction},
-    types::{BlockHeader, Hash, OutPoint, Transaction, TransactionInput, TransactionOutput},
+    types::{BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput},
 };
 
 /// Test that pre-allocated transaction buffer works correctly

@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! COV-C-02b: Script control-flow and VERIFY opcode coverage (IF/NOTIF/ELSE/ENDIF, MINIMALIF).
 
 use blvm_consensus::opcodes::{

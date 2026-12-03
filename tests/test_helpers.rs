@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Test helper utilities for CI-aware testing
 //!
 //! Provides utilities to detect CI environment and adjust test behavior

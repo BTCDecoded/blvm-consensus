@@ -23,17 +23,17 @@ pub fn extract_core_transaction_vectors(core_path: &str) -> Result<(), Box<dyn s
             println!("Found {} valid transaction test cases", cases.len());
 
             // Parse each test case
-            for (i, case) in cases.iter().enumerate() {
+            for (_i, case) in cases.iter().enumerate() {
                 if let Value::Array(test_case) = case {
                     // Skip string-only entries (comments)
                     if test_case.len() >= 2 && test_case[0].is_string() && test_case[1].is_string()
                     {
                         // Format: [[prevouts], serializedTx, flags]
                         if test_case.len() >= 3 {
-                            if let Value::Array(prevouts) = &test_case[0] {
-                                if let Value::String(tx_hex) = &test_case[1] {
+                            if let Value::Array(_prevouts) = &test_case[0] {
+                                if let Value::String(_tx_hex) = &test_case[1] {
                                     // Parse flags (can be string or array)
-                                    let flags = parse_flags(&test_case[2]);
+                                    let _flags = parse_flags(&test_case[2]);
 
                                     // Store or process this test vector
                                     // (Implementation would store in our test vector format)

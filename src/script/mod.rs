@@ -8277,6 +8277,7 @@ mod property_tests {
     /// Mathematical specification:
     /// ∀ inputs: verify_script(inputs) = verify_script(inputs)
     proptest! {
+        #[allow(deprecated)]
         #[test]
         fn prop_verify_script_deterministic(
             script_sig in prop::collection::vec(any::<u8>(), 0..20),

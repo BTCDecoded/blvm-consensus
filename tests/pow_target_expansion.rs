@@ -20,8 +20,7 @@ fn test_genesis_target_expansion() {
     let bits = 0x1d00ffff;
     let result = expand_target(bits);
     assert!(result.is_ok(), "Genesis target should expand successfully");
-
-    let target = result.unwrap();
+    let _target = result.unwrap();
 
     // Genesis target in hex: 0x00000000ffff0000000000000000000000000000000000000000000000000000
     // This is 65535 << (8 * 26) = 65535 * 256^26
@@ -45,8 +44,7 @@ fn test_minimum_exponent_expansion() {
         result.is_ok(),
         "Minimum exponent target should expand successfully"
     );
-
-    let target = result.unwrap();
+    let _target = result.unwrap();
     // Verify expansion succeeded (target is valid)
 }
 
@@ -71,8 +69,7 @@ fn test_zero_mantissa() {
     let bits = 0x1d000000;
     let result = expand_target(bits);
     assert!(result.is_ok(), "Zero mantissa should be valid");
-
-    let target = result.unwrap();
+    let _target = result.unwrap();
     // Zero mantissa should produce zero target (all words should be zero)
     // We verify by checking that the result is Ok (zero is a valid target)
 }
@@ -85,8 +82,7 @@ fn test_maximum_exponent() {
     let bits = 0x1d00ffff;
     let result = expand_target(bits);
     assert!(result.is_ok(), "Maximum exponent should be valid");
-
-    let target = result.unwrap();
+    let _target = result.unwrap();
     // Verify expansion succeeded (target is valid)
 }
 
@@ -127,8 +123,7 @@ fn test_typical_difficulty_target() {
         result.is_ok(),
         "Typical difficulty target should expand successfully"
     );
-
-    let target = result.unwrap();
+    let _target = result.unwrap();
     // Verify expansion succeeded (target is valid)
 }
 
@@ -140,8 +135,7 @@ fn test_exponent_4() {
     let bits = 0x040000ff;
     let result = expand_target(bits);
     assert!(result.is_ok(), "Exponent 4 should be valid");
-
-    let target = result.unwrap();
+    let _target = result.unwrap();
     // Verify expansion succeeded (target is valid)
 }
 

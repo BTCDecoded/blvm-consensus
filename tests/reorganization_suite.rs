@@ -2,6 +2,7 @@
 
 use blvm_consensus::mempool::Mempool;
 use blvm_consensus::opcodes::OP_1;
+#[allow(deprecated)]
 use blvm_consensus::reorganization::{
     BlockUndoLog, calculate_chain_work, reorganize_chain, reorganize_chain_with_witnesses,
     should_reorganize,
@@ -11,7 +12,7 @@ use blvm_consensus::{
     Block, BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput, UtxoSet,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Wall-clock stand-in for reorg connect validation (must exceed regtest block timestamps).
 const TEST_NETWORK_TIME: u64 = 2_000_000_000;
@@ -103,7 +104,7 @@ fn test_update_mempool_after_reorg_simple_removes_connected_tx() {
     use blvm_consensus::block::calculate_tx_id;
     use blvm_consensus::mempool::Mempool;
     use blvm_consensus::reorganization::{ReorganizationResult, update_mempool_after_reorg_simple};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     let block = chain(1).pop().expect("one block");
     let tx_id = calculate_tx_id(&block.transactions[0]);
@@ -135,7 +136,7 @@ fn test_update_mempool_after_reorg_with_lookup_removes_conflict() {
     use blvm_consensus::{
         Block, BlockHeader, OutPoint, Transaction, TransactionInput, TransactionOutput,
     };
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     let included = Transaction {
         version: 1,

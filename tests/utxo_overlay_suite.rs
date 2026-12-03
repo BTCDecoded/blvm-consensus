@@ -224,7 +224,6 @@ fn test_overlay_intra_block_spend_from_addition() {
 fn test_utxo_set_lookup_trait_helpers() {
     let mut base = UtxoSet::default();
     seed_utxo(&mut base, 0x05, 100);
-    use blvm_consensus::utxo_overlay::UtxoLookup as _;
     assert!(!base.is_empty());
     assert!(base.contains_key(&OutPoint {
         hash: [0x05; 32],

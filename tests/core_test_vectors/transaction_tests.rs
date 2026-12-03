@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! consensus transaction test vector integration
 
 #[path = "tx_loader.rs"]

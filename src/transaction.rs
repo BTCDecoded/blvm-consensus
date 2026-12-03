@@ -821,25 +821,6 @@ pub(crate) mod transaction_proptest {
             .boxed()
     }
 
-    pub fn arb_outpoint() -> impl Strategy<Value = OutPoint> {
-        (any::<[u8; 32]>(), any::<u32>()).prop_map(|(hash, index)| OutPoint { hash, index })
-    }
-
-    pub fn arb_utxo() -> impl Strategy<Value = UTXO> {
-        (
-            any::<i64>(),
-            prop::collection::vec(any::<u8>(), 0..40),
-            any::<u64>(),
-            any::<bool>(),
-        )
-            .prop_map(|(value, script_pubkey, height, is_coinbase)| UTXO {
-                value,
-                script_pubkey: script_pubkey.into(),
-                height,
-                is_coinbase,
-            })
-    }
-
     /// Minimal single-input transaction with one output of the given value.
     /// Used by `prop_output_value_bounds` to avoid inline Transaction boilerplate.
     pub fn make_tx_single_output(value: i64) -> Transaction {

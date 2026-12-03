@@ -267,8 +267,7 @@ fn test_taproot_key_path_spending() {
     // Key path: signature is validated against output key directly
     let output_key = [0x42u8; 32];
     let p2tr_script = create_p2tr_script(&output_key);
-
-    let tx = Transaction {
+    let _tx = Transaction {
         version: 1,
         inputs: vec![TransactionInput {
             prevout: OutPoint {
@@ -582,7 +581,7 @@ fn test_taproot_script_path_invalid_merkle_root() {
     // Test that invalid merkle root is rejected
     let script = vec![OP_1];
     let merkle_proof = vec![[1u8; 32]];
-    let correct_merkle_root = [2u8; 32];
+    let _correct_merkle_root = [2u8; 32];
     let wrong_merkle_root = [3u8; 32];
 
     // Should fail with wrong merkle root

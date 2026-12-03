@@ -40,7 +40,7 @@ fn test_mempool_duplicate_detection() {
     let utxo = UtxoSet::default();
 
     // Seed mempool so accept sees a duplicate (accept does not mutate pool)
-    let tx_id = mempool::calculate_tx_id(&tx);
+    let tx_id = blvm_consensus::block::calculate_tx_id(&tx);
     pool.insert(tx_id);
 
     let result =

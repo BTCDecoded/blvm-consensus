@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Tests for error paths and edge cases
 
 use blvm_consensus::mining::MiningResult;

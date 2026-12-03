@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use blvm_consensus::opcodes::{
     OP_0, OP_1, OP_1_RANGE_END, OP_1_RANGE_START, OP_2DROP, OP_ADD, OP_CHECKSIG, OP_DUP, OP_ELSE,
     OP_ENDIF, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, OP_IF, OP_MUL, OP_N_BASE, OP_RETURN,
-    OP_RIPEMD160, OP_SHA256, OP_SUB, OP_SWAP, OP_VERIFY,
+    OP_RIPEMD160, OP_SHA256, OP_SWAP, OP_VERIFY,
 };
 
 fn eval(script: &[u8], stack: &mut Vec<script::StackElement>) -> Result<bool, ConsensusError> {
@@ -49,8 +49,7 @@ fn push_data(data: &[u8]) -> Vec<u8> {
     script.extend_from_slice(data);
     script
 }
-
-/// Property test: OP_DUP duplicates stack top correctly
+// Property test: OP_DUP duplicates stack top correctly
 proptest! {
     #[test]
     fn prop_op_dup_duplicates(
@@ -66,8 +65,7 @@ proptest! {
         prop_assert_eq!(stack[1].as_slice(), item.as_slice());
     }
 }
-
-/// OP_EQUALVERIFY succeeds exactly when the two pushes are equal, and pops both.
+// OP_EQUALVERIFY succeeds exactly when the two pushes are equal, and pops both.
 proptest! {
     #[test]
     fn prop_script_with_op_equalverify(
@@ -87,8 +85,7 @@ proptest! {
         }
     }
 }
-
-/// OP_HASH160 pushes RIPEMD160(SHA256(input)).
+// OP_HASH160 pushes RIPEMD160(SHA256(input)).
 proptest! {
     #[test]
     fn prop_op_hash160_fixed_length(
@@ -104,8 +101,7 @@ proptest! {
         prop_assert_eq!(stack[0].as_slice(), expected.as_slice());
     }
 }
-
-/// An empty signature makes OP_CHECKSIG push false. A bare OP_CHECKSIG is a stack error.
+// An empty signature makes OP_CHECKSIG push false. A bare OP_CHECKSIG is a stack error.
 proptest! {
     #[test]
     fn prop_op_checksig_stack_requirements(
@@ -127,8 +123,7 @@ proptest! {
         }
     }
 }
-
-/// OP_1 through OP_16 push the byte `opcode - 0x50`.
+// OP_1 through OP_16 push the byte `opcode - 0x50`.
 proptest! {
     #[test]
     fn prop_op_1_to_16_values(
@@ -151,8 +146,7 @@ fn prop_op_0_pushes_empty() {
     assert_eq!(stack.len(), 1);
     assert!(stack[0].is_empty());
 }
-
-/// OP_IF / OP_ELSE selects the branch with CastToBool, then OP_ENDIF closes it.
+// OP_IF / OP_ELSE selects the branch with CastToBool, then OP_ENDIF closes it.
 proptest! {
     #[test]
     fn prop_script_with_op_if(
@@ -168,8 +162,7 @@ proptest! {
         prop_assert_eq!(stack[0].as_slice(), &[taken]);
     }
 }
-
-/// A direct push of 1..=75 bytes leaves those bytes on the stack.
+// A direct push of 1..=75 bytes leaves those bytes on the stack.
 proptest! {
     #[test]
     fn prop_pushdata_preserves_data(
@@ -183,8 +176,7 @@ proptest! {
         prop_assert_eq!(stack[0].as_slice(), data.as_slice());
     }
 }
-
-/// OP_ADD and OP_SUB push the minimal script number. OP_MUL is disabled.
+// OP_ADD and OP_SUB push the minimal script number. OP_MUL is disabled.
 proptest! {
     #[test]
     fn prop_script_arithmetic_opcodes(
@@ -210,8 +202,7 @@ proptest! {
         }
     }
 }
-
-/// OP_EQUAL pushes `[1]` when the numbers match and an empty element when they do not.
+// OP_EQUAL pushes `[1]` when the numbers match and an empty element when they do not.
 proptest! {
     #[test]
     fn prop_script_op_equal(
@@ -226,8 +217,7 @@ proptest! {
         prop_assert_eq!(stack[0].as_slice(), expect);
     }
 }
-
-/// OP_VERIFY succeeds exactly when the pushed number is nonzero, and then the stack is empty.
+// OP_VERIFY succeeds exactly when the pushed number is nonzero, and then the stack is empty.
 proptest! {
     #[test]
     fn prop_script_op_verify(
@@ -248,8 +238,7 @@ fn prop_script_op_return_always_fails() {
     let result = eval(&[OP_1, OP_RETURN], &mut stack);
     assert_eq!(result.unwrap(), false);
 }
-
-/// OP_SHA256 pushes the 32-byte SHA-256 digest.
+// OP_SHA256 pushes the 32-byte SHA-256 digest.
 proptest! {
     #[test]
     fn prop_op_sha256_fixed_length(
@@ -264,8 +253,7 @@ proptest! {
         prop_assert_eq!(stack[0].as_slice(), expected.as_slice());
     }
 }
-
-/// OP_RIPEMD160 pushes the 20-byte RIPEMD-160 digest.
+// OP_RIPEMD160 pushes the 20-byte RIPEMD-160 digest.
 proptest! {
     #[test]
     fn prop_op_ripemd160_fixed_length(
@@ -280,8 +268,7 @@ proptest! {
         prop_assert_eq!(stack[0].as_slice(), expected.as_slice());
     }
 }
-
-/// Pushing past `MAX_STACK_SIZE` is a stack-size error. The boundary itself is accepted.
+// Pushing past `MAX_STACK_SIZE` is a stack-size error. The boundary itself is accepted.
 proptest! {
     #[test]
     fn prop_stack_size_limit_enforced(
@@ -298,8 +285,7 @@ proptest! {
         }
     }
 }
-
-/// OP_2DROP removes two items. One item makes the opcode return false.
+// OP_2DROP removes two items. One item makes the opcode return false.
 proptest! {
     #[test]
     fn prop_script_op_2drop(
@@ -323,8 +309,7 @@ proptest! {
         }
     }
 }
-
-/// OP_SWAP exchanges the two numeric pushes.
+// OP_SWAP exchanges the two numeric pushes.
 proptest! {
     #[test]
     fn prop_script_op_swap(

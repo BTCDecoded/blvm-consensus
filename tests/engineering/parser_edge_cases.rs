@@ -5,7 +5,6 @@
 
 use blvm_consensus::serialization::varint::decode_varint;
 use blvm_consensus::serialization::{deserialize_block_header, deserialize_transaction};
-use blvm_consensus::*;
 
 #[test]
 fn test_varint_truncated_data() {

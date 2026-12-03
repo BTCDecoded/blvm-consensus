@@ -53,8 +53,7 @@ proptest! {
         .unwrap();
         let first_message = rejected_message(first);
         prop_assert!(!first_message.contains("already in mempool"));
-
-        pool.insert(mempool::calculate_tx_id(&tx));
+        pool.insert(blvm_consensus::block::calculate_tx_id(&tx));
         let second = mempool::accept_to_memory_pool(
             &tx, None, &utxo_set, &pool, 0, None, Network::Mainnet, None,
         )
@@ -199,7 +198,7 @@ proptest! {
                 0xffff_ffff,
                 vec![0x51],
             );
-            let id = mempool::calculate_tx_id(&tx);
+            let id = blvm_consensus::block::calculate_tx_id(&tx);
             prop_assert!(pool.insert(id));
             prop_assert!(pool.contains(&id));
             ids.push(id);
@@ -225,7 +224,7 @@ proptest! {
                 0xffff_ffff,
                 vec![0x51],
             );
-            prop_assert!(pool.insert(mempool::calculate_tx_id(&tx)));
+            prop_assert!(pool.insert(blvm_consensus::block::calculate_tx_id(&tx)));
         }
         prop_assert_eq!(pool.len(), tx_count);
         let again = spend_tx(
@@ -234,7 +233,7 @@ proptest! {
             0xffff_ffff,
             vec![0x51],
         );
-        prop_assert!(!pool.insert(mempool::calculate_tx_id(&again)));
+        prop_assert!(!pool.insert(blvm_consensus::block::calculate_tx_id(&again)));
         prop_assert_eq!(pool.len(), tx_count);
     }
 }

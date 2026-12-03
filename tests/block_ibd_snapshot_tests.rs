@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Validate and benchmark IBD snapshots.
 //!
 //! Correctness: cargo test -p blvm-consensus --test block_ibd_snapshot_tests --features production -- --ignored

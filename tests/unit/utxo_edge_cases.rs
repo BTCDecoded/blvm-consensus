@@ -15,8 +15,7 @@ fn make_utxo(value: i64, height: u64) -> UTXO {
         is_coinbase: false,
     }
 }
-
-/// Property test: UTXO set insertion maintains uniqueness
+// Property test: UTXO set insertion maintains uniqueness
 proptest! {
     #[test]
     fn prop_utxo_set_insertion_uniqueness(
@@ -46,8 +45,7 @@ proptest! {
         prop_assert!(utxo_set.len() <= outpoint_count);
     }
 }
-
-/// Property test: UTXO set removal maintains consistency
+// Property test: UTXO set removal maintains consistency
 proptest! {
     #[test]
     fn prop_utxo_set_removal_consistency(
@@ -75,8 +73,7 @@ proptest! {
         prop_assert_eq!(utxo_set.len(), initial_len - remove_len);
     }
 }
-
-/// Property test: UTXO value is non-negative
+// Property test: UTXO value is non-negative
 proptest! {
     #[test]
     fn prop_utxo_value_non_negative(
@@ -86,19 +83,17 @@ proptest! {
         prop_assert!(utxo.value >= 0, "UTXO value must be non-negative");
     }
 }
-
-/// Property test: UTXO height is non-negative
+// Property test: UTXO height is non-negative
 proptest! {
     #[test]
     fn prop_utxo_height_non_negative(
         height in 0u64..1000000u64
     ) {
         let utxo = make_utxo(1000, height);
-        prop_assert!(utxo.height >= 0, "UTXO height must be non-negative");
+        prop_assert_eq!(utxo.height, height);
     }
 }
-
-/// Property test: UTXO set query returns correct value
+// Property test: UTXO set query returns correct value
 proptest! {
     #[test]
     fn prop_utxo_set_query_correctness(
@@ -122,8 +117,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: UTXO set replacement updates value
+// Property test: UTXO set replacement updates value
 proptest! {
     #[test]
     fn prop_utxo_set_replacement(
@@ -153,8 +147,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: UTXO set iteration covers all entries
+// Property test: UTXO set iteration covers all entries
 proptest! {
     #[test]
     fn prop_utxo_set_iteration(
@@ -183,8 +176,7 @@ proptest! {
             "All inserted entries should be found during iteration");
     }
 }
-
-/// Property test: UTXO set size matches insertions (minus removals)
+// Property test: UTXO set size matches insertions (minus removals)
 proptest! {
     #[test]
     fn prop_utxo_set_size_consistency(

@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! COV-C-02g: verify_script coverage for common success/failure combinations.
 
 use blvm_consensus::opcodes::{OP_0, OP_1, OP_2, OP_3, OP_ADD, OP_EQUALVERIFY, OP_NIP, OP_VERIFY};

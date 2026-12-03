@@ -5,7 +5,6 @@
 
 use super::bip_test_helpers::*;
 use bitcoin_hashes::{Hash as BitcoinHash, sha256d};
-use blvm_consensus::constants::MAX_BLOCK_WEIGHT as u64;
 use blvm_consensus::opcodes::*;
 use blvm_consensus::script::verify_script_with_context_full;
 use blvm_consensus::segwit::*;
@@ -304,7 +303,7 @@ fn test_segwit_p2wpkh_validation() {
     let psp: Vec<&[u8]> = vec![utxo.script_pubkey.as_ref()];
 
     // For P2WPKH, witness replaces scriptSig
-    let witness_script = witness
+    let _witness_script = witness
         .iter()
         .flat_map(|w| w.iter().cloned())
         .collect::<Vec<u8>>();
@@ -389,8 +388,7 @@ fn test_segwit_p2wsh_validation() {
     let utxo = utxo_set.get(&input.prevout).unwrap();
     let pv = vec![utxo.value];
     let psp: Vec<&[u8]> = vec![utxo.script_pubkey.as_ref()];
-
-    let witness_script = witness
+    let _witness_script = witness
         .iter()
         .flat_map(|w| w.iter().cloned())
         .collect::<Vec<u8>>();

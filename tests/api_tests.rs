@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Comprehensive tests for the public ConsensusProof API
 
 use blvm_consensus::mempool::*;

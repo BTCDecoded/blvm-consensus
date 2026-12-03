@@ -1,8 +1,8 @@
+#![allow(deprecated)]
 //! Tests for memory optimizations in production mode
 
 #[cfg(feature = "production")]
 mod tests {
-    use blvm_consensus::constants::*;
     use blvm_consensus::opcodes::{OP_1, OP_2};
     use blvm_consensus::script::{SigVersion, *};
 

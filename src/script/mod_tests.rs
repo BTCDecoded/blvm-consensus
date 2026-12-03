@@ -675,6 +675,7 @@ fn test_eval_script_overflow() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn test_verify_script_simple() {
     let _script_sig = [0x51]; // OP_1
     let _script_pubkey = [0x51]; // OP_1
@@ -952,6 +953,7 @@ fn test_final_stack_false() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn test_verify_script_with_witness() {
     // OP_1 sig + OP_1 pubkey + OP_1 witness leaves 3 truthy items; top is truthy → success.
     let script_sig = vec![OP_1]; // OP_1
@@ -964,6 +966,7 @@ fn test_verify_script_with_witness() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn test_verify_script_failure() {
     // OP_0 pubkey pushes empty (falsy) item on top; verify_script returns false.
     let script_sig = vec![OP_1]; // OP_1 (truthy)

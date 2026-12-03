@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! COV-C-02e: OP_CHECKSIG / OP_CHECKSIGVERIFY coverage (eval + Core vectors + tx context).
 
 #[path = "core_test_vectors/script_tests.rs"]

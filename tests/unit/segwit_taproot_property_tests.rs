@@ -9,8 +9,7 @@ use blvm_consensus::taproot::validate_taproot_script;
 use blvm_consensus::types::*;
 use blvm_consensus::witness::validate_segwit_witness_structure;
 use proptest::prelude::*;
-
-/// Property test: transaction weight is always positive
+// Property test: transaction weight is always positive
 proptest! {
     #[test]
     fn prop_transaction_weight_positive(
@@ -48,8 +47,7 @@ proptest! {
         prop_assert_eq!(weight, base * 4 + extra);
     }
 }
-
-/// Property test: block weight respects maximum limit
+// Property test: block weight respects maximum limit
 proptest! {
     #[test]
     fn prop_block_weight_maximum(
@@ -92,8 +90,7 @@ proptest! {
         prop_assert_eq!(weight, 4 * (80 + 1 + tx_bytes));
     }
 }
-
-/// Property test: transaction weight formula consistency
+// Property test: transaction weight formula consistency
 proptest! {
     #[test]
         fn prop_transaction_weight_formula(
@@ -107,8 +104,7 @@ proptest! {
         prop_assert_eq!(weight, base_size * 4 + witness_size);
     }
 }
-
-/// Property test: SegWit witness data size bounds
+// Property test: SegWit witness data size bounds
 proptest! {
     #[test]
         fn prop_segwit_witness_bounds(
@@ -122,8 +118,7 @@ proptest! {
         prop_assert_eq!(valid, witness_item_count == 0 || witness_item_size <= 520);
     }
 }
-
-/// Property test: Taproot output validation
+// Property test: Taproot output validation
 proptest! {
     #[test]
         fn prop_taproot_output_valid(
@@ -138,8 +133,7 @@ proptest! {
         prop_assert_eq!(valid, expected);
     }
 }
-
-/// Property test: SegWit transaction size vs weight
+// Property test: SegWit transaction size vs weight
 proptest! {
     #[test]
     fn prop_segwit_size_weight_relationship(
@@ -153,8 +147,7 @@ proptest! {
         prop_assert_eq!(weight, (base_size * 3 + base_size + witness_size) as u64);
     }
 }
-
-/// Property test: witness commitment validation
+// Property test: witness commitment validation
 proptest! {
     #[test]
     fn prop_witness_commitment_valid(
@@ -173,8 +166,7 @@ proptest! {
         prop_assert_eq!(&script[6..38], &digest[..]);
     }
 }
-
-/// Property test: SegWit version validation
+// Property test: SegWit version validation
 proptest! {
     #[test]
     fn prop_segwit_version_valid(version in any::<u8>(), program_len in 1usize..=41usize) {
@@ -191,8 +183,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: Taproot key path vs script path
+// Property test: Taproot key path vs script path
 proptest! {
     #[test]
     fn prop_taproot_path_validation(sig_len in 63usize..=66usize) {
@@ -209,8 +200,7 @@ proptest! {
         prop_assert!(validate_taproot_witness_structure(&script_path, true).unwrap());
     }
 }
-
-/// Property test: block weight with mixed SegWit/non-SegWit
+// Property test: block weight with mixed SegWit/non-SegWit
 proptest! {
     #[test]
     fn prop_mixed_segwit_block_weight(
@@ -262,8 +252,7 @@ proptest! {
         }
     }
 }
-
-/// Property test: transaction weight increases with witness size
+// Property test: transaction weight increases with witness size
 proptest! {
     #[test]
     fn prop_transaction_weight_increases_with_witness(
@@ -287,8 +276,7 @@ proptest! {
         prop_assert!(weight_of(w2) >= weight_of(w1));
     }
 }
-
-/// Property test: SegWit discount factor (witness data counts less)
+// Property test: SegWit discount factor (witness data counts less)
 proptest! {
     #[test]
     fn prop_segwit_witness_discount(

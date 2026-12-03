@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 //! Integration tests for consensus validation
 
 use blvm_consensus::mining::calculate_merkle_root;

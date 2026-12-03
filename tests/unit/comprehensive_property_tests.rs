@@ -86,8 +86,7 @@ fn one_input(hash: [u8; 32], index: u32, script_sig: Vec<u8>) -> TransactionInpu
 fn is_valid(tx: &Transaction) -> bool {
     matches!(check_transaction(tx), Ok(ValidationResult::Valid))
 }
-
-/// The wire version is 32 bits. A wider value comes back as its low half.
+// The wire version is 32 bits. A wider value comes back as its low half.
 proptest! {
     #[test]
     fn prop_transaction_version_valid(low in any::<u32>()) {
@@ -97,8 +96,7 @@ proptest! {
         prop_assert_eq!(round_trip_tx(&wide).version, u64::from(low));
     }
 }
-
-/// The wire lock time is 32 bits.
+// The wire lock time is 32 bits.
 proptest! {
     #[test]
     fn prop_transaction_lock_time(low in any::<u32>()) {
@@ -108,8 +106,7 @@ proptest! {
         prop_assert_eq!(round_trip_tx(&wide).lock_time, u64::from(low));
     }
 }
-
-/// The wire sequence is 32 bits.
+// The wire sequence is 32 bits.
 proptest! {
     #[test]
     fn prop_transaction_sequence(low in any::<u32>()) {
@@ -120,8 +117,7 @@ proptest! {
         prop_assert_eq!(round_trip_tx(&tx).inputs[0].sequence, u64::from(low));
     }
 }
-
-/// Header nonce survives the 80-byte header encoding.
+// Header nonce survives the 80-byte header encoding.
 proptest! {
     #[test]
     fn prop_block_header_nonce(nonce in 0u64..=u32::MAX as u64) {
@@ -129,8 +125,7 @@ proptest! {
         prop_assert_eq!(round_trip_header(&header).nonce, nonce);
     }
 }
-
-/// Two inputs are valid exactly when their prevouts differ.
+// Two inputs are valid exactly when their prevouts differ.
 proptest! {
     #[test]
     fn prop_outpoint_hash_uniqueness(
@@ -148,8 +143,7 @@ proptest! {
         prop_assert_eq!(is_valid(&tx), hash1 != hash2);
     }
 }
-
-/// A coinbase prevout is the zero hash at index `0xffffffff`, and that pair round-trips.
+// A coinbase prevout is the zero hash at index `0xffffffff`, and that pair round-trips.
 proptest! {
     #[test]
     fn prop_outpoint_index_range(index in 0u32..=u32::MAX) {
@@ -159,8 +153,7 @@ proptest! {
         prop_assert_eq!(round_trip_tx(&tx).inputs[0].prevout.index, index);
     }
 }
-
-/// One output is valid exactly when its value is inside MoneyRange.
+// One output is valid exactly when its value is inside MoneyRange.
 proptest! {
     #[test]
     fn prop_transaction_output_value_bounds(which in 0usize..6usize) {
@@ -169,8 +162,7 @@ proptest! {
         prop_assert_eq!(is_valid(&tx), (0..=MAX_MONEY).contains(&value));
     }
 }
-
-/// A push larger than 520 bytes is a push-size error. A smaller push leaves those bytes.
+// A push larger than 520 bytes is a push-size error. A smaller push leaves those bytes.
 proptest! {
     #[test]
     fn prop_script_pubkey_size_bounds(script_size in 0usize..=530usize) {
@@ -199,8 +191,7 @@ proptest! {
         }
     }
 }
-
-/// Prevout hash and index survive transaction serialization.
+// Prevout hash and index survive transaction serialization.
 proptest! {
     #[test]
     fn prop_transaction_input_prevout(
@@ -213,8 +204,7 @@ proptest! {
         prop_assert_eq!(back.inputs[0].prevout.index, index);
     }
 }
-
-/// BIP54 timewarp compares the header timestamp with the period-boundary times.
+// BIP54 timewarp compares the header timestamp with the period-boundary times.
 proptest! {
     #[test]
     fn prop_block_timestamp_progression(
@@ -243,8 +233,7 @@ proptest! {
         prop_assert!(check_bip54_timewarp(&header, height, Some(&boundary), false));
     }
 }
-
-/// Header version survives the 80-byte encoding, including versions below 1.
+// Header version survives the 80-byte encoding, including versions below 1.
 proptest! {
     #[test]
     fn prop_block_header_version_consistency(version in -2i64..10i64) {
@@ -252,8 +241,7 @@ proptest! {
         prop_assert_eq!(round_trip_header(&header).version, version);
     }
 }
-
-/// A one-transaction merkle root is the transaction id. Two transactions hash the pair.
+// A one-transaction merkle root is the transaction id. Two transactions hash the pair.
 proptest! {
     #[test]
     fn prop_merkle_root_format(tag in 1u8..20u8) {
@@ -269,8 +257,7 @@ proptest! {
         prop_assert_eq!(mining::calculate_merkle_root(&[make_tx(1, u64::from(tag)), tx2]).unwrap(), sha256d(&pair));
     }
 }
-
-/// Previous-block hash survives the header encoding.
+// Previous-block hash survives the header encoding.
 proptest! {
     #[test]
     fn prop_prev_block_hash_format(prev_hash_bytes in prop::array::uniform32(any::<u8>())) {
@@ -279,8 +266,7 @@ proptest! {
         prop_assert_eq!(round_trip_header(&header).prev_block_hash, prev_hash_bytes);
     }
 }
-
-/// A coinbase scriptSig is valid exactly at lengths 2..=100.
+// A coinbase scriptSig is valid exactly at lengths 2..=100.
 proptest! {
     #[test]
     fn prop_coinbase_structure(script_len in 0usize..120usize) {
@@ -292,8 +278,7 @@ proptest! {
         prop_assert_eq!(is_valid(&tx), (2..=100).contains(&script_len));
     }
 }
-
-/// A transaction needs at least one output.
+// A transaction needs at least one output.
 proptest! {
     #[test]
     fn prop_transaction_output_count(output_count in 0usize..8usize) {
@@ -311,8 +296,7 @@ proptest! {
         prop_assert_eq!(is_valid(&tx), output_count > 0);
     }
 }
-
-/// A transaction needs at least one input, and distinct prevouts stay valid.
+// A transaction needs at least one input, and distinct prevouts stay valid.
 proptest! {
     #[test]
     fn prop_transaction_input_count(input_count in 0usize..8usize) {
@@ -331,8 +315,7 @@ proptest! {
         prop_assert_eq!(is_valid(&tx), input_count > 0);
     }
 }
-
-/// `is_coinbase` follows the transaction's prevout, whichever position it occupies.
+// `is_coinbase` follows the transaction's prevout, whichever position it occupies.
 proptest! {
     #[test]
     fn prop_block_coinbase_first(coinbase_first in any::<bool>()) {
@@ -347,8 +330,7 @@ proptest! {
         prop_assert_eq!(transaction::is_coinbase(&txs[1]), !coinbase_first);
     }
 }
-
-/// The 2..=100 scriptSig rule is coinbase-only. An ordinary input may use the same lengths.
+// The 2..=100 scriptSig rule is coinbase-only. An ordinary input may use the same lengths.
 proptest! {
     #[test]
     fn prop_script_sig_size_bounds(script_sig_size in 0usize..150usize) {
@@ -359,8 +341,7 @@ proptest! {
         prop_assert_eq!(is_valid(&coinbase), (2..=100).contains(&script_sig_size));
     }
 }
-
-/// Block weight counts the header and the transaction count at four bytes each.
+// Block weight counts the header and the transaction count at four bytes each.
 proptest! {
     #[test]
     fn prop_block_size_bounds(tx_count in 1usize..30usize) {

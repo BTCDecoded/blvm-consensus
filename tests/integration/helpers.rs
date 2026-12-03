@@ -1,3 +1,4 @@
+#![allow(dead_code, deprecated)]
 //! Shared helpers for integration tests (connect_block API, script verification).
 
 use blvm_consensus::opcodes::{OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4};

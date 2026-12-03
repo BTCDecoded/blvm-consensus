@@ -4,7 +4,6 @@
 //! These tests verify that our BIP implementations match BIP specification validation logic.
 
 use blvm_consensus::bip113::get_median_time_past;
-use blvm_consensus::constants::LOCKTIME_THRESHOLD;
 use blvm_consensus::opcodes::*;
 use blvm_consensus::script::{SigVersion, verify_script_with_context_full};
 use blvm_consensus::*;
