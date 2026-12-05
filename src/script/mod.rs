@@ -265,8 +265,36 @@ fn is_caching_disabled() -> bool {
 }
 
 #[cfg(feature = "production")]
-fn fast_paths_disabled() -> bool {
+pub(crate) fn fast_paths_disabled() -> bool {
     FAST_PATHS_DISABLED.load(Ordering::Relaxed)
+}
+
+#[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+#[inline]
+fn p2sh_p2pkh_soa_enabled() -> bool {
+    #[cfg(not(test))]
+    {
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| std::env::var_os("BLVM_P2SH_P2PKH_SOA").is_none_or(|v| v != "0"))
+    }
+    #[cfg(test)]
+    {
+        std::env::var_os("BLVM_P2SH_P2PKH_SOA").is_none_or(|v| v != "0")
+    }
+}
+
+#[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+#[inline]
+fn p2wpkh_soa_enabled() -> bool {
+    #[cfg(not(test))]
+    {
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| std::env::var_os("BLVM_P2WPKH_SOA").is_none_or(|v| v != "0"))
+    }
+    #[cfg(test)]
+    {
+        std::env::var_os("BLVM_P2WPKH_SOA").is_none_or(|v| v != "0")
+    }
 }
 
 /// Compute cache key for script verification (SHA256 prefix — not `DefaultHasher`).
@@ -1991,7 +2019,7 @@ fn verify_p2sh_p2pkh_redeem(
     #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
     if let Some((collector, global_idx)) = ecdsa_collect {
         // Default-on; set BLVM_P2SH_P2PKH_SOA=0 to disable.
-        if std::env::var_os("BLVM_P2SH_P2PKH_SOA").is_none_or(|v| v != "0") {
+        if p2sh_p2pkh_soa_enabled() {
             let compact = match blvm_secp256k1::ecdsa::ecdsa_der_to_compact(
                 der_sig,
                 strict_der,
@@ -2344,7 +2372,7 @@ fn finish_p2wpkh_ecdsa(
 
     #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
     if let Some((collector, global_idx)) = ecdsa_collect {
-        if std::env::var_os("BLVM_P2WPKH_SOA").is_none_or(|v| v != "0") {
+        if p2wpkh_soa_enabled() {
             let compact = match blvm_secp256k1::ecdsa::ecdsa_der_to_compact(
                 der_sig,
                 strict_der,
@@ -2674,7 +2702,7 @@ fn try_collect_witness_ecdsa(
     height: u64,
     network: crate::types::Network,
 ) -> Option<Result<bool>> {
-    if std::env::var_os("BLVM_P2WPKH_SOA").is_some_and(|v| v == "0") {
+    if !p2wpkh_soa_enabled() {
         return None;
     }
     let der_sig = &signature_bytes[..signature_bytes.len() - 1];
@@ -3165,7 +3193,7 @@ pub(crate) fn taproot_script_flags(flags: u32) -> bool {
 /// P2TR script-path tapscript P2PK fast path. Tapscript PUSH_32_BYTES <32-byte-pubkey> OP_CHECKSIG, witness [sig, script, control_block].
 #[cfg(feature = "production")]
 #[allow(clippy::too_many_arguments)]
-fn try_verify_p2tr_scriptpath_p2pk_fast_path(
+pub(crate) fn try_verify_p2tr_scriptpath_p2pk_fast_path(
     script_sig: &ByteString,
     script_pubkey: &[u8],
     witness: &crate::witness::Witness,
@@ -3298,7 +3326,7 @@ fn verify_p2tr_keypath_witness(
 
 #[cfg(feature = "production")]
 #[allow(clippy::too_many_arguments)]
-fn try_verify_p2tr_keypath_fast_path(
+pub(crate) fn try_verify_p2tr_keypath_fast_path(
     script_sig: &ByteString,
     script_pubkey: &[u8],
     witness: &crate::witness::Witness,
@@ -3323,20 +3351,31 @@ fn try_verify_p2tr_keypath_fast_path(
         return None;
     }
     // Key-path: one stack element after optional annex strip (BIP340 Schnorr check).
-    let (witness_body, _) = crate::taproot::strip_taproot_annex(witness);
+    let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex(witness);
     if witness_body.len() != 1 {
         return None;
     }
-    crate::bip348::try_parse_taproot_schnorr_witness_sig(&witness_body[0])?;
-    Some(verify_p2tr_keypath_witness(
-        script_pubkey,
-        witness,
-        tx,
-        input_index,
-        prevout_values,
-        prevout_script_pubkeys,
-        schnorr_collector,
-    ))
+    let (sig_bytes, sighash_type) =
+        crate::bip348::try_parse_taproot_schnorr_witness_sig(&witness_body[0])?;
+    let output_key = &script_pubkey[2..34];
+    Some(
+        crate::taproot::compute_taproot_signature_hash(
+            tx,
+            input_index,
+            prevout_values,
+            prevout_script_pubkeys,
+            sighash_type,
+            annex_hash.as_ref(),
+        )
+        .and_then(|sighash| {
+            crate::bip348::verify_tapscript_schnorr_signature(
+                &sighash,
+                output_key,
+                &sig_bytes,
+                schnorr_collector,
+            )
+        }),
+    )
 }
 
 #[cfg_attr(feature = "spec-lock", spec_locked("5.2", "VerifyScript"))]
