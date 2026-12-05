@@ -381,6 +381,22 @@ fn use_ecdsa_batch_collect() -> bool {
     })
 }
 
+/// Opt-out: `BLVM_P2WPKH_IBD_ARM=0` disables inline P2WPKH/nested-P2WPKH IBD fast arms.
+/// Cached once in non-test builds to avoid per-input global `ENV_LOCK` contention across workers.
+#[cfg(all(feature = "production", feature = "rayon"))]
+#[inline]
+fn p2wpkh_ibd_arm_enabled() -> bool {
+    #[cfg(not(test))]
+    {
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(|| std::env::var_os("BLVM_P2WPKH_IBD_ARM").is_none_or(|v| v != "0"))
+    }
+    #[cfg(test)]
+    {
+        std::env::var_os("BLVM_P2WPKH_IBD_ARM").is_none_or(|v| v != "0")
+    }
+}
+
 /// HASH160(pubkey) from a standard P2PKH scriptSig (`<sig> <pubkey>`).
 #[cfg(feature = "production")]
 fn try_precompute_p2pkh_hash160(script_sig: &[u8]) -> Option<[u8; 20]> {
@@ -1506,7 +1522,7 @@ fn validate_production_transactions<'a, 'b>(
 
                             // Nested P2WPKH-in-P2SH IBD arm (default-on; BLVM_P2WPKH_IBD_ARM=0 disables).
                             // Must require 22-byte P2WPKH redeem: P2WSH-in-P2SH also has wit.len()==2.
-                            if std::env::var_os("BLVM_P2WPKH_IBD_ARM").is_none_or(|v| v != "0")
+                            if p2wpkh_ibd_arm_enabled()
                                 && session.activation.is_fork_active(ForkId::SegWit, height)
                                 && (flags & 0x01) != 0
                                 && spk_len == 23
@@ -1579,7 +1595,7 @@ fn validate_production_transactions<'a, 'b>(
                             }
 
                             // Native P2WPKH IBD arm (default-on; BLVM_P2WPKH_IBD_ARM=0 disables).
-                            if std::env::var_os("BLVM_P2WPKH_IBD_ARM").is_none_or(|v| v != "0")
+                            if p2wpkh_ibd_arm_enabled()
                                 && session.activation.is_fork_active(ForkId::SegWit, height)
                                 && spk_len == 22
                                 && script_pubkey[0] == OP_0
@@ -2041,7 +2057,7 @@ fn validate_production_transactions<'a, 'b>(
                                 }
                                 // Nested P2WPKH-in-P2SH IBD arm (default-on; BLVM_P2WPKH_IBD_ARM=0 disables).
                                 // Require 22-byte P2WPKH redeem (P2WSH-in-P2SH also has wit.len()==2).
-                                if std::env::var_os("BLVM_P2WPKH_IBD_ARM").is_none_or(|v| v != "0")
+                                if p2wpkh_ibd_arm_enabled()
                                     && session
                                         .activation
                                         .is_fork_active(ForkId::SegWit, block_height_s)
@@ -2128,7 +2144,7 @@ fn validate_production_transactions<'a, 'b>(
                                     }
                                 }
                                 // Native P2WPKH IBD arm (default-on; BLVM_P2WPKH_IBD_ARM=0 disables).
-                                if std::env::var_os("BLVM_P2WPKH_IBD_ARM").is_none_or(|v| v != "0")
+                                if p2wpkh_ibd_arm_enabled()
                                     && session
                                         .activation
                                         .is_fork_active(ForkId::SegWit, block_height_s)
@@ -2351,6 +2367,104 @@ fn validate_production_transactions<'a, 'b>(
                                                 }),
                                         );
                                         continue;
+                                    }
+                                }
+                                // Direct P2TR (Taproot key-path + P2PK script-path) IBD arm:
+                                // bypasses `ScriptCheckQueue::run_check_with_refs` + legacy
+                                // fast-path cascade on 30–60% of post-Taproot inputs while
+                                // reusing the per-tx `Bip341PrecomputedHashes` slot.
+                                if !crate::script::fast_paths_disabled()
+                                    && spk_len == 34
+                                    && script_pubkey[0] == OP_1
+                                    && script_pubkey[1] == PUSH_32_BYTES
+                                    && tx.inputs[c.input_idx].script_sig.is_empty()
+                                    && crate::script::taproot_script_flags(flags_s)
+                                    && session
+                                        .activation
+                                        .is_fork_active(ForkId::Taproot, block_height_s)
+                                {
+                                    if let Some(witness) = session
+                                        .witness_buffer
+                                        .get(ctx.tx_index)
+                                        .and_then(|w| w.get(c.input_idx))
+                                        .filter(|w| !is_witness_empty(w))
+                                    {
+                                        let (pv_base, pv_count) = ctx.prevout_values_range;
+                                        let prevout_slice = &pv[pv_base..][..pv_count];
+                                        if c.tx_ctx_idx != cached_ctx_for_refs {
+                                            refs_buf.clear();
+                                            let (spi_base, spi_count) =
+                                                ctx.script_pubkey_indices_range;
+                                            for j in 0..spi_count {
+                                                let (start, len) = spi[spi_base + j];
+                                                refs_buf.push(if start + len <= buffer.len() {
+                                                    &buffer[start..start + len]
+                                                } else {
+                                                    &[]
+                                                });
+                                            }
+                                            cached_ctx_for_refs = c.tx_ctx_idx;
+                                        }
+                                        let bip341_ref = tx_bip341_slots
+                                            .get(c.tx_ctx_idx)
+                                            .and_then(|opt| opt.as_ref())
+                                            .map(|cell| {
+                                                cell.get_or_init(|| {
+                                                    crate::taproot::Bip341PrecomputedHashes::compute(
+                                                        tx,
+                                                        prevout_slice,
+                                                        &refs_buf,
+                                                    )
+                                                })
+                                            });
+                                        let _bip341_guard =
+                                            crate::taproot::Bip341ActiveGuard::enter(bip341_ref);
+                                        let p2tr_res =
+                                            crate::script::try_verify_p2tr_keypath_fast_path(
+                                                &tx.inputs[c.input_idx].script_sig,
+                                                script_pubkey,
+                                                witness,
+                                                flags_s,
+                                                tx,
+                                                c.input_idx,
+                                                prevout_slice,
+                                                &refs_buf,
+                                                Some(block_height_s),
+                                                network_s,
+                                                session.schnorr_collector.as_deref(),
+                                            )
+                                            .or_else(|| {
+                                                crate::script::try_verify_p2tr_scriptpath_p2pk_fast_path(
+                                                    &tx.inputs[c.input_idx].script_sig,
+                                                    script_pubkey,
+                                                    witness,
+                                                    flags_s,
+                                                    tx,
+                                                    c.input_idx,
+                                                    prevout_slice,
+                                                    &refs_buf,
+                                                    Some(block_height_s),
+                                                    network_s,
+                                                    session.schnorr_collector.as_deref(),
+                                                )
+                                            });
+                                        if let Some(result) = p2tr_res {
+                                            serial_results.push(
+                                                result
+                                                    .or_else(crate::script_err_as_false)
+                                                    .map(|v| (c.tx_ctx_idx, v))
+                                                    .map_err(|e| {
+                                                        ConsensusError::BlockValidation(
+                                                            format!(
+                                                                "P2TR tx {} input {}: {}",
+                                                                ctx.tx_index, c.input_idx, e
+                                                            )
+                                                            .into(),
+                                                        )
+                                                    }),
+                                            );
+                                            continue;
+                                        }
                                     }
                                 }
                                 // Fallback: full interpreter — reuse refs_buf across same-tx checks.
