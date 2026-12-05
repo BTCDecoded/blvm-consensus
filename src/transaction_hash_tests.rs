@@ -776,3 +776,35 @@ fn test_batch_sighash_single_input_index_ge_outputs() {
         "SIGHASH_SINGLE with input_index>=outputs.len() must return 0x0000...0001"
     );
 }
+
+#[cfg(feature = "production")]
+#[test]
+fn tls_sighash_cache_defaults_stay_bounded_for_low_ram_hosts() {
+    assert_eq!(
+        super::parse_sighash_midstate_cache_size(None),
+        super::DEFAULT_SIGHASH_MIDSTATE_CACHE_SIZE
+    );
+    assert_eq!(
+        super::parse_sighash_cache_size(None),
+        super::DEFAULT_SIGHASH_CACHE_SIZE
+    );
+    assert!(
+        super::DEFAULT_SIGHASH_MIDSTATE_CACHE_SIZE <= 8_192,
+        "midstate TLS cache must stay small per thread (was 1M = ~220 MiB/thread)"
+    );
+    assert!(
+        super::DEFAULT_SIGHASH_CACHE_SIZE <= 8_192,
+        "sighash TLS cache must stay small per thread (was 256k = ~30 MiB/thread)"
+    );
+    assert_eq!(super::parse_sighash_midstate_cache_size(Some("16")), 64);
+    assert_eq!(
+        super::parse_sighash_midstate_cache_size(Some("65536")),
+        65_536
+    );
+    assert_eq!(
+        super::parse_sighash_midstate_cache_size(Some("99999999")),
+        2_097_152
+    );
+    assert_eq!(super::parse_sighash_cache_size(Some("0")), 64);
+    assert_eq!(super::parse_sighash_cache_size(Some("16384")), 16_384);
+}

@@ -248,18 +248,33 @@ pub struct SighashCacheKey {
 pub type SighashMidstateCache =
     std::sync::Arc<std::sync::Mutex<FxHashMap<SighashCacheKey, [u8; 32]>>>;
 
+/// Default per-thread capacity for `SIGHASH_MIDSTATE_CACHE`.
+///
+/// `SighashCacheKey` includes `tx_id`, so entries can only hit within the same transaction
+/// (for example, legacy multisig or multi-check scripts). Keeping 1M historical entries per
+/// worker thread previously burned ~220 MiB/thread (~5.3 GiB on 24 threads, ~1.8 GiB on 8
+/// threads) of invisible, un-evictable RAM during IBD for ~0% cross-block hit rate.
+#[cfg(feature = "production")]
+pub(crate) const DEFAULT_SIGHASH_MIDSTATE_CACHE_SIZE: usize = 4_096;
+
+#[cfg(feature = "production")]
+pub(crate) fn parse_sighash_midstate_cache_size(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(DEFAULT_SIGHASH_MIDSTATE_CACHE_SIZE)
+        .clamp(64, 2_097_152)
+}
+
 /// Thread-local sighash cache. Avoids Mutex contention across script-check workers.
 /// Used when block validation passes None. Entries are bound to one transaction.
-/// LRU-bounded: unbounded growth OOM'd sort-merge step6 at ~450k blocks (~80 GiB RSS).
+/// Bounded to a small L2/L3-friendly LRU so multi-thread IBD does not burn GiBs of
+/// un-evictable TLS memory on low-RAM hosts.
 #[cfg(feature = "production")]
 thread_local! {
     static SIGHASH_MIDSTATE_CACHE: RefCell<LruCache<SighashCacheKey, [u8; 32]>> = RefCell::new({
-        // ATTR-rebind: P2PKH/sighash host binds collect HOL — larger TLS LRU (was 256k).
-        let cap = std::env::var("BLVM_SIGHASH_MIDSTATE_CACHE_SIZE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1_048_576)
-            .clamp(65_536, 2_097_152);
+        let cap = parse_sighash_midstate_cache_size(
+            std::env::var("BLVM_SIGHASH_MIDSTATE_CACHE_SIZE").ok().as_deref(),
+        );
         LruCache::new(std::num::NonZeroUsize::new(cap).unwrap())
     });
 }
@@ -320,18 +335,32 @@ fn legacy_sighash_tx_id(tx: &Transaction) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Default per-thread capacity for `SIGHASH_CACHE`.
+///
+/// Caches only the final 32-byte SHA256 step (`first_hash -> double-SHA256`). Keeping 256k
+/// entries per thread previously burned ~30 MiB/thread (~750–980 MiB on 24–32 threads) of
+/// un-evictable TLS RAM and caused L3 misses slower than recomputing SHA256.
+#[cfg(feature = "production")]
+pub(crate) const DEFAULT_SIGHASH_CACHE_SIZE: usize = 4_096;
+
+#[cfg(feature = "production")]
+pub(crate) fn parse_sighash_cache_size(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(DEFAULT_SIGHASH_CACHE_SIZE)
+        .clamp(64, 2_097_152)
+}
+
 /// Sighash cache: first_hash (SHA256 of preimage) -> final hash (double-SHA256).
 /// Thread-local to avoid Mutex contention across script-check workers.
 /// Saves one SHA256 per cache hit. LRU evicts oldest entries when capacity reached.
-/// Capacity: 256k default (BLVM_SIGHASH_CACHE_SIZE); 65k min. IBD: larger helps reorg/assumeutxo.
+/// Capacity: 4k default (BLVM_SIGHASH_CACHE_SIZE); 64 min.
 #[cfg(feature = "production")]
 thread_local! {
     static SIGHASH_CACHE: RefCell<LruCache<[u8; 32], [u8; 32]>> = RefCell::new({
-        let cap = std::env::var("BLVM_SIGHASH_CACHE_SIZE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(262_144)
-            .clamp(65_536, 2_097_152);
+        let cap = parse_sighash_cache_size(
+            std::env::var("BLVM_SIGHASH_CACHE_SIZE").ok().as_deref(),
+        );
         LruCache::new(std::num::NonZeroUsize::new(cap).unwrap())
     });
 }
