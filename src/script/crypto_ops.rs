@@ -57,11 +57,25 @@ impl CachedHash {
 }
 
 #[cfg(feature = "production")]
+const DEFAULT_SCRIPT_HASH_CACHE_SIZE: usize = 4_096;
+
+#[cfg(feature = "production")]
+fn parse_script_hash_cache_size(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(DEFAULT_SCRIPT_HASH_CACHE_SIZE)
+        .clamp(64, 65_536)
+}
+
+#[cfg(feature = "production")]
 thread_local! {
     static HASH_CACHE: std::cell::RefCell<lru::LruCache<[u8; 32], CachedHash>> = std::cell::RefCell::new({
         use lru::LruCache;
         use std::num::NonZeroUsize;
-        LruCache::new(NonZeroUsize::new(25_000).unwrap())
+        let cap = parse_script_hash_cache_size(
+            std::env::var("BLVM_SCRIPT_HASH_CACHE_SIZE").ok().as_deref(),
+        );
+        LruCache::new(NonZeroUsize::new(cap).unwrap())
     });
 }
 

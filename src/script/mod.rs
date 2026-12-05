@@ -3179,7 +3179,6 @@ fn try_verify_p2tr_scriptpath_p2pk_fast_path(
     schnorr_collector: Option<&crate::bip348::SchnorrSignatureCollector>,
 ) -> Option<Result<bool>> {
     use crate::activation::taproot_active_at_height;
-    use crate::taproot::parse_taproot_script_path_witness;
 
     if !taproot_script_flags(flags) || !taproot_active_at_height(block_height, network) {
         return None;
@@ -3190,36 +3189,41 @@ fn try_verify_p2tr_scriptpath_p2pk_fast_path(
     if !script_sig.is_empty() {
         return None;
     }
-    if witness.len() < 2 {
+    if witness.len() < 3 {
         return None;
     }
-    let mut output_key = [0u8; 32];
-    output_key.copy_from_slice(&script_pubkey[2..34]);
     let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex(witness);
-    let parsed = match parse_taproot_script_path_witness(&witness_body, &output_key) {
-        Ok(Some(p)) => p,
-        Ok(None) | Err(_) => return None,
-    };
-    let (tapscript, stack_items, control_block) = parsed;
-    if control_block.leaf_version != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT {
+    // Cheap shape checks BEFORE control-block SHA-256 + secp256k1 key tweak so Ordinals
+    // and non-P2PK Tapscripts do not pay duplicate crypto on fast-path miss.
+    if witness_body.len() != 3 {
         return None;
     }
+    let control_block = &witness_body[2];
+    if control_block.is_empty()
+        || (control_block[0] & 0xfe) != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
+    {
+        return None;
+    }
+    let tapscript = &witness_body[1];
     if tapscript.len() != 34 || tapscript[0] != PUSH_32_BYTES || tapscript[33] != OP_CHECKSIG {
         return None;
     }
-    if stack_items.len() != 1 {
-        return None;
-    }
     let (sig_bytes, sighash_type) =
-        crate::bip348::try_parse_taproot_schnorr_witness_sig(stack_items[0].as_ref())?;
+        crate::bip348::try_parse_taproot_schnorr_witness_sig(witness_body[0].as_ref())?;
+    let mut output_key = [0u8; 32];
+    output_key.copy_from_slice(&script_pubkey[2..34]);
+    let leaf_hash =
+        match crate::taproot::verify_taproot_script_path_borrowed(&witness_body, &output_key) {
+            Ok(Some(h)) => h,
+            Ok(None) | Err(_) => return None,
+        };
     let pubkey_32 = &tapscript[1..33];
-    let sighash = crate::taproot::compute_tapscript_signature_hash(
+    let sighash = crate::taproot::compute_tapscript_signature_hash_with_leaf_hash(
         tx,
         input_index,
         prevout_values,
         prevout_script_pubkeys,
-        &tapscript,
-        control_block.leaf_version,
+        &leaf_hash,
         0xffff_ffff,
         sighash_type,
         annex_hash.as_ref(),
@@ -3595,6 +3599,22 @@ pub fn verify_script_with_context_full(
                 FAST_PATH_P2WSH.fetch_add(1, Ordering::Relaxed);
                 return result;
             }
+            if let Some(result) = try_verify_p2tr_keypath_fast_path(
+                script_sig,
+                script_pubkey,
+                wit,
+                flags,
+                tx,
+                input_index,
+                prevout_values,
+                prevout_script_pubkeys,
+                block_height,
+                network,
+                schnorr_collector,
+            ) {
+                FAST_PATH_P2TR.fetch_add(1, Ordering::Relaxed);
+                return result;
+            }
             if let Some(result) = try_verify_p2tr_scriptpath_p2pk_fast_path(
                 script_sig,
                 script_pubkey,
@@ -3625,22 +3645,6 @@ pub fn verify_script_with_context_full(
                 schnorr_collector,
             ) {
                 FAST_PATH_UNEXEC_IF.fetch_add(1, Ordering::Relaxed);
-                return result;
-            }
-            if let Some(result) = try_verify_p2tr_keypath_fast_path(
-                script_sig,
-                script_pubkey,
-                wit,
-                flags,
-                tx,
-                input_index,
-                prevout_values,
-                prevout_script_pubkeys,
-                block_height,
-                network,
-                schnorr_collector,
-            ) {
-                FAST_PATH_P2TR.fetch_add(1, Ordering::Relaxed);
                 return result;
             }
         }

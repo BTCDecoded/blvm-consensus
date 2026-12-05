@@ -757,6 +757,10 @@ fn validate_production_transactions<'a, 'b>(
         #[cfg(all(feature = "production", feature = "rayon"))]
         let mut tx_contexts: Vec<crate::checkqueue::TxScriptContext> = Vec::new();
         #[cfg(all(feature = "production", feature = "rayon"))]
+        let mut tx_bip341_slots: Vec<
+            Option<std::sync::OnceLock<crate::taproot::Bip341PrecomputedHashes>>,
+        > = Vec::new();
+        #[cfg(all(feature = "production", feature = "rayon"))]
         let results_arc = Arc::new(crossbeam_queue::SegQueue::new());
         // Block-level buffers: build as local Vecs, freeze to Arc before session (immutable for workers).
         #[cfg(all(feature = "production", feature = "rayon"))]
@@ -1080,7 +1084,30 @@ fn validate_production_transactions<'a, 'b>(
                 let flags = tx_flags_i;
 
                 #[cfg(feature = "production")]
-                let bip143 = if has_wit_i {
+                let (needs_bip143, has_p2tr_input) = {
+                    let (spi_base, spi_count) = script_pubkey_indices_range;
+                    let spi = script_pubkey_indices_vec.as_slice();
+                    let buf = script_pubkey_vec.as_slice();
+                    let mut any_non_p2tr = false;
+                    let mut any_p2tr = false;
+                    for j in 0..spi_count {
+                        let (start, len) = spi[spi_base + j];
+                        let spk = if start + len <= buf.len() {
+                            &buf[start..start + len]
+                        } else {
+                            &[]
+                        };
+                        if spk.len() == 34 && spk[0] == OP_1 && spk[1] == PUSH_32_BYTES {
+                            any_p2tr = true;
+                        } else {
+                            any_non_p2tr = true;
+                        }
+                    }
+                    (any_non_p2tr, any_p2tr)
+                };
+
+                #[cfg(feature = "production")]
+                let bip143 = if has_wit_i && needs_bip143 {
                     // Production compute() ignores prevout_values/script_pubkeys; pass empty to avoid alloc
                     Some(crate::transaction_hash::Bip143PrecomputedHashes::compute(
                         tx,
@@ -1104,6 +1131,11 @@ fn validate_production_transactions<'a, 'b>(
                     ecdsa_index_base,
                     #[cfg(feature = "production")]
                     sighash_midstate_cache: None, // thread-local used when None
+                });
+                tx_bip341_slots.push(if has_p2tr_input && tx.inputs.len() >= 2 {
+                    Some(std::sync::OnceLock::new())
+                } else {
+                    None
                 });
 
                 // Build ScriptChecks in first loop (single pass).
@@ -1772,6 +1804,20 @@ fn validate_production_transactions<'a, 'b>(
                                     }
                                 })
                                 .collect();
+                            let bip341_ref = tx_bip341_slots
+                                .get(c.tx_ctx_idx)
+                                .and_then(|opt| opt.as_ref())
+                                .map(|cell| {
+                                    cell.get_or_init(|| {
+                                        crate::taproot::Bip341PrecomputedHashes::compute(
+                                            tx,
+                                            prevout_slice,
+                                            &refs,
+                                        )
+                                    })
+                                });
+                            let _bip341_guard =
+                                crate::taproot::Bip341ActiveGuard::enter(bip341_ref);
                             let valid = crate::checkqueue::ScriptCheckQueue::run_check_with_refs(
                                 c,
                                 session,
@@ -2325,6 +2371,20 @@ fn validate_production_transactions<'a, 'b>(
                                 }
                                 #[cfg(all(feature = "production", feature = "profile"))]
                                 let _arm_t0 = std::time::Instant::now();
+                                let bip341_ref = tx_bip341_slots
+                                    .get(c.tx_ctx_idx)
+                                    .and_then(|opt| opt.as_ref())
+                                    .map(|cell| {
+                                        cell.get_or_init(|| {
+                                            crate::taproot::Bip341PrecomputedHashes::compute(
+                                                tx,
+                                                prevout_slice,
+                                                &refs_buf,
+                                            )
+                                        })
+                                    });
+                                let _bip341_guard =
+                                    crate::taproot::Bip341ActiveGuard::enter(bip341_ref);
                                 let valid =
                                     crate::checkqueue::ScriptCheckQueue::run_check_with_refs(
                                         c,
@@ -3492,7 +3552,11 @@ pub(crate) fn connect_block_inner<'a>(
                     .map(|ctx| ctx.median_time_past)
                     .filter(|&mtp| mtp > 0);
                 #[cfg(feature = "production")]
-                let bip143_hashes = if has_witness {
+                let needs_bip143 = prevout_script_pubkeys_reusable
+                    .iter()
+                    .any(|spk| !(spk.len() == 34 && spk[0] == OP_1 && spk[1] == PUSH_32_BYTES));
+                #[cfg(feature = "production")]
+                let bip143_hashes = if has_witness && needs_bip143 {
                     Some(crate::transaction_hash::Bip143PrecomputedHashes::compute(
                         tx,
                         &prevout_values_reusable,
