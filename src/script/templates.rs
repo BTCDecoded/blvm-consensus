@@ -360,7 +360,6 @@ pub fn try_verify_p2tr_unexec_if_fast_path(
     schnorr_collector: Option<&crate::bip348::SchnorrSignatureCollector>,
 ) -> Option<Result<bool>> {
     use crate::activation::taproot_active_at_height;
-    use crate::taproot::parse_taproot_script_path_witness;
 
     if !crate::script::taproot_script_flags(flags)
         || !taproot_active_at_height(block_height, network)
@@ -373,39 +372,43 @@ pub fn try_verify_p2tr_unexec_if_fast_path(
     if !script_sig.is_empty() {
         return None;
     }
-    if witness.len() < 2 {
+    if witness.len() < 3 {
         return None;
     }
-    let mut output_key = [0u8; 32];
-    output_key.copy_from_slice(&script_pubkey[2..34]);
     let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex(witness);
-    let parsed = match parse_taproot_script_path_witness(&witness_body, &output_key) {
-        Ok(Some(p)) => p,
-        Ok(None) | Err(_) => return None,
-    };
-    let (tapscript, stack_items, control_block) = parsed;
-    if control_block.leaf_version != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT {
+    // Cheap shape + template scan BEFORE control-block SHA-256 + secp256k1 key tweak
+    // so non-envelope Tapscripts do not pay duplicate crypto before interpreter fallback.
+    if witness_body.len() != 3 {
         return None;
     }
-    if stack_items.len() != 1 {
+    let control_block = &witness_body[2];
+    if control_block.is_empty()
+        || (control_block[0] & 0xfe) != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
+    {
         return None;
     }
+    let (sig_bytes, sighash_type) =
+        crate::bip348::try_parse_taproot_schnorr_witness_sig(witness_body[0].as_ref())?;
     let ScriptTemplate::UnexecIf {
         remainder: UnexecIfRemainder::TapChecksig { pubkey },
         ..
-    } = scan(tapscript.as_ref())
+    } = scan(witness_body[1].as_ref())
     else {
         return None;
     };
-    let (sig_bytes, sighash_type) =
-        crate::bip348::try_parse_taproot_schnorr_witness_sig(stack_items[0].as_ref())?;
-    let sighash = crate::taproot::compute_tapscript_signature_hash(
+    let mut output_key = [0u8; 32];
+    output_key.copy_from_slice(&script_pubkey[2..34]);
+    let leaf_hash =
+        match crate::taproot::verify_taproot_script_path_borrowed(&witness_body, &output_key) {
+            Ok(Some(h)) => h,
+            Ok(None) | Err(_) => return None,
+        };
+    let sighash = crate::taproot::compute_tapscript_signature_hash_with_leaf_hash(
         tx,
         input_index,
         prevout_values,
         prevout_script_pubkeys,
-        tapscript.as_ref(),
-        control_block.leaf_version,
+        &leaf_hash,
         0xffff_ffff,
         sighash_type,
         annex_hash.as_ref(),

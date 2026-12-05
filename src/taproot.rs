@@ -286,6 +286,65 @@ pub fn parse_taproot_script_path_witness(
     )))
 }
 
+/// Zero-clone Taproot script-path control-block verification for fast-path callers.
+///
+/// Validates the control block, computes `tap_leaf_hash` once without cloning the
+/// tapscript or stack items (up to 400 KB+ for Ordinals inscriptions) and without
+/// allocating a `Vec<Hash>` for the merkle proof, verifies `validate_taproot_key_aggregation`,
+/// and returns `Ok(Some(tapleaf_hash))` so the caller can reuse `tapleaf_hash` directly in
+/// [`compute_tapscript_signature_hash_with_leaf_hash`].
+#[cfg(feature = "production")]
+pub(crate) fn verify_taproot_script_path_borrowed(
+    witness_body: &Witness,
+    output_key: &[u8; 32],
+) -> Result<Option<Hash>> {
+    if witness_body.len() < 2 {
+        return Ok(None);
+    }
+    let Some(control_block) = witness_body.last() else {
+        return Ok(None);
+    };
+    if control_block.len() < TAPROOT_CONTROL_BASE_SIZE
+        || control_block.len() > TAPROOT_CONTROL_MAX_SIZE
+        || (control_block.len() - TAPROOT_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0
+    {
+        return Ok(None);
+    }
+
+    let leaf_version = control_block[0] & 0xfe;
+    let parity = control_block[0] & 0x01;
+    let mut internal_pubkey = [0u8; 32];
+    internal_pubkey.copy_from_slice(&control_block[1..33]);
+
+    let tapscript = &witness_body[witness_body.len() - 2];
+    let leaf_hash = crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript);
+    let mut merkle_root = leaf_hash;
+    for chunk in control_block[33..].chunks_exact(32) {
+        let mut proof_hash = [0u8; 32];
+        proof_hash.copy_from_slice(chunk);
+        let (left, right) = if merkle_root < proof_hash {
+            (merkle_root, proof_hash)
+        } else {
+            (proof_hash, merkle_root)
+        };
+        merkle_root = crate::secp256k1_backend::tap_branch_hash(&left, &right);
+    }
+
+    let valid = match validate_taproot_key_aggregation(
+        &internal_pubkey,
+        &merkle_root,
+        output_key,
+        parity,
+    ) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    if !valid {
+        return Ok(None);
+    }
+    Ok(Some(leaf_hash))
+}
+
 /// Check if transaction output is Taproot
 /// BIP341 invariant: a Taproot output has a P2TR scriptPubKey of exactly 34 bytes
 /// (OP_1 + 0x20 push + 32-byte x-only pubkey).  If this returns true, the length is 34.
@@ -784,6 +843,44 @@ pub fn compute_tapscript_signature_hash(
     // BIP342 extension: tapleaf_hash || key_version(0x00) || codesep_pos
     let tapleaf_hash = crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript);
     sigmsg.extend_from_slice(&tapleaf_hash);
+    sigmsg.push(0x00u8); // key_version
+    sigmsg.extend_from_slice(&codesep_pos.to_le_bytes());
+
+    Ok(crate::secp256k1_backend::tap_sighash_hash(&sigmsg))
+}
+
+/// Same as [`compute_tapscript_signature_hash`], reusing a precomputed `tapleaf_hash`
+/// (avoids hashing multi-hundred-KB Ordinal tapscripts twice per input).
+#[cfg(feature = "production")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash(
+    tx: &Transaction,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    tapleaf_hash: &Hash,
+    codesep_pos: u32,
+    sighash_type: u8,
+    annex_hash: Option<&Hash>,
+) -> Result<Hash> {
+    if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
+        return Err(crate::error::ConsensusError::InvalidSignature(
+            "Invalid Tapscript sighash type".into(),
+        ));
+    }
+    let spend_type = if annex_hash.is_some() { 0x03u8 } else { 0x02u8 };
+    let mut sigmsg = append_bip341_sigmsg(
+        tx,
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        sighash_type,
+        spend_type,
+        annex_hash,
+        250,
+        "script-path ANYONECANPAY",
+    )?;
+    sigmsg.extend_from_slice(tapleaf_hash);
     sigmsg.push(0x00u8); // key_version
     sigmsg.extend_from_slice(&codesep_pos.to_le_bytes());
 
