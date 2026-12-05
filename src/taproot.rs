@@ -335,7 +335,7 @@ pub struct Bip341PrecomputedHashes {
 }
 
 impl Bip341PrecomputedHashes {
-    /// Compute BIP341 hash commitments from all inputs and outputs.
+    /// Compute BIP341 hash commitments from all inputs and outputs without heap allocation.
     ///
     /// Each field is SHA256 of the concatenation of the respective field across all inputs/outputs.
     pub fn compute(
@@ -343,13 +343,68 @@ impl Bip341PrecomputedHashes {
         prevout_values: &[i64],
         prevout_script_pubkeys: &[&[u8]],
     ) -> Self {
-        commitment_bytes(tx, prevout_values, prevout_script_pubkeys).hashes()
+        use sha2::{Digest, Sha256};
+
+        let mut h_prevouts = Sha256::new();
+        let mut h_amounts = Sha256::new();
+        let mut h_scriptpubkeys = Sha256::new();
+        let mut h_sequences = Sha256::new();
+        let mut varint_buf = [0u8; 9];
+
+        for (i, input) in tx.inputs.iter().enumerate() {
+            h_prevouts.update(input.prevout.hash);
+            h_prevouts.update(input.prevout.index.to_le_bytes());
+            h_amounts.update((prevout_values[i] as u64).to_le_bytes());
+            let spk = prevout_script_pubkeys[i];
+            let vlen = write_varint(spk.len() as u64, &mut varint_buf);
+            h_scriptpubkeys.update(&varint_buf[..vlen]);
+            h_scriptpubkeys.update(spk);
+            h_sequences.update((input.sequence as u32).to_le_bytes());
+        }
+
+        let mut h_outputs = Sha256::new();
+        for output in &tx.outputs {
+            h_outputs.update((output.value as u64).to_le_bytes());
+            let vlen = write_varint(output.script_pubkey.len() as u64, &mut varint_buf);
+            h_outputs.update(&varint_buf[..vlen]);
+            h_outputs.update(&output.script_pubkey);
+        }
+
+        Self {
+            sha_prevouts: h_prevouts.finalize().into(),
+            sha_amounts: h_amounts.finalize().into(),
+            sha_scriptpubkeys: h_scriptpubkeys.finalize().into(),
+            sha_sequences: h_sequences.finalize().into(),
+            sha_outputs: h_outputs.finalize().into(),
+        }
     }
 }
 
-/// Serialized BIP341 commitment inputs. Reuse is allowed only when these bytes match.
-#[derive(Clone, PartialEq, Eq)]
+#[inline]
+fn write_varint(n: u64, buf: &mut [u8; 9]) -> usize {
+    if n < 0xfd {
+        buf[0] = n as u8;
+        1
+    } else if n <= 0xffff {
+        buf[0] = 0xfd;
+        buf[1..3].copy_from_slice(&(n as u16).to_le_bytes());
+        3
+    } else if n <= 0xffff_ffff {
+        buf[0] = 0xfe;
+        buf[1..5].copy_from_slice(&(n as u32).to_le_bytes());
+        5
+    } else {
+        buf[0] = 0xff;
+        buf[1..9].copy_from_slice(&n.to_le_bytes());
+        9
+    }
+}
+
+/// Reusable serialized BIP341 commitment inputs. Reuse is allowed only when every byte matches.
+#[derive(Clone, Default)]
 struct Bip341Commitment {
+    input_count: usize,
+    output_count: usize,
     prevouts: Vec<u8>,
     amounts: Vec<u8>,
     scriptpubkeys: Vec<u8>,
@@ -368,46 +423,138 @@ impl Bip341Commitment {
             sha_outputs: Sha256::digest(&self.outputs).into(),
         }
     }
-}
 
-fn commitment_bytes(
-    tx: &Transaction,
-    prevout_values: &[i64],
-    prevout_script_pubkeys: &[&[u8]],
-) -> Bip341Commitment {
-    let mut prevouts = Vec::new();
-    let mut amounts = Vec::new();
-    let mut scriptpubkeys = Vec::new();
-    let mut sequences = Vec::new();
-    for (i, input) in tx.inputs.iter().enumerate() {
-        prevouts.extend_from_slice(&input.prevout.hash);
-        prevouts.extend_from_slice(&input.prevout.index.to_le_bytes());
-        // Both callers validate that prevout slices are at least as long as tx.inputs before
-        // calling this function. Direct indexing here makes the invariant explicit; a panic
-        // would signal a programming error, not a consensus-invalid input.
-        amounts.extend_from_slice(&(prevout_values[i] as u64).to_le_bytes());
-        let spk = prevout_script_pubkeys[i];
-        scriptpubkeys.extend_from_slice(&encode_varint(spk.len() as u64));
-        scriptpubkeys.extend_from_slice(spk);
-        sequences.extend_from_slice(&(input.sequence as u32).to_le_bytes());
+    /// Byte-for-byte equality check against `(tx, prevout_values, prevout_script_pubkeys)`
+    /// with zero heap allocations.
+    fn matches(
+        &self,
+        tx: &Transaction,
+        prevout_values: &[i64],
+        prevout_script_pubkeys: &[&[u8]],
+    ) -> bool {
+        if self.input_count != tx.inputs.len() || self.output_count != tx.outputs.len() {
+            return false;
+        }
+        let mut p_off = 0usize;
+        let mut a_off = 0usize;
+        let mut spk_off = 0usize;
+        let mut seq_off = 0usize;
+        let mut varint_buf = [0u8; 9];
+
+        for (i, input) in tx.inputs.iter().enumerate() {
+            if self.prevouts.get(p_off..p_off + 32) != Some(input.prevout.hash.as_slice()) {
+                return false;
+            }
+            p_off += 32;
+            let idx_bytes = input.prevout.index.to_le_bytes();
+            if self.prevouts.get(p_off..p_off + 4) != Some(idx_bytes.as_slice()) {
+                return false;
+            }
+            p_off += 4;
+
+            let amt_bytes = (prevout_values[i] as u64).to_le_bytes();
+            if self.amounts.get(a_off..a_off + 8) != Some(amt_bytes.as_slice()) {
+                return false;
+            }
+            a_off += 8;
+
+            let spk = prevout_script_pubkeys[i];
+            let vlen = write_varint(spk.len() as u64, &mut varint_buf);
+            if self.scriptpubkeys.get(spk_off..spk_off + vlen) != Some(&varint_buf[..vlen]) {
+                return false;
+            }
+            spk_off += vlen;
+            if self.scriptpubkeys.get(spk_off..spk_off + spk.len()) != Some(spk) {
+                return false;
+            }
+            spk_off += spk.len();
+
+            let seq_bytes = (input.sequence as u32).to_le_bytes();
+            if self.sequences.get(seq_off..seq_off + 4) != Some(seq_bytes.as_slice()) {
+                return false;
+            }
+            seq_off += 4;
+        }
+        if p_off != self.prevouts.len()
+            || a_off != self.amounts.len()
+            || spk_off != self.scriptpubkeys.len()
+            || seq_off != self.sequences.len()
+        {
+            return false;
+        }
+
+        let mut out_off = 0usize;
+        for output in &tx.outputs {
+            let val_bytes = (output.value as u64).to_le_bytes();
+            if self.outputs.get(out_off..out_off + 8) != Some(val_bytes.as_slice()) {
+                return false;
+            }
+            out_off += 8;
+            let vlen = write_varint(output.script_pubkey.len() as u64, &mut varint_buf);
+            if self.outputs.get(out_off..out_off + vlen) != Some(&varint_buf[..vlen]) {
+                return false;
+            }
+            out_off += vlen;
+            if self
+                .outputs
+                .get(out_off..out_off + output.script_pubkey.len())
+                != Some(output.script_pubkey.as_slice())
+            {
+                return false;
+            }
+            out_off += output.script_pubkey.len();
+        }
+        out_off == self.outputs.len()
     }
-    let mut outputs = Vec::new();
-    for output in &tx.outputs {
-        outputs.extend_from_slice(&(output.value as u64).to_le_bytes());
-        outputs.extend_from_slice(&encode_varint(output.script_pubkey.len() as u64));
-        outputs.extend_from_slice(&output.script_pubkey);
-    }
-    Bip341Commitment {
-        prevouts,
-        amounts,
-        scriptpubkeys,
-        sequences,
-        outputs,
+
+    fn fill_from(
+        &mut self,
+        tx: &Transaction,
+        prevout_values: &[i64],
+        prevout_script_pubkeys: &[&[u8]],
+    ) {
+        self.input_count = tx.inputs.len();
+        self.output_count = tx.outputs.len();
+        self.prevouts.clear();
+        self.amounts.clear();
+        self.scriptpubkeys.clear();
+        self.sequences.clear();
+        self.outputs.clear();
+
+        self.prevouts.reserve(tx.inputs.len() * 36);
+        self.amounts.reserve(tx.inputs.len() * 8);
+        self.sequences.reserve(tx.inputs.len() * 4);
+        let mut varint_buf = [0u8; 9];
+
+        for (i, input) in tx.inputs.iter().enumerate() {
+            self.prevouts.extend_from_slice(&input.prevout.hash);
+            self.prevouts
+                .extend_from_slice(&input.prevout.index.to_le_bytes());
+            // Both callers validate that prevout slices are at least as long as tx.inputs before
+            // calling this function. Direct indexing here makes the invariant explicit; a panic
+            // would signal a programming error, not a consensus-invalid input.
+            self.amounts
+                .extend_from_slice(&(prevout_values[i] as u64).to_le_bytes());
+            let spk = prevout_script_pubkeys[i];
+            let vlen = write_varint(spk.len() as u64, &mut varint_buf);
+            self.scriptpubkeys.extend_from_slice(&varint_buf[..vlen]);
+            self.scriptpubkeys.extend_from_slice(spk);
+            self.sequences
+                .extend_from_slice(&(input.sequence as u32).to_le_bytes());
+        }
+        for output in &tx.outputs {
+            self.outputs
+                .extend_from_slice(&(output.value as u64).to_le_bytes());
+            let vlen = write_varint(output.script_pubkey.len() as u64, &mut varint_buf);
+            self.outputs.extend_from_slice(&varint_buf[..vlen]);
+            self.outputs.extend_from_slice(&output.script_pubkey);
+        }
     }
 }
 
 /// One thread-local BIP341 commitment set. A later spend may occupy the same slot.
-/// Reuse requires the serialized commitment inputs to be equal.
+/// Reuse requires every serialized commitment byte to match (verified in-place with
+/// zero heap allocations, reusing the owned buffers across misses).
 thread_local! {
     static BIP341_TLS: std::cell::RefCell<Option<(Bip341Commitment, Bip341PrecomputedHashes)>> =
         const { std::cell::RefCell::new(None) };
@@ -418,16 +565,20 @@ fn bip341_precompute(
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
 ) -> Bip341PrecomputedHashes {
-    let material = commitment_bytes(tx, prevout_values, prevout_script_pubkeys);
     BIP341_TLS.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if let Some((ref stored, ref hashes)) = *slot {
-            if stored == &material {
+        if let Some((ref mut stored, ref mut hashes)) = *slot {
+            if stored.matches(tx, prevout_values, prevout_script_pubkeys) {
                 return hashes.clone();
             }
+            stored.fill_from(tx, prevout_values, prevout_script_pubkeys);
+            *hashes = stored.hashes();
+            return hashes.clone();
         }
-        let hashes = material.hashes();
-        *slot = Some((material, hashes.clone()));
+        let mut stored = Bip341Commitment::default();
+        stored.fill_from(tx, prevout_values, prevout_script_pubkeys);
+        let hashes = stored.hashes();
+        *slot = Some((stored, hashes.clone()));
         hashes
     })
 }
@@ -457,7 +608,15 @@ fn append_bip341_sigmsg(
         sighash_type & 0x03
     };
 
-    let hashes = bip341_precompute(tx, prevout_values, prevout_script_pubkeys);
+    let hashes = if input_type != 0x80 || output_type == 0x01 {
+        Some(bip341_precompute(
+            tx,
+            prevout_values,
+            prevout_script_pubkeys,
+        ))
+    } else {
+        None
+    };
     let mut sigmsg = Vec::with_capacity(capacity);
 
     // epoch
@@ -470,12 +629,14 @@ fn append_bip341_sigmsg(
     sigmsg.extend_from_slice(&(tx.lock_time as u32).to_le_bytes());
 
     if input_type != 0x80 {
+        let hashes = hashes.as_ref().expect("precomputed when not ANYONECANPAY");
         sigmsg.extend_from_slice(&hashes.sha_prevouts);
         sigmsg.extend_from_slice(&hashes.sha_amounts);
         sigmsg.extend_from_slice(&hashes.sha_scriptpubkeys);
         sigmsg.extend_from_slice(&hashes.sha_sequences);
     }
     if output_type == 0x01 {
+        let hashes = hashes.as_ref().expect("precomputed when SIGHASH_ALL");
         sigmsg.extend_from_slice(&hashes.sha_outputs);
     }
 
