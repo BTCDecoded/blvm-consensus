@@ -617,6 +617,37 @@ impl Bip341Commitment {
 thread_local! {
     static BIP341_TLS: std::cell::RefCell<Option<(Bip341Commitment, Bip341PrecomputedHashes)>> =
         const { std::cell::RefCell::new(None) };
+    /// Scoped per-transaction BIP341 precomputed hashes bound during `connect_block`
+    /// input validation so multi-input Taproot transactions stay O(N) across workers.
+    static BIP341_ACTIVE_TX: std::cell::RefCell<Option<Bip341PrecomputedHashes>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Panic-safe RAII guard that binds precomputed BIP341 hashes for the currently
+/// validated immutable transaction in `connect_block`.
+#[cfg(feature = "production")]
+pub(crate) struct Bip341ActiveGuard {
+    prev: Option<Bip341PrecomputedHashes>,
+}
+
+#[cfg(feature = "production")]
+impl Bip341ActiveGuard {
+    #[inline]
+    pub(crate) fn enter(hashes: Option<&Bip341PrecomputedHashes>) -> Self {
+        let prev = BIP341_ACTIVE_TX.with(|cell| cell.replace(hashes.cloned()));
+        Self { prev }
+    }
+}
+
+#[cfg(feature = "production")]
+impl Drop for Bip341ActiveGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        BIP341_ACTIVE_TX.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
 }
 
 fn bip341_precompute(
@@ -624,6 +655,9 @@ fn bip341_precompute(
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
 ) -> Bip341PrecomputedHashes {
+    if let Some(active) = BIP341_ACTIVE_TX.with(|cell| cell.borrow().clone()) {
+        return active;
+    }
     BIP341_TLS.with(|cell| {
         let mut slot = cell.borrow_mut();
         if let Some((ref mut stored, ref mut hashes)) = *slot {
