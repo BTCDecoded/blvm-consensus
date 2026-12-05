@@ -2727,6 +2727,15 @@ fn validate_production_transactions<'a, 'b>(
         {
             let batch_start = std::time::Instant::now();
             let schnorr_empty = block_schnorr_collector.is_empty();
+            let ecdsa_active = use_ecdsa_batch_collect() && !block_ecdsa_collector.is_empty();
+            let wave = crate::ecdsa_wave::is_enabled() && ibd_mode;
+            // Overlap ECDSA CUDA verification with Schnorr verification on mixed Taproot+ECDSA
+            // blocks: non-blocking submit to existing GPU submitter threads before Schnorr runs.
+            let pending_ecdsa_gpu = if !schnorr_empty && ecdsa_active && !wave {
+                block_ecdsa_collector.try_enqueue_gpu_async()
+            } else {
+                None
+            };
             let schnorr_result = if schnorr_empty {
                 Ok(Vec::new())
             } else {
@@ -2775,13 +2784,8 @@ fn validate_production_transactions<'a, 'b>(
 
             // ECDSA P2PKH collect → ecdsa_verify_batch (CPU / optional GPU).
             // Wave mode: park SoA for orch two-phase; join mid-block inflight first.
-            if use_ecdsa_batch_collect() && !block_ecdsa_collector.is_empty() {
-                #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
-                let wave = crate::ecdsa_wave::is_enabled() && ibd_mode;
-                #[cfg(not(all(feature = "production", feature = "blvm-secp256k1")))]
-                let wave = false;
+            if ecdsa_active {
                 if wave {
-                    #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
                     {
                         // Finish async mid-block chunks before parking remainder.
                         match block_ecdsa_collector.join_inflight() {
@@ -2810,7 +2814,7 @@ fn validate_production_transactions<'a, 'b>(
                         }
                     }
                 } else {
-                    match block_ecdsa_collector.verify_batch() {
+                    match block_ecdsa_collector.finish_with_pending_gpu(pending_ecdsa_gpu) {
                         Err(e) => {
                             return Ok(ProductionTxFlow::Stop(invalid_block_result(
                                 utxo_set,

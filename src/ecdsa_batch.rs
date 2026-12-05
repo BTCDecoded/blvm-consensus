@@ -71,6 +71,17 @@ struct InflightChunk {
     rx: std::sync::mpsc::Receiver<Result<Vec<bool>>>,
 }
 
+/// Handle for an ECDSA SoA slice enqueued asynchronously onto the CUDA submitter pool
+/// so GPU verification can overlap with Schnorr batch verification on the worker thread.
+#[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+pub struct PendingEcdsaGpu {
+    indices: Vec<usize>,
+    msgs: Vec<[u8; 32]>,
+    pubkeys: Vec<[u8; 33]>,
+    sigs: Vec<[u8; 64]>,
+    rx: std::sync::mpsc::Receiver<Option<Vec<bool>>>,
+}
+
 #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
 struct EcdsaSoAStorage {
     inner: std::sync::Mutex<EcdsaSoAInner>,
@@ -374,6 +385,74 @@ impl EcdsaSignatureCollector {
         Ok(merged)
     }
 
+    /// Non-blocking: submit unflushed SoA rows to the GPU submitter thread if eligible
+    /// (`len >= gpu_batch_min()` and GPU submitters enabled) so ECDSA CUDA verification
+    /// overlaps with Schnorr verification on the calling worker thread.
+    ///
+    /// Returns `None` without advancing `flushed_upto` if GPU submitters are disabled,
+    /// below threshold, or unavailable — callers then run `finish_with_pending_gpu(None)`.
+    pub fn try_enqueue_gpu_async(&self) -> Option<PendingEcdsaGpu> {
+        let soa = self.soa.as_ref()?;
+        let count = soa.next_slot.load(Ordering::Relaxed);
+        let start = self.flushed_upto.load(Ordering::Relaxed);
+        if count <= start {
+            return None;
+        }
+        let min_batch = blvm_secp256k1::gpu::gpu_batch_min();
+        let (indices, msgs, pubkeys, sigs, n) = {
+            let inner = soa.inner.lock().ok()?;
+            let n = count.min(inner.msgs.len());
+            if n <= start || (n - start) < min_batch {
+                return None;
+            }
+            (
+                inner.indices[start..n].to_vec(),
+                inner.msgs[start..n].to_vec(),
+                inner.pubkeys[start..n].to_vec(),
+                inner.sigs[start..n].to_vec(),
+                n,
+            )
+        };
+        let rx =
+            blvm_secp256k1::gpu::enqueue_ecdsa_job(msgs.clone(), pubkeys.clone(), sigs.clone())?;
+        self.flushed_upto.store(n, Ordering::Release);
+        Some(PendingEcdsaGpu {
+            indices,
+            msgs,
+            pubkeys,
+            sigs,
+            rx,
+        })
+    }
+
+    /// Complete verification after an optional [`Self::try_enqueue_gpu_async`] submission.
+    pub fn finish_with_pending_gpu(
+        &self,
+        pending_gpu: Option<PendingEcdsaGpu>,
+    ) -> Result<Vec<bool>> {
+        let Some(gpu) = pending_gpu else {
+            return self.verify_batch();
+        };
+        let t0 = std::time::Instant::now();
+        let gpu_results = match gpu.rx.recv() {
+            Ok(Some(v)) if v.len() == gpu.indices.len() => v,
+            Ok(Some(_)) | Ok(None) | Err(_) => {
+                crate::secp256k1_backend::verify_ecdsa_batch(&gpu.sigs, &gpu.msgs, &gpu.pubkeys)?
+            }
+        };
+        let mut merged = self.verify_batch_indexed()?;
+        merged.extend(gpu.indices.into_iter().zip(gpu_results));
+        merged.sort_by_key(|(i, _)| *i);
+        crate::ecdsa_timers::note_batch_ns(t0.elapsed().as_nanos() as u64);
+        let pending = self
+            .multisig_pending
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        accept_collected_ecdsa(&merged, &pending)?;
+        Ok(merged.into_iter().map(|(_, v)| v).collect())
+    }
+
     /// Verify SoA + resolve deferred CHECKMULTISIG; P2PKH rows must all succeed.
     pub fn verify_batch(&self) -> Result<Vec<bool>> {
         let merged = self.verify_batch_indexed()?;
@@ -584,5 +663,16 @@ mod multisig_resolve_tests {
         };
         accept_owned_ecdsa(&soa, &[true, false]).expect("miss trial is not a block failure");
         assert!(accept_owned_ecdsa(&soa, &[false, false]).is_err());
+    }
+
+    #[test]
+    fn finish_with_pending_gpu_none_matches_verify_batch() {
+        let c = EcdsaSignatureCollector::new_with_capacity(4);
+        // Below gpu_batch_min -> try_enqueue_gpu_async returns None without advancing flushed_upto.
+        c.collect_with_index(0, &[0x11u8; 32], &[0x02u8; 33], &[0x22u8; 64]);
+        let pending = c.try_enqueue_gpu_async();
+        assert!(pending.is_none());
+        // Invalid ECDSA signature must fail closed via finish_with_pending_gpu(None).
+        assert!(c.finish_with_pending_gpu(pending).is_err());
     }
 }

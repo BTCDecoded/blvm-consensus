@@ -262,16 +262,45 @@ impl SchnorrSignatureCollector {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let task_refs: Vec<(&[u8], &[u8], &[u8])> = (0..n)
-            .map(|slot| {
-                (
-                    inner.msgs[slot].as_slice(),
-                    inner.pubkeys[slot].as_slice(),
-                    inner.sigs[slot].as_slice(),
-                )
-            })
-            .collect();
-        let results = batch_verify_signatures_from_stack(&task_refs)?;
+        #[cfg(feature = "blvm-secp256k1")]
+        let results: Vec<bool> = {
+            let msg_refs: Vec<&[u8]> = inner.msgs[..n].iter().map(|m| m.as_slice()).collect();
+            let gpu_min = schnorr_gpu_batch_min();
+            if n >= gpu_min && blvm_secp256k1::gpu::gpu_available() {
+                if let Some(gpu_res) = blvm_secp256k1::gpu::try_schnorr_verify_batch_ungated(
+                    &inner.sigs[..n],
+                    &msg_refs,
+                    &inner.pubkeys[..n],
+                ) {
+                    gpu_res
+                } else {
+                    crate::secp256k1_backend::verify_schnorr_batch(
+                        &inner.sigs[..n],
+                        &msg_refs,
+                        &inner.pubkeys[..n],
+                    )?
+                }
+            } else {
+                crate::secp256k1_backend::verify_schnorr_batch(
+                    &inner.sigs[..n],
+                    &msg_refs,
+                    &inner.pubkeys[..n],
+                )?
+            }
+        };
+        #[cfg(not(feature = "blvm-secp256k1"))]
+        let results: Vec<bool> = {
+            let task_refs: Vec<(&[u8], &[u8], &[u8])> = (0..n)
+                .map(|slot| {
+                    (
+                        inner.msgs[slot].as_slice(),
+                        inner.pubkeys[slot].as_slice(),
+                        inner.sigs[slot].as_slice(),
+                    )
+                })
+                .collect();
+            batch_verify_signatures_from_stack(&task_refs)?
+        };
         Ok((0..n)
             .map(|slot| (inner.indices[slot], results[slot]))
             .collect())
@@ -427,6 +456,19 @@ pub fn verify_signature_from_stack(
         // BIP-348: Unknown pubkey type - succeeds as if valid
         Ok(true)
     }
+}
+
+#[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+#[inline]
+fn schnorr_gpu_batch_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("BLVM_SECP_GPU_SCHNORR_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(256)
+            .max(1)
+    })
 }
 
 /// Batch verify multiple BIP 340 Schnorr signatures
@@ -701,5 +743,31 @@ mod tests {
             None,
         );
         assert!(!result.unwrap());
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn test_schnorr_collector_soa_batch_zero_copy_verifies_bip340_vector0() {
+        let msg = [0u8; 32];
+        let pk: [u8; 32] = [
+            0xf9, 0x30, 0x8a, 0x01, 0x92, 0x58, 0xc3, 0x10, 0x49, 0x34, 0x4f, 0x85, 0xf8, 0x9d,
+            0x52, 0x29, 0xb5, 0x31, 0xc8, 0x45, 0x83, 0x6f, 0x99, 0xb0, 0x86, 0x01, 0xf1, 0x13,
+            0xbc, 0xe0, 0x36, 0xf9,
+        ];
+        let sig: [u8; 64] = [
+            0xe9, 0x07, 0x83, 0x1f, 0x80, 0x84, 0x8d, 0x10, 0x69, 0xa5, 0x37, 0x1b, 0x40, 0x24,
+            0x10, 0x36, 0x4b, 0xdf, 0x1c, 0x5f, 0x83, 0x07, 0xb0, 0x08, 0x4c, 0x55, 0xf1, 0xce,
+            0x2d, 0xca, 0x82, 0x15, 0x25, 0xf6, 0x6a, 0x4a, 0x85, 0xea, 0x8b, 0x71, 0xe4, 0x82,
+            0xa7, 0x4f, 0x38, 0x2d, 0x2c, 0xe5, 0xeb, 0xee, 0xe8, 0xfd, 0xb2, 0x17, 0x2f, 0x47,
+            0x7d, 0xf4, 0x90, 0x0d, 0x31, 0x05, 0x36, 0xc0,
+        ];
+        let mut bad_sig = sig;
+        bad_sig[0] ^= 0x01;
+
+        let collector = SchnorrSignatureCollector::new_with_capacity(4);
+        collector.collect_with_index(0, &msg, &pk, &sig);
+        collector.collect_with_index(1, &msg, &pk, &bad_sig);
+        let res = collector.verify_batch().expect("batch verify");
+        assert_eq!(res, vec![true, false]);
     }
 }
