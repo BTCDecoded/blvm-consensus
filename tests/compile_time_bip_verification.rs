@@ -25,6 +25,7 @@ mod compile_time_verification {
             Natural,
             &ForkActivationTable,
             Option<&Hash>,
+            bool,
         ) -> Result<bool> = bip_validation::check_bip30;
 
         let _check_bip34: fn(&Block, Natural, &ForkActivationTable) -> Result<bool> =

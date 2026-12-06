@@ -361,6 +361,9 @@ pub struct BlockValidationContext {
     pub sequence_prev_mtp: Option<SequencePrevMtp>,
     /// Ancestor bits and timestamps for the required-work check. `None` skips it.
     pub difficulty_ancestor: Option<DifficultyAncestor>,
+    /// The chain's height-in-coinbase activation block is the known one.
+    /// Connect then skips the duplicate-txid lookup inside that window.
+    pub bip34_hash_matches: bool,
 }
 
 /// Median time of one ancestor block, keyed by that block's height.
@@ -396,6 +399,7 @@ impl BlockValidationContext {
             ibd_block_outputs: None,
             sequence_prev_mtp: None,
             difficulty_ancestor: None,
+            bip34_hash_matches: false,
         }
     }
 
@@ -417,6 +421,7 @@ impl BlockValidationContext {
             ibd_block_outputs: None,
             sequence_prev_mtp: None,
             difficulty_ancestor: None,
+            bip34_hash_matches: false,
         }
     }
 
