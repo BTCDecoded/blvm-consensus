@@ -30,8 +30,8 @@ use sha2::{Digest, Sha256};
 /// - prev[0] is the first block of the adjustment period
 /// - prev[prev.len()-1] is the last block before the adjustment (use its bits)
 ///
-/// Note: `current_header` parameter is kept for API compatibility but not used in calculation
-#[cfg_attr(feature = "spec-lock", spec_locked("7.1", "GetNextWorkRequired"))]
+/// Note: `current_header` parameter is kept for API compatibility but not used in calculation.
+/// Connect calls `next_required_bits`. This helper still refuses a zero target.
 pub fn get_next_work_required(
     _current_header: &BlockHeader,
     prev_headers: &[BlockHeader],
@@ -256,7 +256,9 @@ fn pow_params(network: Network) -> PowParams {
 /// Height 0 has no parent and returns `Ok(None)`.
 ///
 /// This is not [`get_next_work_required`]. That function always retargets from
-/// whatever headers it is given.
+/// whatever headers it is given. Connect calls this function. A retarget may
+/// return 0.
+#[cfg_attr(feature = "spec-lock", spec_locked("7.1", "GetNextWorkRequired"))]
 pub fn next_required_bits(
     network: Network,
     height: u64,
