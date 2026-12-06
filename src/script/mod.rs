@@ -4525,7 +4525,10 @@ fn eval_script_with_context_full(
 ///
 /// The sighash subscript is the script being run, from `code_separator_pos`.
 #[cfg_attr(feature = "spec-lock", spec_locked("5.1.1", "SighashScriptCode"))]
-#[cfg_attr(feature = "spec-lock", spec_locked("11.1.9.1", "DeriveWitnessScriptCode"))]
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.1.9.1", "DeriveWitnessScriptCode")
+)]
 fn eval_script_with_context_full_inner(
     script: &[u8],
     stack: &mut Vec<StackElement>,
