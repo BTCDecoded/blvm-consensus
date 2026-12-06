@@ -8,8 +8,6 @@ use crate::error::Result;
 use crate::reorganization::UndoEntry;
 use crate::transaction::is_coinbase;
 use crate::types::{Hash, Natural, OutPoint, Transaction, UTXO, UtxoSet};
-#[cfg(feature = "spec-lock")]
-use blvm_spec_lock::spec_locked;
 
 /// Remove every output of `txid` before a BIP30 exception coinbase is inserted.
 ///
@@ -42,18 +40,16 @@ pub(crate) fn take_outputs_for_txid(
     undo
 }
 
-/// ApplyTransaction (Orange Paper 5.3.2)
+/// Inserts every output.
 ///
-/// For transaction tx and UTXO set us:
-/// 1. If tx is coinbase: us' = us ∪ {(tx.id, i) ↦ tx.outputs\[i\] : i ∈ \[0, |tx.outputs|)}
-/// 2. Otherwise: us' = (us \ {i.prevout : i ∈ tx.inputs}) ∪ {(tx.id, i) ↦ tx.outputs\[i\] : i ∈ \[0, |tx.outputs|)}
-/// 3. Return us'
+/// The paper's set leaves out an output whose script begins with `OP_RETURN`
+/// or is longer than 10,000 bytes. This function does not. That superset is
+/// SPEC_CORE_DELTA D-11.
 ///
 /// This function computes the transaction ID internally.
 /// For batch operations, use `apply_transaction_with_id` instead.
 ///
 /// Returns both the new UTXO set and undo entries for all UTXO changes.
-#[cfg_attr(feature = "spec-lock", spec_locked("5.3.2", "ApplyTransaction"))]
 #[track_caller]
 pub fn apply_transaction(
     tx: &Transaction,
@@ -72,7 +68,7 @@ pub fn apply_transaction(
 ///
 /// Returns both the new UTXO set and undo entries for all UTXO changes.
 /// When `bip30_index` is Some, updates it for coinbase add/remove (O(1) BIP30 checks).
-#[cfg_attr(feature = "spec-lock", spec_locked("5.3.2", "ApplyTransaction"))]
+/// Inserts every output, the same superset as [`apply_transaction`].
 pub(crate) fn apply_transaction_with_id(
     tx: &Transaction,
     tx_id: Hash,
@@ -327,6 +323,46 @@ mod tests {
             assert!(!index.contains_key(&repeated));
             assert!(index.contains_key(&other));
         }
+    }
+
+    #[test]
+    fn apply_transaction_inserts_an_output_that_does_not_join() {
+        use crate::types::{TransactionInput, TransactionOutput};
+
+        let tx = Transaction {
+            version: 1,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: [0; 32],
+                    index: 0xffffffff,
+                },
+                script_sig: vec![0x01, 0x01].into(),
+                sequence: 0xffffffff,
+            }]
+            .into(),
+            outputs: vec![
+                TransactionOutput {
+                    value: 0,
+                    script_pubkey: vec![0x6a, 0x01, 0x01].into(),
+                },
+                TransactionOutput {
+                    value: 1,
+                    script_pubkey: vec![0x51].into(),
+                },
+            ]
+            .into(),
+            lock_time: 0,
+        };
+        let (set, _) = apply_transaction(&tx, UtxoSet::default(), 1).expect("apply");
+        let txid = calculate_tx_id(&tx);
+        assert!(set.contains_key(&OutPoint {
+            hash: txid,
+            index: 0
+        }));
+        assert!(set.contains_key(&OutPoint {
+            hash: txid,
+            index: 1
+        }));
     }
 }
 
