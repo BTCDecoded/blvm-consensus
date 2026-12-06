@@ -202,8 +202,10 @@ pub(crate) fn _verify_f_retarget_interval_count() -> i64 {
 /// Witness for **F_NextWorkClamped** (PROTOCOL.md §7.1).
 ///
 /// Clamped compact bits are at most `MAX_TARGET = 0x1d00ffff = 486604799`.
-/// Zero is allowed. The else branch keeps `bits`, including 0.
+/// The published formula still requires a positive result, so this witness
+/// takes `bits > 0`. A zero word is not above the cap.
 #[cfg_attr(feature = "spec-lock", spec_locked("7.1", "F_NextWorkClamped"))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(bits > 0))]
 #[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result <= 486604799))]
 pub(crate) fn _verify_f_next_work_clamped(bits: i64) -> i64 {
     if bits > 486604799 { 486604799 } else { bits }
@@ -2136,7 +2138,11 @@ pub(crate) fn _verify_f_off_boundary_parent_bits(
     walked_bits: i64,
 ) -> i64 {
     if not_boundary != 0 {
-        if wide_gap != 0 { limit_bits } else { walked_bits }
+        if wide_gap != 0 {
+            limit_bits
+        } else {
+            walked_bits
+        }
     } else {
         0
     }
