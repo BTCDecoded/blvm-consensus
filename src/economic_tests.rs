@@ -627,3 +627,41 @@ fn test_is_coinbase_edge_cases() {
     };
     assert!(!is_coinbase(&no_inputs));
 }
+
+#[test]
+fn verify_utxo_supply_allows_a_shortfall() {
+    let height = 0u64;
+    let issued = total_supply(height);
+    assert!(issued > 0);
+
+    let mut set = UtxoSet::default();
+    assert!(verify_utxo_supply(&set, height));
+
+    set.insert(
+        OutPoint {
+            hash: [2; 32],
+            index: 0,
+        },
+        std::sync::Arc::new(UTXO {
+            value: issued,
+            script_pubkey: vec![].into(),
+            height: 0,
+            is_coinbase: true,
+        }),
+    );
+    assert!(verify_utxo_supply(&set, height));
+
+    set.insert(
+        OutPoint {
+            hash: [3; 32],
+            index: 0,
+        },
+        std::sync::Arc::new(UTXO {
+            value: 1,
+            script_pubkey: vec![].into(),
+            height: 0,
+            is_coinbase: false,
+        }),
+    );
+    assert!(!verify_utxo_supply(&set, height));
+}
