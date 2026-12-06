@@ -4173,18 +4173,16 @@ fn connect_block_inner_with_tx_ids(
         undo_log.entries.reverse();
     }
 
-    // Runtime invariant verification: Supply change must equal subsidy + fees
-    // Mathematical specification:
-    // ∀ block B, height h: Δsupply = get_block_subsidy(h) + total_fees
-    // This ensures no money creation or destruction beyond expected inflation
+    // Debug check of Theorem 8.1. The sum is at most the issued subsidies.
+    // Equality is false on mainnet. This must not assert it, and it is not a rejection.
     #[cfg(any(debug_assertions, feature = "runtime-invariants"))]
     {
-        // `verify_utxo_supply` sums the 210,000-block schedule. Regtest halves
-        // every 150 blocks, so that identity does not apply there.
+        // `total_supply` uses the 210,000-block schedule. Regtest halves
+        // every 150 blocks, so this bound does not apply there.
         if crate::economic::subsidy_halving_interval(network) == HALVING_INTERVAL {
             debug_assert!(
                 crate::economic::verify_utxo_supply(&utxo_set, height),
-                "UTXO supply invariant violated at height {height}"
+                "UTXO sum above issued subsidies at height {height}"
             );
         }
     }
