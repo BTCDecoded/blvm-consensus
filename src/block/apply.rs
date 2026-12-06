@@ -8,6 +8,8 @@ use crate::error::Result;
 use crate::reorganization::UndoEntry;
 use crate::transaction::is_coinbase;
 use crate::types::{Hash, Natural, OutPoint, Transaction, UTXO, UtxoSet};
+#[cfg(feature = "spec-lock")]
+use blvm_spec_lock::spec_locked;
 
 /// Remove every output of `txid` before a BIP30 exception coinbase is inserted.
 ///
