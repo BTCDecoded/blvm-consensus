@@ -51,8 +51,8 @@ pub fn validate_segwit_witness_structure(witness: &Witness) -> Result<bool> {
 /// Validate witness structure for Taproot
 ///
 /// BIP341: Taproot witness structure depends on spending path:
-/// - Key path: single signature (64 bytes)
-/// - Script path: script, control block (33 + 32n bytes), and witness items
+/// - Key path: one signature of 64 or 65 bytes
+/// - Script path: script, control block (33 + 32n bytes, n at most 128), and witness items
 #[cfg_attr(
     feature = "spec-lock",
     spec_locked("11.2.4", "ValidateTaprootWitnessStructure")
