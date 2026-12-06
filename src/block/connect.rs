@@ -3307,7 +3307,7 @@ pub(crate) fn connect_block_inner<'a>(
         );
     }
 
-    // BIP30: Duplicate coinbase prevention
+    // BIP30: a transaction id that still has an unspent output.
     // CRITICAL: This check MUST be called - see tests/integration/bip_enforcement_tests.rs
     if block.transactions.is_empty() {
         return invalid_block_result(
@@ -3316,21 +3316,27 @@ pub(crate) fn connect_block_inner<'a>(
             "Block must have transactions for BIP30 check",
         );
     }
+    let skip_bip30_lookup = crate::bip_validation::bip30_lookup_skippable(
+        context.network,
+        height,
+        context.bip34_hash_matches,
+    );
     let bip30_result = crate::bip_validation::check_bip30(
         block,
         &utxo_set,
         bip30_index.as_deref(),
         height,
         context,
-        tx_ids.first(), // Pass precomputed coinbase txid, avoids calculate_tx_id in check_bip30
+        tx_ids.first(),
+        skip_bip30_lookup,
     )?;
     #[cfg(any(debug_assertions, feature = "runtime-invariants"))]
     debug_assert!(
-        bip30_result || !block.transactions.is_empty(), // BIP30 only applies to coinbase
+        bip30_result || !block.transactions.is_empty(),
         "BIP30 check was called but returned false - this should be handled below"
     );
     if !bip30_result {
-        return invalid_block_result(utxo_set, &[], "BIP30: Duplicate coinbase transaction");
+        return invalid_block_result(utxo_set, &[], "BIP30: duplicate transaction id");
     }
 
     // BIP34: Block height in coinbase (only after activation)
@@ -4173,18 +4179,16 @@ fn connect_block_inner_with_tx_ids(
         undo_log.entries.reverse();
     }
 
-    // Runtime invariant verification: Supply change must equal subsidy + fees
-    // Mathematical specification:
-    // ∀ block B, height h: Δsupply = get_block_subsidy(h) + total_fees
-    // This ensures no money creation or destruction beyond expected inflation
+    // Debug check of Theorem 8.1. The sum is at most the issued subsidies.
+    // Equality is false on mainnet. This must not assert it, and it is not a rejection.
     #[cfg(any(debug_assertions, feature = "runtime-invariants"))]
     {
-        // `verify_utxo_supply` sums the 210,000-block schedule. Regtest halves
-        // every 150 blocks, so that identity does not apply there.
+        // `total_supply` uses the 210,000-block schedule. Regtest halves
+        // every 150 blocks, so this bound does not apply there.
         if crate::economic::subsidy_halving_interval(network) == HALVING_INTERVAL {
             debug_assert!(
                 crate::economic::verify_utxo_supply(&utxo_set, height),
-                "UTXO supply invariant violated at height {height}"
+                "UTXO sum above issued subsidies at height {height}"
             );
         }
     }

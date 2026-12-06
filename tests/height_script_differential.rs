@@ -10,9 +10,7 @@
 //!   exception block hashes; DERSIG, CLTV, CSV, and NULLDUMMY flip here.
 //! - `HeightFaithful` is the activation table. P2SH, witness, and taproot
 //!   flip here, because the connect mask does not turn them off before
-//!   their heights. Taproot enforcement in this crate is the height
-//!   (`taproot_active_at_height`), so the taproot bit is set only once that
-//!   height is reached — the same condition the interpreter uses.
+//!   their heights. The interpreter follows the mask bit, not the height.
 //!
 //! Not scored: BIP30, BIP34, halvings, BIP113 median time, NULLFAIL. Those
 //! are block-connect rules. `libbitcoinconsensus` does not see them.
@@ -511,8 +509,9 @@ fn segwit_boundary_matches_libbitcoinconsensus() {
 
 #[test]
 fn taproot_boundary_matches_libbitcoinconsensus() {
-    // v1 32-byte program, empty witness. Anyone-can-spend until taproot;
-    // empty witness fails at and after the height. Program bytes are non-zero.
+    // v1 32-byte program, empty witness. This source sets the taproot bit
+    // only at the height, so the empty witness fails once that bit is on.
+    // Program bytes are non-zero.
     let mut script_pubkey = vec![0x51, 0x20];
     script_pubkey.extend(std::iter::repeat(0x02).take(32));
     assert_boundary(&Sample {
@@ -525,6 +524,21 @@ fn taproot_boundary_matches_libbitcoinconsensus() {
         sequence: 0xffff_ffff,
         lock_time: 0,
     });
+}
+
+#[test]
+fn taproot_before_activation_follows_the_mask() {
+    // Height 102, connect mask. An empty witness does not spend a v1 32-byte
+    // program. Core's script verifier refuses the same flags.
+    let mut script_pubkey = vec![0x51, 0x20];
+    script_pubkey.extend(std::iter::repeat(0x02).take(32));
+    let height = 102;
+    let flags = flags_for(FlagSource::Connect, height);
+    let tx = make_tx(&[], 0xffff_ffff, 0);
+    let ours = blvm_accepts(&tx, &script_pubkey, flags, height, None);
+    let theirs = library_accepts(&tx, &script_pubkey, flags, None);
+    assert!(!ours, "empty witness must not spend the output");
+    assert_eq!(ours, theirs);
 }
 
 #[cfg(feature = "production")]

@@ -3900,8 +3900,6 @@ pub fn verify_script_with_context_full(
     }
 
     // Taproot format: [OP_1, PUSH_32_BYTES, <32 bytes>] = 34 bytes total.
-    // The byte check comes first so a non-matching output skips the activation lookup.
-    use crate::activation::taproot_active_at_height;
     use crate::script::flags::{
         SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, SCRIPT_VERIFY_TAPROOT,
         SCRIPT_VERIFY_WITNESS,
@@ -3910,13 +3908,9 @@ pub fn verify_script_with_context_full(
     let taproot_flag = flags & SCRIPT_VERIFY_TAPROOT != 0;
     let v1_32 =
         script_pubkey.len() == 34 && script_pubkey[0] == OP_1 && script_pubkey[1] == PUSH_32_BYTES;
-    // Height stays. The connect mask sets TAPROOT from genesis, so the flag
-    // alone would enforce Taproot before activation. Both are required.
-    let is_taproot = redeem_script.is_none()
-        && v1_32
-        && witness_flag
-        && taproot_flag
-        && taproot_active_at_height(block_height, network);
+    // The connect mask sets TAPROOT from the first block. The activation
+    // height is not a second gate.
+    let is_taproot = redeem_script.is_none() && v1_32 && witness_flag && taproot_flag;
 
     // If Taproot, scriptSig must be empty
     if is_taproot && !script_sig.is_empty() {
@@ -4521,7 +4515,14 @@ fn eval_script_with_context_full(
     r
 }
 
-/// Internal function with redeem script support for P2SH sighash
+/// Internal function with redeem script support for P2SH sighash.
+///
+/// The sighash subscript is the script being run, from `code_separator_pos`.
+#[cfg_attr(feature = "spec-lock", spec_locked("5.1.1", "SighashScriptCode"))]
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.1.9.1", "DeriveWitnessScriptCode")
+)]
 fn eval_script_with_context_full_inner(
     script: &[u8],
     stack: &mut Vec<StackElement>,

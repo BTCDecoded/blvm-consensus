@@ -290,7 +290,7 @@ pub(super) fn insert_script_exec_cache_for_block(
 ///
 /// `skip_utxo_set_mutation`: when `true` (IBD path), the `utxo_set` is a per-block
 /// scratch view that is discarded after this call. Skip all HashMap inserts/removes.
-/// BIP30 still counts new coinbase outputs and decrements spent ones.
+/// BIP30 counts every new output and decrements every spent one.
 /// The non-IBD path (`false`) performs the full remove/insert cycle and builds the
 /// undo log entry. `undo_log` must be `None` when `skip_utxo_set_mutation` is `true`.
 #[cfg(feature = "production")]
@@ -308,13 +308,9 @@ pub(super) fn merge_overlay_changes_to_cache(
         let outpoint = crate::utxo_overlay::utxo_deletion_key_to_outpoint(del_key);
         if skip_utxo_set_mutation {
             // IBD fast path: utxo_set is discarded after this call.
-            // Use get (no remove) solely for the BIP30 coinbase check.
+            // Use get (no remove) solely for the BIP30 count.
             if let Some(idx) = bip30_index.as_deref_mut() {
-                if utxo_set
-                    .get(&outpoint)
-                    .map(|arc| arc.is_coinbase)
-                    .unwrap_or(false)
-                {
+                if utxo_set.get(&outpoint).is_some() {
                     if let std::collections::hash_map::Entry::Occupied(mut o) =
                         idx.entry(outpoint.hash)
                     {
@@ -328,14 +324,11 @@ pub(super) fn merge_overlay_changes_to_cache(
             // The IBD undo log is built by `undo_log_from_overlay`, not here.
         } else if let Some(arc) = utxo_set.remove(&outpoint) {
             if let Some(idx) = bip30_index.as_deref_mut() {
-                if arc.is_coinbase {
-                    if let std::collections::hash_map::Entry::Occupied(mut o) =
-                        idx.entry(outpoint.hash)
-                    {
-                        *o.get_mut() = o.get().saturating_sub(1);
-                        if *o.get() == 0 {
-                            o.remove();
-                        }
+                if let std::collections::hash_map::Entry::Occupied(mut o) = idx.entry(outpoint.hash)
+                {
+                    *o.get_mut() = o.get().saturating_sub(1);
+                    if *o.get() == 0 {
+                        o.remove();
                     }
                 }
             }
@@ -351,9 +344,7 @@ pub(super) fn merge_overlay_changes_to_cache(
 
     for (outpoint, arc) in additions {
         if let Some(idx) = bip30_index.as_deref_mut() {
-            if arc.is_coinbase {
-                *idx.entry(outpoint.hash).or_insert(0) += 1;
-            }
+            *idx.entry(outpoint.hash).or_insert(0) += 1;
         }
         if !skip_utxo_set_mutation {
             if let Some(ref mut log) = undo_log {

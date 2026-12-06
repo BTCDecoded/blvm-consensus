@@ -118,7 +118,9 @@ pub fn check_coinbase_subsidy(
 
 /// VerifyUtxoSupply: 𝒰𝒮 × ℕ → {true, false}
 ///
-/// Theorem 8.1: sum of UTXO values equals total money supply at height h.
+/// Theorem 8.1: the sum of values in the set is at most `TotalSupply(h)`.
+/// Equality with the issued subsidies is not the rule. A shortfall is the
+/// main chain. This does not reject a block.
 #[cfg_attr(feature = "spec-lock", spec_locked("8.1", "VerifyUtxoSupply"))]
 pub fn verify_utxo_supply(utxo_set: &UtxoSet, height: Natural) -> bool {
     let expected = total_supply(height);
@@ -135,7 +137,7 @@ pub fn verify_utxo_supply(utxo_set: &UtxoSet, height: Natural) -> bool {
             None => return false,
         };
     }
-    actual == expected
+    actual <= expected
 }
 
 /// TotalSupply: ℕ → ℤ

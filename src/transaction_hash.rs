@@ -61,10 +61,9 @@ pub fn derive_bip143_script_code_p2wpkh(pubkey_hash: &[u8; 20]) -> [u8; 25] {
 ///
 /// - P2WPKH program (`OP_0 PUSH_20`): P2PKH expansion via [`derive_bip143_script_code_p2wpkh`].
 /// - P2WSH program (`OP_0 PUSH_32`): full witness script (last witness stack element).
-#[cfg_attr(
-    feature = "spec-lock",
-    spec_locked("11.1.9.1", "DeriveWitnessScriptCode")
-)]
+///
+/// Not the script code the interpreter commits. That suffix starts after the last
+/// executed `OP_CODESEPARATOR`.
 pub fn derive_bip143_script_code(
     witness_program: &[u8],
     witness_script: Option<&[u8]>,
@@ -779,8 +778,10 @@ pub fn compute_sighashes_batch(
 /// * `script_code` - Optional script code to use instead of scriptPubKey (for P2SH redeem script)
 ///
 /// # Returns
-/// 32-byte hash to be signed with ECDSA
-#[cfg_attr(feature = "spec-lock", spec_locked("5.1.1", "CalculateSighash"))]
+/// 32-byte hash to be signed with ECDSA.
+///
+/// This helper does not choose the script being run. The interpreter passes that
+/// subscript in.
 pub fn calculate_transaction_sighash(
     tx: &Transaction,
     input_index: usize,

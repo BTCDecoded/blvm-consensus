@@ -51,8 +51,8 @@ pub fn validate_segwit_witness_structure(witness: &Witness) -> Result<bool> {
 /// Validate witness structure for Taproot
 ///
 /// BIP341: Taproot witness structure depends on spending path:
-/// - Key path: single signature (64 bytes)
-/// - Script path: script, control block (33 + 32n bytes), and witness items
+/// - Key path: one signature of 64 or 65 bytes
+/// - Script path: script, control block (33 + 32n bytes, n at most 128), and witness items
 #[cfg_attr(
     feature = "spec-lock",
     spec_locked("11.2.4", "ValidateTaprootWitnessStructure")
@@ -326,17 +326,17 @@ pub fn validate_witness_program_length(program: &ByteString, version: WitnessVer
 ///
 /// Non-emptiness invariant: if the function returns false, the witness must have at
 /// least one stack element (len > 0).  An empty witness stack trivially returns true.
-#[cfg_attr(feature = "spec-lock", spec_locked("11.1.2", "IsWitnessEmpty"))]
 #[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == true || witness.len() > 0))]
 pub fn is_witness_empty(witness: &Witness) -> bool {
     witness.is_empty() || witness.iter().all(|elem| elem.is_empty())
 }
 
-/// True when the witness stack has no items.
+/// IsWitnessEmpty: the stack has no items.
 ///
 /// A stack of empty items is still present. Script verification uses this for
 /// unexpected witness data. [`is_witness_empty`] also treats those items as
 /// empty, and stays the flag-gating predicate.
+#[cfg_attr(feature = "spec-lock", spec_locked("11.1.2", "IsWitnessEmpty"))]
 pub(crate) fn witness_stack_is_null(witness: &Witness) -> bool {
     witness.is_empty()
 }

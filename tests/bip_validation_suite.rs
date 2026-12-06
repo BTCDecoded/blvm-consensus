@@ -234,7 +234,18 @@ fn test_check_bip30_rejects_duplicate_coinbase_txid_in_utxo() {
     );
 
     let index = build_bip30_index(&set);
-    assert!(!check_bip30(&block, &set, Some(&index), height, &ctx(), Some(&txid)).unwrap());
+    assert!(
+        !check_bip30(
+            &block,
+            &set,
+            Some(&index),
+            height,
+            &ctx(),
+            Some(&txid),
+            false
+        )
+        .unwrap()
+    );
 }
 
 #[test]
@@ -248,7 +259,8 @@ fn test_check_bip30_network_wrapper() {
             None,
             height,
             Network::Mainnet,
-            None
+            None,
+            false,
         )
         .unwrap()
     );
@@ -459,7 +471,7 @@ fn test_check_bip34_rejects_height_value_too_large() {
 }
 
 #[test]
-fn test_check_bip30_skips_non_coinbase_transaction() {
+fn test_check_bip30_accepts_a_txid_with_no_unspent_output() {
     let spend = Transaction {
         version: 1,
         inputs: vec![TransactionInput {
@@ -479,7 +491,48 @@ fn test_check_bip30_skips_non_coinbase_transaction() {
         lock_time: 0,
     };
     let block = block_with_transactions(vec![spend]);
-    assert!(check_bip30(&block, &UtxoSet::default(), None, 100, &ctx(), None).unwrap());
+    assert!(check_bip30(&block, &UtxoSet::default(), None, 100, &ctx(), None, false).unwrap());
+}
+
+#[test]
+fn test_check_bip30_rejects_a_non_coinbase_txid_that_is_still_unspent() {
+    let spend = Transaction {
+        version: 1,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [0x66; 32],
+                index: 0,
+            },
+            script_sig: vec![OP_1].into(),
+            sequence: 0xffffffff,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 1_000,
+            script_pubkey: vec![OP_1].into(),
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let txid = calculate_tx_id(&spend);
+    let mut set = UtxoSet::default();
+    set.insert(
+        OutPoint {
+            hash: txid,
+            index: 0,
+        },
+        Arc::new(UTXO {
+            value: 1,
+            script_pubkey: vec![OP_1].into(),
+            height: 1,
+            is_coinbase: false,
+        }),
+    );
+    let block = block_with_transactions(vec![spend]);
+    assert!(!check_bip30(&block, &set, None, 100, &ctx(), None, false).unwrap());
+    let index = build_bip30_index(&set);
+    assert!(!check_bip30(&block, &set, Some(&index), 100, &ctx(), None, false).unwrap());
+    assert!(check_bip30(&block, &set, Some(&index), 300_000, &ctx(), None, true).unwrap());
 }
 
 #[test]
@@ -545,7 +598,8 @@ fn test_check_bip30_index_fast_path_accepts_new_coinbase() {
             Some(&index),
             height,
             &ctx(),
-            None
+            None,
+            false,
         )
         .unwrap()
     );
