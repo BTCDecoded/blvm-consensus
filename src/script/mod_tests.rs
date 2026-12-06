@@ -514,7 +514,8 @@ fn p2sh_wrapped_unknown_witness_program_succeeds() {
 
 /// scriptPubKey is executed before the witness-program shortcut. An
 /// all-zero or negative-zero program leaves a false stack and fails. A
-/// nonzero program of a future version succeeds.
+/// nonzero program of a future version succeeds. A 32-byte version-1
+/// program is Taproot when that flag is set, before and after activation.
 #[test]
 fn witness_program_false_payload_is_rejected() {
     use crate::constants::TAPROOT_ACTIVATION_MAINNET;
@@ -572,12 +573,14 @@ fn witness_program_false_payload_is_rejected() {
     neg[31] = 0x80;
     let mut nonzero = vec![0u8; 32];
     nonzero[0] = 1;
-    for (payload, truthy) in [(&zeros[..], false), (&neg[..], false), (&nonzero[..], true)] {
+    for payload in [&zeros[..], &neg[..], &nonzero[..]] {
         let mut script = vec![0x51, 0x20];
         script.extend_from_slice(payload);
         assert!(!verify(&script, &[], TAPROOT_ACTIVATION_MAINNET).unwrap());
-        let before = verify(&script, &[], 400_000).unwrap();
-        assert_eq!(before, truthy, "v1-32 before taproot {payload:02x?}");
+        assert!(
+            !verify(&script, &[], 400_000).unwrap(),
+            "v1-32 before taproot {payload:02x?}"
+        );
     }
 
     let redeem = vec![0x52, 0x02, 0x00, 0x00];
