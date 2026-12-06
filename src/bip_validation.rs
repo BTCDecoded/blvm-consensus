@@ -16,8 +16,8 @@ use crate::types::*;
 #[cfg(feature = "spec-lock")]
 use blvm_spec_lock::spec_locked;
 
-/// BIP30 index: maps coinbase txid → count of unspent outputs.
-/// When count > 0, a coinbase with that txid has unspent outputs (BIP30 would reject duplicate).
+/// BIP30 index: maps a transaction id to its count of unspent outputs.
+/// When the count is greater than 0, a later transaction with that id is invalid.
 /// Uses FxHashMap for faster lookups on integer-like keys (#17).
 #[cfg(feature = "production")]
 pub type Bip30Index = rustc_hash::FxHashMap<crate::types::Hash, usize>;
@@ -25,13 +25,11 @@ pub type Bip30Index = rustc_hash::FxHashMap<crate::types::Hash, usize>;
 pub type Bip30Index = std::collections::HashMap<crate::types::Hash, usize>;
 
 /// Build Bip30Index from an existing UTXO set (for IBD resume).
-/// Scans coinbase UTXOs and counts outputs per txid. O(n) over utxo_set.
+/// Counts every unspent output by transaction id. O(n) over utxo_set.
 pub fn build_bip30_index(utxo_set: &UtxoSet) -> Bip30Index {
     let mut index = Bip30Index::default();
-    for (outpoint, utxo) in utxo_set.iter() {
-        if utxo.is_coinbase {
-            *index.entry(outpoint.hash).or_insert(0) += 1;
-        }
+    for (outpoint, _utxo) in utxo_set.iter() {
+        *index.entry(outpoint.hash).or_insert(0) += 1;
     }
     index
 }
@@ -115,20 +113,18 @@ pub fn bip30_lookup_skippable(network: Network, height: u64, bip34_hash_matches:
     height > activation
 }
 
-/// BIP30: Duplicate Coinbase Prevention
+/// BIP30: a transaction id that already has an unspent output is invalid.
 ///
-/// A coinbase whose transaction id already has an unspent output is invalid.
 /// Mathematical specification: Orange Paper Section 5.4.1
 ///
-/// **BIP30Check**: ℬ × 𝒰𝒮 × ℕ × Network → {valid, invalid}
-///
 /// Two mainnet blocks are exempt, and only when the block hash matches:
-/// height 91842 and height 91880. Every other duplicate is invalid, on every
-/// network, at every height. There is no deactivation height.
+/// height 91842 and height 91880. There is no deactivation height.
+/// `skip_lookup` is the window after the known height-in-coinbase block.
+/// Inside that window this function does not look up any transaction id.
 ///
-/// **Optimization**: When `bip30_index` is `Some`, uses O(1) lookup instead of O(n) iteration
-/// over the UTXO set. Caller must maintain the index in sync with UTXO changes.
-/// **#2**: When `coinbase_txid` is `Some`, skips `calculate_tx_id(coinbase)` — caller precomputed.
+/// When `bip30_index` is `Some`, the index is the lookup. The caller keeps it
+/// in step with every unspent output. `coinbase_txid` is the precomputed id
+/// of the first transaction when the caller has it.
 #[cfg_attr(feature = "spec-lock", spec_locked("5.4.1", "BIP30Check"))]
 pub fn check_bip30(
     block: &Block,
@@ -137,6 +133,7 @@ pub fn check_bip30(
     height: Natural,
     activation: &impl IsForkActive,
     coinbase_txid: Option<&Hash>,
+    skip_lookup: bool,
 ) -> Result<bool> {
     if !activation.is_fork_active(ForkId::Bip30, height) {
         return Ok(true);
@@ -149,29 +146,32 @@ pub fn check_bip30(
             return Ok(true);
         }
     }
-    // Find coinbase transaction
-    let coinbase = block.transactions.first();
+    if skip_lookup {
+        return Ok(true);
+    }
 
-    if let Some(tx) = coinbase {
-        if !is_coinbase(tx) {
-            // Not a coinbase transaction - BIP30 doesn't apply
-            return Ok(true);
+    let txid_at = |i: usize, tx: &Transaction| -> Hash {
+        if i == 0 {
+            coinbase_txid
+                .copied()
+                .unwrap_or_else(|| calculate_tx_id(tx))
+        } else {
+            calculate_tx_id(tx)
         }
+    };
 
-        let txid = coinbase_txid
-            .copied()
-            .unwrap_or_else(|| calculate_tx_id(tx));
-
-        // Fast path: O(1) lookup when index is provided
-        if let Some(index) = bip30_index {
+    if let Some(index) = bip30_index {
+        for (i, tx) in block.transactions.iter().enumerate() {
+            let txid = txid_at(i, tx);
             if index.get(&txid).is_some_and(|&c| c > 0) {
                 return Ok(false);
             }
-            return Ok(true);
         }
+        return Ok(true);
+    }
 
-        // Fallback: O(n) iteration when index not available (tests, sync path)
-        // BIP30: Check if ANY UTXO exists with this txid
+    for (i, tx) in block.transactions.iter().enumerate() {
+        let txid = txid_at(i, tx);
         for (outpoint, _utxo) in utxo_set.iter() {
             if outpoint.hash == txid {
                 return Ok(false);
@@ -559,9 +559,18 @@ pub fn check_bip30_network(
     height: Natural,
     network: crate::types::Network,
     coinbase_txid: Option<&Hash>,
+    skip_lookup: bool,
 ) -> Result<bool> {
     let table = crate::activation::ForkActivationTable::from_network(network);
-    check_bip30(block, utxo_set, bip30_index, height, &table, coinbase_txid)
+    check_bip30(
+        block,
+        utxo_set,
+        bip30_index,
+        height,
+        &table,
+        coinbase_txid,
+        skip_lookup,
+    )
 }
 
 /// Convenience: BIP34 check using network.

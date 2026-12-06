@@ -119,6 +119,7 @@ fn test_bip30_basic() {
         0,
         crate::types::Network::Mainnet,
         None,
+        false,
     )
     .unwrap();
     assert!(result, "BIP30 should pass for new coinbase");
@@ -308,6 +309,7 @@ fn test_bip30_duplicate_coinbase() {
         0,
         crate::types::Network::Mainnet,
         None,
+        false,
     )
     .unwrap();
     assert!(!result, "BIP30 should fail for duplicate coinbase");

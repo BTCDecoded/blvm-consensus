@@ -359,10 +359,10 @@ fn test_nested_segwit_detection() {
 }
 
 // ============================================================================
-// BIP30: duplicate coinbase stays invalid after block 91,722
+// BIP30: a duplicate transaction id stays invalid after block 91,722
 // ============================================================================
 
-/// A coinbase whose transaction id still has an unspent output is invalid above
+/// A transaction id that still has an unspent output is invalid above
 /// block 91,722. Height 91,842 is not exempt unless the block hash matches.
 #[test]
 fn test_bip30_rejects_duplicate_after_block_91722() {
@@ -420,6 +420,7 @@ fn test_bip30_rejects_duplicate_after_block_91722() {
         91_723,
         Network::Mainnet,
         Some(&txid),
+        false,
     )
     .unwrap();
     assert!(
@@ -434,6 +435,7 @@ fn test_bip30_rejects_duplicate_after_block_91722() {
         91_842,
         Network::Mainnet,
         Some(&txid),
+        false,
     )
     .unwrap();
     assert!(
@@ -448,6 +450,7 @@ fn test_bip30_rejects_duplicate_after_block_91722() {
         50_000,
         Network::Testnet,
         Some(&txid),
+        false,
     )
     .unwrap();
     assert!(!testnet, "testnet enforces the duplicate-coinbase check");

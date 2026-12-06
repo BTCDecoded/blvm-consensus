@@ -128,14 +128,12 @@ pub(crate) fn apply_transaction_with_id(
             if let Some(arc) = utxo_set.remove(&input.prevout) {
                 let previous_utxo = arc.as_ref();
                 if let Some(idx) = bip30_index.as_deref_mut() {
-                    if previous_utxo.is_coinbase {
-                        if let std::collections::hash_map::Entry::Occupied(mut o) =
-                            idx.entry(input.prevout.hash)
-                        {
-                            *o.get_mut() = o.get().saturating_sub(1);
-                            if *o.get() == 0 {
-                                o.remove();
-                            }
+                    if let std::collections::hash_map::Entry::Occupied(mut o) =
+                        idx.entry(input.prevout.hash)
+                    {
+                        *o.get_mut() = o.get().saturating_sub(1);
+                        if *o.get() == 0 {
+                            o.remove();
                         }
                     }
                 }
@@ -192,9 +190,7 @@ pub(crate) fn apply_transaction_with_id(
         utxo_set.insert(outpoint, utxo_arc);
 
         if let Some(idx) = bip30_index.as_deref_mut() {
-            if is_coinbase(tx) {
-                *idx.entry(tx_id).or_insert(0) += 1;
-            }
+            *idx.entry(tx_id).or_insert(0) += 1;
         }
     }
 

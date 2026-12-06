@@ -1088,11 +1088,11 @@ pub(crate) fn _verify_f_header_timestamp_after_mtp(timestamp: i64, mtp: i64) -> 
     timestamp > mtp
 }
 
-// ─── §5.4.1 BIP30: Duplicate Coinbase Prevention ──────────────────────────────
+// ─── §5.4.1 BIP30: Duplicate transaction ids ──────────────────────────────────
 
 /// Witness for **F_BIP30DuplicateRejected** (PROTOCOL.md §5.4.1).
 ///
-/// A duplicate coinbase that is not one of the two exempt blocks is invalid.
+/// A duplicate transaction id that is not one of the two exempt blocks is invalid.
 /// `duplicate == 1` and `exception == 0` yield result 0.
 #[cfg_attr(
     feature = "spec-lock",

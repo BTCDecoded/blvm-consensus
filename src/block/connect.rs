@@ -3303,7 +3303,7 @@ pub(crate) fn connect_block_inner<'a>(
         );
     }
 
-    // BIP30: Duplicate coinbase prevention
+    // BIP30: a transaction id that still has an unspent output.
     // CRITICAL: This check MUST be called - see tests/integration/bip_enforcement_tests.rs
     if block.transactions.is_empty() {
         return invalid_block_result(
@@ -3312,21 +3312,27 @@ pub(crate) fn connect_block_inner<'a>(
             "Block must have transactions for BIP30 check",
         );
     }
+    let skip_bip30_lookup = crate::bip_validation::bip30_lookup_skippable(
+        context.network,
+        height,
+        context.bip34_hash_matches,
+    );
     let bip30_result = crate::bip_validation::check_bip30(
         block,
         &utxo_set,
         bip30_index.as_deref(),
         height,
         context,
-        tx_ids.first(), // Pass precomputed coinbase txid, avoids calculate_tx_id in check_bip30
+        tx_ids.first(),
+        skip_bip30_lookup,
     )?;
     #[cfg(any(debug_assertions, feature = "runtime-invariants"))]
     debug_assert!(
-        bip30_result || !block.transactions.is_empty(), // BIP30 only applies to coinbase
+        bip30_result || !block.transactions.is_empty(),
         "BIP30 check was called but returned false - this should be handled below"
     );
     if !bip30_result {
-        return invalid_block_result(utxo_set, &[], "BIP30: Duplicate coinbase transaction");
+        return invalid_block_result(utxo_set, &[], "BIP30: duplicate transaction id");
     }
 
     // BIP34: Block height in coinbase (only after activation)
