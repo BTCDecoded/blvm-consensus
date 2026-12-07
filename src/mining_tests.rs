@@ -970,6 +970,37 @@ fn test_calculate_merkle_root_from_tx_ids_empty() {
 }
 
 #[test]
+fn test_calculate_merkle_root_large_batch_matches_tx_ids_and_rejects_mutation() {
+    let make_tx = |i: u32, extra_script_len: usize| {
+        let mut tx = create_valid_transaction();
+        tx.lock_time = u64::from(i);
+        if extra_script_len > 0 {
+            tx.outputs[0].script_pubkey = vec![0x6a; extra_script_len];
+        }
+        tx
+    };
+
+    // Exercises both normal txs and one tx larger than MAX_RETAINED_CAP (64 KiB)
+    // to verify the thread-local scratch buffer grows, hashes accurately, and shrinks cleanly.
+    let mut txs: Vec<Transaction> = (0..1001u32)
+        .map(|i| make_tx(i, if i == 500 { 70_000 } else { 0 }))
+        .collect();
+    let tx_ids: Vec<Hash> = txs.iter().map(calculate_tx_hash).collect();
+
+    let root_from_txs = calculate_merkle_root(&txs).unwrap();
+    let root_from_ids = calculate_merkle_root_from_tx_ids(&tx_ids).unwrap();
+    assert_eq!(root_from_txs, root_from_ids);
+
+    // CVE-2012-2459 duplicate-tail mutation must still be rejected.
+    let last = txs.last().unwrap().clone();
+    txs.push(last);
+    assert!(
+        calculate_merkle_root(&txs).is_err(),
+        "Duplicate trailing transaction must be rejected (CVE-2012-2459)"
+    );
+}
+
+#[test]
 fn test_merkle_root_deterministic() {
     // Same inputs must always produce the same output
     let tx1 = create_valid_transaction();
