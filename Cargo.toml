@@ -29,7 +29,7 @@ smallvec = { version = "1.11", optional = true, features = ["serde", "const_gene
 secp256k1 = { version = "0.28", optional = true }
 # blvm-secp256k1: pure Rust, BIP 341 correct TapTweak (use for Taproot path).
 # crates.io by default; monorepo dev: [patch.crates-io] below (stripped in CI).
-blvm-secp256k1 = { version = ">=0.1, <1", optional = true }
+blvm-secp256k1 = { version = "0.1", optional = true }
 # Enable SIMD optimizations for hashing
 # The "asm" feature enables optimized assembly implementations
 # Note: sha2-asm doesn't support Windows, so we use target-specific dependencies below
@@ -51,15 +51,15 @@ hex = "=0.4.3"
 rustc-hash = { version = "=2.1.1", optional = true }
 # Foundational types, serialization, crypto, config (shared with blvm-protocol)
 # crates.io: allow any 0.x >=0.1 without editing Cargo.toml for each patch/minor
-blvm-primitives = { version = ">=0.1, <1", default-features = false }
+blvm-primitives = { version = "0.1", default-features = false }
 
 # Spec-lock for mathematical verification (`blvm-spec-lock` is published on crates.io).
 # Monorepo dev: [patch.crates-io] below pins ../blvm-spec-lock; CI strips patches and uses crates.io.
-# CI: `cargo install blvm-spec-lock --version '>=0.1, <1' --locked --features z3` resolves the latest matching release on crates.io.
+# CI: `cargo install blvm-spec-lock --version '0.1' --locked --features z3` resolves the latest matching release on crates.io.
 # Macro resolves spec from sibling ../blvm-spec/ or SPEC_LOCK_SPEC_PATH.
 # (cargo publish verify + CI spec-lock).
 # Not a node dependency. Off unless `--features spec-lock`. `cargo spec-lock verify` reads the markers from source.
-blvm-spec-lock = { version = ">=0.1, <1", default-features = false, optional = true }
+blvm-spec-lock = { version = "0.1", default-features = false, optional = true }
 # #[spec_locked] is metadata for cargo-spec-lock / Orange Paper verification; no separate blvm-spec-macros crate is wired.
 # Property-based strategies in src/test_utils.rs (must be a normal optional dep when `property-tests` is on — dev-deps are not linked for `cargo build --all-features` on the library).
 proptest = { version = "=1.5.0", optional = true }
