@@ -805,38 +805,34 @@ pub fn calculate_merkle_root(transactions: &[Transaction]) -> Result<Hash> {
         ));
     }
 
-    // Calculate transaction hashes with batch optimization (if available)
-    // Uses SIMD vectorization + proven bounds for optimal performance
-    // Use cache-aligned structures throughout merkle tree building
+    // Calculate transaction hashes without materializing a Vec<Vec<u8>> of
+    // per-tx serialization buffers (previously N * 100 KiB prealloc_tx_buffer()
+    // slabs = ~344 MiB/block across concurrent workers + Rayon pool contention).
+    // Reuse a single thread-local scratch buffer per thread and hash serially
+    // (~500 us/block, matching compute_block_tx_ids_into).
     #[cfg(feature = "production")]
-    let hashes: Vec<crate::optimizations::CacheAlignedHash> = {
-        use crate::optimizations::simd_vectorization;
+    let mut hashes: Vec<Hash> = {
+        use std::cell::RefCell;
 
-        // Serialize all transactions in parallel (if rayon available)
-        // Then batch hash all serialized forms using double SHA256
-        // Pre-allocate serialization buffers
-        let serialized_txs: Vec<Vec<u8>> = {
-            #[cfg(feature = "rayon")]
-            {
-                use rayon::prelude::*;
-                transactions
-                    .par_iter()
-                    .map(serialize_tx_for_hash) // Uses prealloc_tx_buffer internally
-                    .collect()
-            }
-            #[cfg(not(feature = "rayon"))]
-            {
-                transactions
-                    .iter()
-                    .map(serialize_tx_for_hash) // Uses prealloc_tx_buffer internally
-                    .collect()
-            }
-        };
+        const INIT_CAP: usize = 4096;
+        const MAX_RETAINED_CAP: usize = 64 * 1024;
 
-        // Batch hash all serialized transactions using double SHA256
-        // Keep cache-aligned structures for better cache locality
-        let tx_data_refs: Vec<&[u8]> = serialized_txs.iter().map(|v| v.as_slice()).collect();
-        simd_vectorization::batch_double_sha256_aligned(&tx_data_refs)
+        thread_local! {
+            static MERKLE_TX_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(INIT_CAP));
+        }
+
+        let mut hashes = Vec::with_capacity(transactions.len());
+        MERKLE_TX_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            for tx in transactions {
+                serialize_tx_for_hash_into(&mut buf, tx);
+                hashes.push(double_sha256_hash(&buf));
+            }
+            if buf.capacity() > MAX_RETAINED_CAP {
+                *buf = Vec::with_capacity(INIT_CAP);
+            }
+        });
+        hashes
     };
 
     #[cfg(not(feature = "production"))]
@@ -850,31 +846,13 @@ pub fn calculate_merkle_root(transactions: &[Transaction]) -> Result<Hash> {
     };
 
     // Build Merkle tree bottom-up
-    // Pre-allocate next level and combined buffers
-    // Optimization: Process multiple tree levels in parallel where safe
-    // Use cache-aligned structures in production mode for better cache locality
-    #[cfg(feature = "production")]
-    {
-        let mut plain: Vec<Hash> = hashes.iter().map(|hash| *hash.as_bytes()).collect();
-        let (root, mutated) = merkle_tree_from_hashes(&mut plain)?;
-        if mutated {
-            return Err(crate::error::ConsensusError::InvalidProofOfWork(
-                "Merkle root mutation detected (CVE-2012-2459)".into(),
-            ));
-        }
-        Ok(root)
+    let (root, mutated) = merkle_tree_from_hashes(&mut hashes)?;
+    if mutated {
+        return Err(crate::error::ConsensusError::InvalidProofOfWork(
+            "Merkle root mutation detected (CVE-2012-2459)".into(),
+        ));
     }
-
-    #[cfg(not(feature = "production"))]
-    {
-        let (root, mutated) = merkle_tree_from_hashes(&mut hashes)?;
-        if mutated {
-            return Err(crate::error::ConsensusError::InvalidProofOfWork(
-                "Merkle root mutation detected (CVE-2012-2459)".into(),
-            ));
-        }
-        Ok(root)
-    }
+    Ok(root)
 }
 
 /// Build merkle tree from pre-computed leaf hashes.
@@ -953,26 +931,18 @@ fn merkle_tree_from_hashes(hashes: &mut Vec<Hash>) -> Result<(Hash, bool)> {
     Ok((hashes[0], mutated))
 }
 
-/// Serialize transaction for hashing (used for batch hashing optimization)
+/// Serialize transaction for hashing into a reusable scratch buffer.
 ///
-/// This is the same serialization as calculate_tx_hash but returns the serialized bytes
-/// instead of hashing them, allowing batch hashing to be applied.
-fn serialize_tx_for_hash(tx: &Transaction) -> Vec<u8> {
-    // Pre-allocate buffer using proven maximum size
-    #[cfg(feature = "production")]
-    let mut data = {
-        use crate::optimizations::prealloc_tx_buffer;
-        prealloc_tx_buffer()
-    };
-
-    #[cfg(not(feature = "production"))]
-    let mut data = Vec::new();
+/// Produces the exact same non-witness serialization as [`serialize_tx_for_hash`]
+/// without per-transaction heap allocations.
+fn serialize_tx_for_hash_into(data: &mut Vec<u8>, tx: &Transaction) {
+    data.clear();
 
     // Version (4 bytes, little-endian)
     data.extend_from_slice(&(tx.version as u32).to_le_bytes());
 
     // Input count (varint)
-    data.extend_from_slice(&encode_varint(tx.inputs.len() as u64));
+    push_varint(data, tx.inputs.len() as u64);
 
     // Inputs
     for input in &tx.inputs {
@@ -981,7 +951,7 @@ fn serialize_tx_for_hash(tx: &Transaction) -> Vec<u8> {
         // Previous output index (4 bytes, little-endian)
         data.extend_from_slice(&input.prevout.index.to_le_bytes());
         // Script length (varint)
-        data.extend_from_slice(&encode_varint(input.script_sig.len() as u64));
+        push_varint(data, input.script_sig.len() as u64);
         // Script
         data.extend_from_slice(&input.script_sig);
         // Sequence (4 bytes, little-endian)
@@ -989,29 +959,34 @@ fn serialize_tx_for_hash(tx: &Transaction) -> Vec<u8> {
     }
 
     // Output count (varint)
-    data.extend_from_slice(&encode_varint(tx.outputs.len() as u64));
+    push_varint(data, tx.outputs.len() as u64);
 
     // Outputs
     for output in &tx.outputs {
         // Value (8 bytes, little-endian)
         data.extend_from_slice(&(output.value as u64).to_le_bytes());
         // Script length (varint)
-        data.extend_from_slice(&encode_varint(output.script_pubkey.len() as u64));
+        push_varint(data, output.script_pubkey.len() as u64);
         // Script
         data.extend_from_slice(&output.script_pubkey);
     }
 
     // Lock time (4 bytes, little-endian)
     data.extend_from_slice(&(tx.lock_time as u32).to_le_bytes());
+}
 
+/// Serialize transaction for hashing.
+#[allow(dead_code)] // Used by calculate_tx_hash (non-production & tests)
+fn serialize_tx_for_hash(tx: &Transaction) -> Vec<u8> {
+    let mut data = Vec::with_capacity(256);
+    serialize_tx_for_hash_into(&mut data, tx);
     data
 }
 
 /// Calculate transaction hash using proper Bitcoin serialization
 ///
 /// This function computes the double SHA256 hash of the serialized transaction.
-/// For batch operations, use serialize_tx_for_hash + batch_double_sha256 instead.
-#[allow(dead_code)] // Used in tests
+#[allow(dead_code)] // Used in tests and non-production builds
 fn calculate_tx_hash(tx: &Transaction) -> Hash {
     let data = serialize_tx_for_hash(tx);
     // Double SHA256 (Bitcoin standard)
@@ -1019,23 +994,29 @@ fn calculate_tx_hash(tx: &Transaction) -> Hash {
     sha256_hash(&hash1)
 }
 
-/// Encode a number as a Bitcoin varint
-fn encode_varint(value: u64) -> Vec<u8> {
+/// Append a Bitcoin compact-size varint directly to `dst` without allocating.
+#[inline]
+fn push_varint(dst: &mut Vec<u8>, value: u64) {
     if value < 0xfd {
-        vec![value as u8]
+        dst.push(value as u8);
     } else if value <= 0xffff {
-        let mut result = vec![0xfd];
-        result.extend_from_slice(&(value as u16).to_le_bytes());
-        result
+        dst.push(0xfd);
+        dst.extend_from_slice(&(value as u16).to_le_bytes());
     } else if value <= 0xffffffff {
-        let mut result = vec![0xfe];
-        result.extend_from_slice(&(value as u32).to_le_bytes());
-        result
+        dst.push(0xfe);
+        dst.extend_from_slice(&(value as u32).to_le_bytes());
     } else {
-        let mut result = vec![0xff];
-        result.extend_from_slice(&value.to_le_bytes());
-        result
+        dst.push(0xff);
+        dst.extend_from_slice(&value.to_le_bytes());
     }
+}
+
+/// Encode a number as a Bitcoin varint (retained for unit tests).
+#[cfg(test)]
+fn encode_varint(value: u64) -> Vec<u8> {
+    let mut result = Vec::with_capacity(9);
+    push_varint(&mut result, value);
+    result
 }
 
 /// Orange Paper 7.2: Block hash = SHA256d(serialize(header)) — same as blockstore / PoW.
