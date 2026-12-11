@@ -264,29 +264,63 @@ fn test_check_transaction_max_inputs() {
     assert_eq!(check_transaction(&tx).unwrap(), ValidationResult::Valid);
 }
 
-#[test]
-fn test_check_transaction_too_many_outputs() {
-    let tx = Transaction {
+/// The most empty-script outputs one input can carry: stripped size is then
+/// exactly 1,000,000 bytes (4 version + 1 vin count + 41 input + 5 vout count
+/// + 9 per output + 4 locktime).
+const LARGEST_OUTPUT_COUNT: usize = 111_105;
+
+fn make_tx_with_empty_outputs(output_count: usize) -> Transaction {
+    Transaction {
         version: 1,
         inputs: vec![make_input([0; 32], 0)].into(),
-        outputs: make_n_outputs(MAX_OUTPUTS + 1, 1000).into(),
+        outputs: make_n_outputs(output_count, 0).into(),
         lock_time: 0,
-    };
-    assert!(matches!(
-        check_transaction(&tx).unwrap(),
-        ValidationResult::Invalid(_)
-    ));
+    }
 }
 
 #[test]
-fn test_check_transaction_max_outputs() {
-    let tx = Transaction {
+fn test_check_transaction_largest_output_count_is_valid() {
+    // No consensus output-count cap (TX-006): only stripped size * 4 <= MAX_BLOCK_WEIGHT bounds it.
+    let tx = make_tx_with_empty_outputs(LARGEST_OUTPUT_COUNT);
+    assert_eq!(calculate_transaction_size(&tx), MAX_BLOCK_WEIGHT / 4);
+    assert_eq!(check_transaction(&tx).unwrap(), ValidationResult::Valid);
+}
+
+#[test]
+fn test_check_transaction_coinbase_over_100k_outputs_is_valid() {
+    // Regression: a valid 999,993-byte block with a single 111,095-output coinbase
+    // (0-sat, empty scriptPubKey) must be accepted by CheckTransaction.
+    let coinbase = Transaction {
         version: 1,
-        inputs: vec![make_input([0; 32], 0)].into(),
-        outputs: make_n_outputs(MAX_OUTPUTS, 1000).into(),
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [0; 32],
+                index: 0xffff_ffff,
+            },
+            script_sig: vec![0x01, 0x02],
+            sequence: 0xffff_ffff,
+        }]
+        .into(),
+        outputs: make_n_outputs(111_095, 0).into(),
         lock_time: 0,
     };
-    assert_eq!(check_transaction(&tx).unwrap(), ValidationResult::Valid);
+    assert!(calculate_transaction_size(&coinbase) * 4 <= MAX_BLOCK_WEIGHT);
+    assert_eq!(
+        check_transaction(&coinbase).unwrap(),
+        ValidationResult::Valid
+    );
+}
+
+#[test]
+fn test_check_transaction_one_output_past_size_limit_is_invalid() {
+    let tx = make_tx_with_empty_outputs(LARGEST_OUTPUT_COUNT + 1);
+    match check_transaction(&tx).unwrap() {
+        ValidationResult::Invalid(reason) => assert!(
+            reason.starts_with("Transaction too large"),
+            "rejected for the wrong reason: {reason}"
+        ),
+        ValidationResult::Valid => panic!("1,000,009-byte transaction accepted"),
+    }
 }
 
 #[test]
