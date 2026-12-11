@@ -329,7 +329,9 @@ pub fn get_assume_valid_height() -> u64 {
         .assume_valid_height
 }
 
-/// Assume-valid block hash. When set, block at assume_valid_height must match.
+/// Assume-valid block hash. When set, script verification is only skipped on verified
+/// ancestors of this block; a different hash at `assume_valid_height` is still validated
+/// normally (not rejected as a checkpoint).
 pub fn get_assume_valid_hash() -> Option<[u8; 32]> {
     get_consensus_config_ref()
         .block_validation

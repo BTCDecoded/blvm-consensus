@@ -3389,25 +3389,13 @@ pub(crate) fn connect_block_inner<'a>(
 
     // tx_ids already computed above (before BIP30) for #21/#2
 
-    // Compute block hash once — reused below by get_block_script_verify_flags_core and the
-    // assume_valid_hash ancestry check. Hoisted here to avoid a second serialize+hash256 at
-    // the exact assume_valid_height when both paths would otherwise run independently.
+    // Compute block hash once — reused below by get_block_script_verify_flags_core.
     let serialized_header = crate::serialization::block::serialize_block_header(&block.header);
     let block_hash: Hash = crate::crypto::OptimizedSha256::new().hash256(&serialized_header);
 
-    // Hash-based ancestry verification: when assume_valid_hash is set and we're at
-    // the assume-valid height, the block hash must match (reject otherwise).
-    if let Some(expected_hash) = crate::config::get_assume_valid_hash() {
-        if height == crate::block::get_assume_valid_height() && block_hash != expected_hash {
-            return invalid_block_result(
-                utxo_set,
-                &[],
-                format!(
-                    "Assume-valid block hash mismatch at height {height}: expected {expected_hash:?}, got {block_hash:?}",
-                ),
-            );
-        }
-    }
+    // Assume-valid (`assume_valid_hash`) is only an optimization to skip script verification on
+    // verified ancestors of that block — never a checkpoint. A block at `assume_valid_height`
+    // with a different hash must still be validated normally (matching Bitcoin Core ConnectBlock).
 
     if let Err(msg) =
         enforce_relative_locks(block, height, tx_ids, &utxo_set, ibd_utxo_lookup, context)
