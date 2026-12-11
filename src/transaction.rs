@@ -134,12 +134,10 @@ fn check_transaction_fast_path(tx: &Transaction) -> Option<ValidationResult> {
 /// 1. |ins| > 0 ∧ |outs| > 0
 /// 2. ∀o ∈ outs: 0 ≤ o.value ≤ M_max
 /// 3. ∑_{o ∈ outs} o.value ≤ M_max (total output sum)
-/// 4. |ins| ≤ M_max_inputs
-/// 5. |outs| ≤ M_max_outputs
-/// 6. |tx| ≤ M_max_tx_size
-/// 7. ∀i,j ∈ ins: i ≠ j ⟹ i.prevout ≠ j.prevout (no duplicate inputs)
-/// 8. If tx is coinbase: 2 ≤ |ins[0].scriptSig| ≤ 100
-/// 9. If tx is not coinbase: no input prevout is null
+/// 4. stripped_size(tx) × 4 ≤ W_max (no separate input/output count cap)
+/// 5. ∀i,j ∈ ins: i ≠ j ⟹ i.prevout ≠ j.prevout (no duplicate inputs)
+/// 6. If tx is coinbase: 2 ≤ |ins[0].scriptSig| ≤ 100
+/// 7. If tx is not coinbase: no input prevout is null
 ///
 /// Uses fast-path checks before full validation.
 #[cfg_attr(feature = "spec-lock", spec_locked("5.1", "CheckTransaction"))]
@@ -147,24 +145,6 @@ fn check_transaction_fast_path(tx: &Transaction) -> Option<ValidationResult> {
 #[cfg_attr(feature = "production", inline(always))]
 #[cfg_attr(not(feature = "production"), inline)]
 pub fn check_transaction(tx: &Transaction) -> Result<ValidationResult> {
-    // Precondition checks: Validate function inputs
-    // Note: We check these conditions and return Invalid rather than asserting,
-    // to allow tests to verify the validation logic properly
-    if tx.inputs.len() > MAX_INPUTS {
-        return Ok(ValidationResult::Invalid(format!(
-            "Input count {} exceeds maximum {}",
-            tx.inputs.len(),
-            MAX_INPUTS
-        )));
-    }
-    if tx.outputs.len() > MAX_OUTPUTS {
-        return Ok(ValidationResult::Invalid(format!(
-            "Output count {} exceeds maximum {}",
-            tx.outputs.len(),
-            MAX_OUTPUTS
-        )));
-    }
-
     // Fast-path early exit for obviously invalid transactions
     #[cfg(feature = "production")]
     if let Some(result) = check_transaction_fast_path(tx) {
@@ -307,23 +287,7 @@ pub fn check_transaction(tx: &Transaction) -> Result<ValidationResult> {
         );
     }
 
-    // 3. Check input count limit (redundant if fast-path worked)
-    if tx.inputs.len() > MAX_INPUTS {
-        return Ok(ValidationResult::Invalid(format!(
-            "Too many inputs: {}",
-            tx.inputs.len()
-        )));
-    }
-
-    // 4. Check output count limit (redundant if fast-path worked)
-    if tx.outputs.len() > MAX_OUTPUTS {
-        return Ok(ValidationResult::Invalid(format!(
-            "Too many outputs: {}",
-            tx.outputs.len()
-        )));
-    }
-
-    // 5. Check transaction size limit (consensus CheckTransaction)
+    // 3. Check transaction size limit (consensus CheckTransaction)
     // GetSerializeSize(TX_NO_WITNESS) * WITNESS_SCALE_FACTOR > MAX_BLOCK_WEIGHT
     // This checks: stripped_size * 4 > 4,000,000, i.e., stripped_size > 1,000,000
     // calculate_transaction_size returns stripped size (no witness), matching TX_NO_WITNESS
@@ -886,9 +850,6 @@ mod property_tests {
     }
 
     fn structure_class(tx: &Transaction) -> &'static str {
-        if tx.inputs.len() > MAX_INPUTS || tx.outputs.len() > MAX_OUTPUTS {
-            return "invalid";
-        }
         if tx.inputs.is_empty() || tx.outputs.is_empty() {
             return "invalid";
         }
