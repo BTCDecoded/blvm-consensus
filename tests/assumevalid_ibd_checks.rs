@@ -362,3 +362,99 @@ fn assumevalid_ibd_rejects_witness_without_commitment() {
         "assume-valid IBD must reject a witness with no commitment, got {ibd:?}"
     );
 }
+
+#[test]
+fn different_hash_at_assume_valid_height_is_validated_not_rejected() {
+    arm_assume_valid();
+    let height = 1_000_000u64;
+    let input_value = 50_000i64;
+
+    // Valid block at assume_valid_height whose hash != assume_valid_hash ([0xab; 32]).
+    // Bitcoin Core's assumevalid is never a checkpoint: it validates scripts and accepts.
+    let mut valid_utxos = UtxoSet::default();
+    seed(&mut valid_utxos, 0x71, input_value);
+    let valid_spend = Transaction {
+        version: 1,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [0x71; 32],
+                index: 0,
+            },
+            script_sig: Vec::new(),
+            sequence: 0xffffffff,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: input_value - 1_000,
+            script_pubkey: vec![OP_1],
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let valid_block = block_from(
+        vec![
+            coinbase(height, get_block_subsidy(height) + 1_000),
+            valid_spend,
+        ],
+        1_700_000_000,
+        4,
+    );
+    let valid_witnesses = empty_witnesses(&valid_block);
+    let (res, _, _) = connect_block(&valid_block, &valid_witnesses, valid_utxos, height, &ctx())
+        .expect("connect at assume_valid_height");
+    assert!(
+        matches!(res, ValidationResult::Valid),
+        "valid block at assume_valid_height with different hash must be accepted, got {res:?}"
+    );
+
+    // Invalid script at assume_valid_height with a different hash must still fail script checks.
+    let mut bad_utxos = UtxoSet::default();
+    seed_false(&mut bad_utxos, 0x72, input_value);
+    let bad_spend = Transaction {
+        version: 1,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [0x72; 32],
+                index: 0,
+            },
+            script_sig: Vec::new(),
+            sequence: 0xffffffff,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: input_value - 1_000,
+            script_pubkey: vec![OP_1],
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let bad_block = block_from(
+        vec![
+            coinbase(height, get_block_subsidy(height) + 1_000),
+            bad_spend,
+        ],
+        1_700_000_000,
+        4,
+    );
+    let bad_witnesses = empty_witnesses(&bad_block);
+    let (bad_res, _, _, _, _) = connect_block_ibd_with_undo(
+        &bad_block,
+        &bad_witnesses,
+        bad_utxos,
+        height,
+        &ctx(),
+        None,
+        None,
+        Some(Arc::new(bad_block.clone())),
+        None,
+        chainwork(),
+        None,
+        true,
+        true,
+    )
+    .expect("ibd connect at assume_valid_height");
+    assert!(
+        matches!(bad_res, ValidationResult::Invalid(ref r) if r.contains("Invalid script")),
+        "block at assume_valid_height must run full script validation, got {bad_res:?}"
+    );
+}
