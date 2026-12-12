@@ -22,8 +22,8 @@ pub fn genesis_block(network: Network) -> Block {
 }
 pub use script_cache::{
     calculate_base_script_flags_for_block_network, calculate_script_flags_for_block_network,
-    get_block_script_flags, get_block_script_verify_flags_core, script_flag_exceptions_lookup,
-    tx_has_nonempty_input_witness, tx_requires_witness_script_flags,
+    get_block_script_flags, get_block_script_verify_flags_core, hashcover_script_flags,
+    script_flag_exceptions_lookup, tx_has_nonempty_input_witness, tx_requires_witness_script_flags,
 };
 
 use crate::activation::{ForkActivationTable, IsForkActive};
@@ -429,6 +429,13 @@ impl BlockValidationContext {
     pub fn for_network(network: crate::types::Network) -> Self {
         block_validation_context_for_connect_ibd(None::<&[BlockHeader]>, 0, network)
     }
+
+    /// Override the Hashcover (BIP360 P2MR + `OP_CHECKSHRINCS*`) activation height on this context.
+    #[inline]
+    pub fn with_hashcover_activation(mut self, height: Option<u64>) -> Self {
+        self.activation = self.activation.with_hashcover_activation(height);
+        self
+    }
 }
 
 /// Forwards to [`BlockValidationContext::from_connect_block_ibd_args`] with BIP54 activation override
@@ -452,6 +459,11 @@ impl IsForkActive for BlockValidationContext {
     #[inline]
     fn is_fork_active(&self, fork: crate::types::ForkId, height: u64) -> bool {
         self.activation.is_fork_active(fork, height)
+    }
+
+    #[inline]
+    fn is_hashcover_active(&self, height: u64) -> bool {
+        self.activation.is_hashcover_active(height)
     }
 }
 

@@ -27,10 +27,33 @@ pub const TAPROOT_CONTROL_MAX_SIZE: usize =
 /// Uses unified witness type from witness module for consistency with SegWit
 pub use crate::witness::Witness;
 
-use crate::opcodes::{OP_1, PUSH_32_BYTES};
+use crate::opcodes::{OP_1, OP_2, PUSH_32_BYTES};
 
 /// Taproot output script: OP_1 <32-byte-hash>
 pub const TAPROOT_SCRIPT_PREFIX: u8 = OP_1;
+
+/// P2MR (BIP 360) output script prefix: OP_2 <32-byte-merkle-root>
+pub const P2MR_SCRIPT_PREFIX: u8 = OP_2;
+
+/// Validate P2MR (BIP 360) output script: `OP_2 PUSH_32 <32-byte merkle root>`.
+#[inline]
+pub fn validate_p2mr_script(script: &[u8]) -> bool {
+    use crate::constants::P2MR_SCRIPT_LENGTH;
+    script.len() == P2MR_SCRIPT_LENGTH
+        && script[0] == P2MR_SCRIPT_PREFIX
+        && script[1] == PUSH_32_BYTES
+}
+
+/// Extract the 32-byte Merkle root from a P2MR output script.
+#[inline]
+pub fn extract_p2mr_merkle_root(script: &[u8]) -> Option<[u8; 32]> {
+    if !validate_p2mr_script(script) {
+        return None;
+    }
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&script[2..34]);
+    Some(root)
+}
 
 /// Validate Taproot output script
 #[cfg_attr(feature = "spec-lock", spec_locked("11.2.1", "ValidateTaprootScript"))]
@@ -199,6 +222,73 @@ fn compute_taproot_annex_sighash_hash(annex: &[u8]) -> Hash {
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+/// Parsed control block from P2MR (BIP 360) script-path witness.
+///
+/// Unlike P2TR, P2MR has no internal public key (`1 + 32*m` bytes, `0 <= m <= 128`).
+/// The low bit of byte 0 (`control[0] & 0x01`) MUST be `1` per BIP 360.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P2mrControlBlock {
+    pub leaf_version: u8,
+    pub merkle_proof: Vec<Hash>,
+}
+
+/// Parse and validate a P2MR (BIP 360) script-path witness (after annex stripping).
+///
+/// Witness layout: `[stack_items..., script, control_block]` (minimum 2 elements; no key path).
+/// Returns `Ok(Some((script, stack_items, control_block)))` when the control block framing,
+/// reserved parity bit (`control[0] & 0x01 == 1`), and Merkle root commitment all succeed.
+pub fn parse_p2mr_script_path_witness(
+    witness: &Witness,
+    merkle_root: &[u8; 32],
+) -> Result<Option<(ByteString, Vec<ByteString>, P2mrControlBlock)>> {
+    use crate::constants::{P2MR_CONTROL_BASE_SIZE, P2MR_CONTROL_MAX_SIZE};
+
+    if witness.len() < 2 {
+        return Ok(None);
+    }
+
+    let Some(control_block) = witness.last() else {
+        return Ok(None);
+    };
+    if control_block.len() < P2MR_CONTROL_BASE_SIZE
+        || control_block.len() > P2MR_CONTROL_MAX_SIZE
+        || (control_block.len() - P2MR_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0
+    {
+        return Ok(None);
+    }
+
+    // BIP 360: low bit of control_block[0] is reserved and MUST be 1.
+    if (control_block[0] & 0x01) != 1 {
+        return Ok(None);
+    }
+
+    let leaf_version = control_block[0] & 0xfe;
+    let proof_bytes = &control_block[P2MR_CONTROL_BASE_SIZE..];
+    let proof_count = proof_bytes.len() / TAPROOT_CONTROL_NODE_SIZE;
+    let mut merkle_proof = Vec::with_capacity(proof_count);
+    for chunk in proof_bytes.chunks_exact(TAPROOT_CONTROL_NODE_SIZE) {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(chunk);
+        merkle_proof.push(h);
+    }
+
+    let script = witness[witness.len() - 2].clone();
+    let computed_root = compute_script_merkle_root(&script, &merkle_proof, leaf_version)?;
+    if computed_root != *merkle_root {
+        return Ok(None);
+    }
+
+    let stack_items = witness[..witness.len() - 2].to_vec();
+    Ok(Some((
+        script,
+        stack_items,
+        P2mrControlBlock {
+            leaf_version,
+            merkle_proof,
+        },
+    )))
 }
 
 /// Parsed control block from Taproot script-path witness.
@@ -878,6 +968,74 @@ pub fn compute_tapscript_signature_hash(
     let tapleaf_hash = crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript);
     sigmsg.extend_from_slice(&tapleaf_hash);
     sigmsg.push(0x00u8); // key_version
+    sigmsg.extend_from_slice(&codesep_pos.to_le_bytes());
+
+    Ok(crate::secp256k1_backend::tap_sighash_hash(&sigmsg))
+}
+
+/// Compute Tapscript (BIP342) signature hash with an explicit `key_version` byte.
+///
+/// BIP342 Schnorr uses `key_version = 0x00`.
+/// `bip-checkshrincs` (`OP_CHECKSHRINCS*`) uses `key_version = 0x03`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_tapscript_signature_hash_with_key_version(
+    tx: &Transaction,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    tapscript: &[u8],
+    leaf_version: u8,
+    codesep_pos: u32,
+    sighash_type: u8,
+    annex_hash: Option<&Hash>,
+    key_version: u8,
+) -> Result<Hash> {
+    let tapleaf_hash = crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript);
+    compute_tapscript_signature_hash_with_leaf_hash_and_key_version(
+        tx,
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        &tapleaf_hash,
+        codesep_pos,
+        sighash_type,
+        annex_hash,
+        key_version,
+    )
+}
+
+/// Same as [`compute_tapscript_signature_hash_with_key_version`], reusing a precomputed `tapleaf_hash`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash_and_key_version(
+    tx: &Transaction,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    tapleaf_hash: &Hash,
+    codesep_pos: u32,
+    sighash_type: u8,
+    annex_hash: Option<&Hash>,
+    key_version: u8,
+) -> Result<Hash> {
+    if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
+        return Err(crate::error::ConsensusError::InvalidSignature(
+            "Invalid Tapscript sighash type".into(),
+        ));
+    }
+    let spend_type = if annex_hash.is_some() { 0x03u8 } else { 0x02u8 };
+    let mut sigmsg = append_bip341_sigmsg(
+        tx,
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        sighash_type,
+        spend_type,
+        annex_hash,
+        250,
+        "script-path ANYONECANPAY",
+    )?;
+    sigmsg.extend_from_slice(tapleaf_hash);
+    sigmsg.push(key_version);
     sigmsg.extend_from_slice(&codesep_pos.to_le_bytes());
 
     Ok(crate::secp256k1_backend::tap_sighash_hash(&sigmsg))

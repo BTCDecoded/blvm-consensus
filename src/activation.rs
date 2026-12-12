@@ -17,6 +17,14 @@ use crate::types::{ForkId, Network};
 pub trait IsForkActive {
     /// Returns true if the fork is active at the given block height.
     fn is_fork_active(&self, fork: ForkId, height: u64) -> bool;
+
+    /// Returns true if Hashcover (BIP360 P2MR + `OP_CHECKSHRINCS*`) is active at `height`.
+    ///
+    /// Default returns `false` (disabled unless explicitly configured).
+    #[inline]
+    fn is_hashcover_active(&self, _height: u64) -> bool {
+        false
+    }
 }
 
 /// Precomputed activation heights for all built-in forks.
@@ -40,6 +48,8 @@ pub struct ForkActivationTable {
     pub ctv: u64,
     pub csfs: u64,
     pub bip54: u64,
+    /// Hashcover (BIP360 P2MR + `OP_CHECKSHRINCS*`) activation height (`u64::MAX` = disabled).
+    pub hashcover: u64,
 }
 
 impl IsForkActive for ForkActivationTable {
@@ -61,6 +71,11 @@ impl IsForkActive for ForkActivationTable {
             ForkId::Csfs => self.csfs != u64::MAX && height >= self.csfs,
             ForkId::Bip54 => self.bip54 != u64::MAX && height >= self.bip54,
         }
+    }
+
+    #[inline]
+    fn is_hashcover_active(&self, height: u64) -> bool {
+        self.hashcover != u64::MAX && height >= self.hashcover
     }
 }
 
@@ -165,6 +180,13 @@ impl ForkActivationTable {
             Network::Signet | Network::Testnet4 => u64::MAX,
         });
 
+        let hashcover = match network {
+            Network::Mainnet => HASHCOVER_ACTIVATION_MAINNET,
+            Network::Testnet => HASHCOVER_ACTIVATION_TESTNET,
+            Network::Regtest => HASHCOVER_ACTIVATION_REGTEST,
+            Network::Signet | Network::Testnet4 => u64::MAX,
+        };
+
         Self {
             bip30_deactivation,
             bip16,
@@ -178,7 +200,16 @@ impl ForkActivationTable {
             ctv,
             csfs,
             bip54,
+            hashcover,
         }
+    }
+
+    /// Override the Hashcover (BIP360 P2MR + `OP_CHECKSHRINCS*`) activation height.
+    /// `None` keeps Hashcover disabled (`u64::MAX`).
+    #[inline]
+    pub fn with_hashcover_activation(mut self, height: Option<u64>) -> Self {
+        self.hashcover = height.unwrap_or(u64::MAX);
+        self
     }
 }
 
