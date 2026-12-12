@@ -72,6 +72,12 @@ pub const SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS: u32 = 1 << 19; // 0x80000
 /// Reject unknown pubkey types in Tapscript (allows future soft-forks).
 pub const SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE: u32 = 1 << 20; // 0x100000
 
+/// Enable Pay-to-Merkle-Root (BIP360) witness v2 32-byte program validation (Hashcover).
+pub const SCRIPT_VERIFY_P2MR: u32 = 1 << 21; // 0x200000
+
+/// Enable `OP_CHECKSHRINCS*` and the 6,000-byte tapscript element limit (Hashcover / bip-checkshrincs).
+pub const SCRIPT_VERIFY_CHECKSHRINCS: u32 = 1 << 22; // 0x400000
+
 /// Enable OP_CHECKTEMPLATEVERIFY when the `ctv` feature is compiled in.
 ///
 /// Bit 31. Bit 15 is `SCRIPT_VERIFY_WITNESS_PUBKEYTYPE`.

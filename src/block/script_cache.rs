@@ -5,7 +5,10 @@
 
 use crate::activation::{ForkActivationTable, IsForkActive};
 use crate::opcodes::*;
-use crate::script::flags::{SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_TAPROOT, SCRIPT_VERIFY_WITNESS};
+use crate::script::flags::{
+    SCRIPT_VERIFY_CHECKSHRINCS, SCRIPT_VERIFY_P2MR, SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_TAPROOT,
+    SCRIPT_VERIFY_WITNESS,
+};
 use crate::segwit::{Witness, is_segwit_transaction};
 use crate::transaction::is_coinbase;
 use crate::types::*;
@@ -228,7 +231,19 @@ pub fn get_block_script_verify_flags_core(
     if activation.is_fork_active(ForkId::Ctv, height) {
         flags |= 0x80000000;
     }
+    flags |= hashcover_script_flags(height, activation);
     flags
+}
+
+/// Script verification flags enabled by Hashcover (`SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_CHECKSHRINCS`)
+/// when active at `height`, or `0` when inactive.
+#[inline]
+pub fn hashcover_script_flags(height: u64, activation: &impl IsForkActive) -> u32 {
+    if activation.is_hashcover_active(height) {
+        SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_CHECKSHRINCS
+    } else {
+        0
+    }
 }
 
 /// Orange Paper §5.2.6: exception table wins when defined; otherwise per-tx `CalculateScriptFlags`.

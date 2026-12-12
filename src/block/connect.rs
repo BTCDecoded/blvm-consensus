@@ -1115,6 +1115,8 @@ fn validate_production_transactions<'a, 'b>(
                         };
                         if spk.len() == 34 && spk[0] == OP_1 && spk[1] == PUSH_32_BYTES {
                             any_p2tr = true;
+                        } else if spk.len() == 34 && spk[0] == OP_2 && spk[1] == PUSH_32_BYTES {
+                            // P2MR uses BIP341/342 sighashes, not BIP143.
                         } else {
                             any_non_p2tr = true;
                         }
@@ -3664,9 +3666,11 @@ pub(crate) fn connect_block_inner<'a>(
                     .map(|ctx| ctx.median_time_past)
                     .filter(|&mtp| mtp > 0);
                 #[cfg(feature = "production")]
-                let needs_bip143 = prevout_script_pubkeys_reusable
-                    .iter()
-                    .any(|spk| !(spk.len() == 34 && spk[0] == OP_1 && spk[1] == PUSH_32_BYTES));
+                let needs_bip143 = prevout_script_pubkeys_reusable.iter().any(|spk| {
+                    !(spk.len() == 34
+                        && (spk[0] == OP_1 || spk[0] == OP_2)
+                        && spk[1] == PUSH_32_BYTES)
+                });
                 #[cfg(feature = "production")]
                 let bip143_hashes = if has_witness && needs_bip143 {
                     Some(crate::transaction_hash::Bip143PrecomputedHashes::compute(

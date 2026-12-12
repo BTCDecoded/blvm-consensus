@@ -559,7 +559,7 @@ fn pop_if_condition(
 /// Decode one data push and, unless `in_false_branch`, put it on `stack`.
 ///
 /// `Ok(None)` is a failed script (truncated push or non-minimal encoding).
-/// A push larger than [`MAX_SCRIPT_ELEMENT_SIZE`] is an error.
+/// A push larger than `max_element_size` is an error.
 fn apply_data_push(
     script: &[u8],
     i: usize,
@@ -567,6 +567,7 @@ fn apply_data_push(
     stack: &mut Vec<StackElement>,
     flags: u32,
     in_false_branch: bool,
+    max_element_size: usize,
 ) -> Result<Option<usize>> {
     let (data, advance) = if opcode <= 0x4b {
         let len = opcode as usize;
@@ -607,13 +608,13 @@ fn apply_data_push(
         (&script[data_start..data_end], advance)
     };
 
-    if data.len() > MAX_SCRIPT_ELEMENT_SIZE {
+    if data.len() > max_element_size {
         return Err(ConsensusError::ScriptErrorWithCode {
             code: ScriptErrorCode::PushSize,
             message: format!(
                 "Push data size {} exceeds maximum {}",
                 data.len(),
-                MAX_SCRIPT_ELEMENT_SIZE
+                max_element_size
             )
             .into(),
         });
@@ -678,7 +679,15 @@ fn eval_script_inner(
 
         // Handle push opcodes with embedded data (0x01-0x4b direct, OP_PUSHDATA1/2/4).
         if (0x01..=OP_PUSHDATA4).contains(&opcode) {
-            let Some(advance) = apply_data_push(script, i, opcode, stack, flags, in_false_branch)?
+            let Some(advance) = apply_data_push(
+                script,
+                i,
+                opcode,
+                stack,
+                flags,
+                in_false_branch,
+                MAX_SCRIPT_ELEMENT_SIZE,
+            )?
             else {
                 return Ok(false);
             };
@@ -3900,28 +3909,33 @@ pub fn verify_script_with_context_full(
     }
 
     // Taproot format: [OP_1, PUSH_32_BYTES, <32 bytes>] = 34 bytes total.
+    // P2MR (BIP 360) format: [OP_2, PUSH_32_BYTES, <32 bytes>] = 34 bytes total.
     use crate::script::flags::{
-        SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, SCRIPT_VERIFY_TAPROOT,
-        SCRIPT_VERIFY_WITNESS,
+        SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM, SCRIPT_VERIFY_P2MR,
+        SCRIPT_VERIFY_TAPROOT, SCRIPT_VERIFY_WITNESS,
     };
     let witness_flag = flags & SCRIPT_VERIFY_WITNESS != 0;
     let taproot_flag = flags & SCRIPT_VERIFY_TAPROOT != 0;
+    let p2mr_flag = flags & SCRIPT_VERIFY_P2MR != 0;
     let v1_32 =
         script_pubkey.len() == 34 && script_pubkey[0] == OP_1 && script_pubkey[1] == PUSH_32_BYTES;
-    // The connect mask sets TAPROOT from the first block. The activation
-    // height is not a second gate.
+    let v2_32 = crate::witness::is_p2mr_witness_program(script_pubkey);
+    // The connect mask sets TAPROOT/P2MR from activation height. The height is not a second gate.
     let is_taproot = redeem_script.is_none() && v1_32 && witness_flag && taproot_flag;
+    let is_p2mr = redeem_script.is_none() && v2_32 && witness_flag && p2mr_flag;
 
-    // If Taproot, scriptSig must be empty
-    if is_taproot && !script_sig.is_empty() {
-        return Ok(false); // Taproot requires empty scriptSig
+    // If Taproot or P2MR, scriptSig must be empty
+    if (is_taproot || is_p2mr) && !script_sig.is_empty() {
+        return Ok(false); // Taproot/P2MR requires empty scriptSig
     }
 
-    // Future witness programs, and a v1 32-byte program before Taproot activation.
-    // Empty scriptSig, witness ignored. After activation `is_taproot` handles v1-32.
+    // Future witness programs, a v1 32-byte program before Taproot activation,
+    // and a v2 32-byte program before P2MR activation.
+    // Empty scriptSig, witness ignored. After activation `is_taproot`/`is_p2mr` handle them.
     let untaproot_v1 = witness_flag && !is_taproot && v1_32;
     if redeem_script.is_none()
         && !is_taproot
+        && !is_p2mr
         && (untaproot_v1 || crate::witness::is_upgradable_witness_program(script_pubkey))
     {
         if !script_sig.is_empty() {
@@ -4128,6 +4142,64 @@ pub fn verify_script_with_context_full(
         let mut output_key = [0u8; 32];
         output_key.copy_from_slice(&script_pubkey[2..34]);
         match crate::taproot::parse_taproot_script_path_witness(&witness_body, &output_key)? {
+            None => return Ok(false),
+            Some((tapscript, stack_items, control_block)) => {
+                if control_block.leaf_version != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT {
+                    use crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION;
+                    if flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION != 0 {
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
+                for item in &stack_items {
+                    stack.push(to_stack_element(item));
+                }
+                if !eval_script_with_context_full(
+                    &tapscript,
+                    stack,
+                    flags,
+                    tx,
+                    input_index,
+                    prevout_values,
+                    prevout_script_pubkeys,
+                    block_height,
+                    median_time_past,
+                    network,
+                    SigVersion::Tapscript,
+                    None, // redeem_script_for_sighash
+                    None, // script_sig_for_sighash
+                    annex_hash.as_ref(),
+                    Some(crate::taproot::witness_stack_serialize_size(witness_stack) + 50),
+                    #[cfg(feature = "production")]
+                    schnorr_collector,
+                    None,
+                    #[cfg(feature = "production")]
+                    sighash_cache,
+                )? {
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+        }
+    }
+
+    // BIP 360: Pay-to-Merkle-Root (P2MR, native witness v2, 32-byte Merkle root).
+    // Script-path only (no key path): after optional 0x50 annex strip, requires >= 2 elements
+    // [stack_items..., script, control_block], control[0] & 0x01 == 1, len = 1 + 32*m (0..=128).
+    if is_p2mr {
+        let Some(witness_stack) = witness else {
+            return Ok(false);
+        };
+        if witness_stack.is_empty() {
+            return Ok(false);
+        }
+        let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex(witness_stack);
+        if witness_body.len() < 2 {
+            return Ok(false);
+        }
+        let mut merkle_root = [0u8; 32];
+        merkle_root.copy_from_slice(&script_pubkey[2..34]);
+        match crate::taproot::parse_p2mr_script_path_witness(&witness_body, &merkle_root)? {
             None => return Ok(false),
             Some((tapscript, stack_items, control_block)) => {
                 if control_block.leaf_version != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT {
@@ -4436,7 +4508,8 @@ pub fn verify_script_with_context_full(
     // Fail closed when witness data is present but this spend is not a witness program path.
     // Do not require the witness parameter to be cleared: P2WSH-in-P2SH and similar paths
     // leave the original witness stack intact (see p2wsh_scriptcode_regression).
-    let accepts_witness = is_direct_witness_program || is_taproot || nested_witness_program;
+    let accepts_witness =
+        is_direct_witness_program || is_taproot || is_p2mr || nested_witness_program;
     if witness_flag {
         if let Some(witness_stack) = witness {
             if !crate::witness::witness_stack_is_null(witness_stack) && !accepts_witness {
@@ -4566,17 +4639,42 @@ fn eval_script_with_context_full_inner(
     // If any OP_SUCCESSx is encountered (even in unexecuted branches), the whole
     // script succeeds immediately. This must happen before any opcode is executed.
     // Reference: BIP342 Tapscript witness execution (ExecuteWitnessScript).
+    //
+    // bip-checkshrincs: when SCRIPT_VERIFY_CHECKSHRINCS is set and the tapscript
+    // contains OP_CHECKSHRINCS (0xd2), OP_CHECKSHRINCSVERIFY (0xd3), or
+    // OP_CHECKSHRINCSADD (0xd4) anywhere, those opcodes are no longer OP_SUCCESSx
+    // and the element size cap is raised from 520 to MAX_SHRINCS_SCRIPT_ELEMENT_SIZE (6000).
+    // Any remaining undefined OP_SUCCESSx still overrides everything.
+    let mut max_element_size = MAX_SCRIPT_ELEMENT_SIZE;
     if sigversion == SigVersion::Tapscript {
         use crate::activation::IsForkActive;
-        use crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS;
+        use crate::constants::MAX_SHRINCS_SCRIPT_ELEMENT_SIZE;
+        use crate::script::flags::{
+            SCRIPT_VERIFY_CHECKSHRINCS, SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS,
+        };
         let csfs_active = cfg!(feature = "csfs")
             && block_height.is_some_and(|height| {
                 crate::activation::ForkActivationTable::from_network(network)
                     .is_fork_active(crate::types::ForkId::Csfs, height)
             });
+        let checkshrincs_active = (flags & SCRIPT_VERIFY_CHECKSHRINCS) != 0;
         let mut pc = 0usize;
         while pc < script.len() {
             let opcode = script[pc];
+            // A push that does not fit ends the scan. Its leftover bytes are not opcodes.
+            let Some(next) = tapscript_opcode_end(script, pc) else {
+                break;
+            };
+            if checkshrincs_active
+                && matches!(
+                    opcode,
+                    OP_CHECKSHRINCS | OP_CHECKSHRINCSVERIFY | OP_CHECKSHRINCSADD
+                )
+            {
+                max_element_size = MAX_SHRINCS_SCRIPT_ELEMENT_SIZE;
+                pc = next;
+                continue;
+            }
             // 0xcc stays OP_SUCCESS until the activation table says CSFS is on.
             if is_op_success(opcode)
                 && !(csfs_active && opcode == crate::opcodes::OP_CHECKSIGFROMSTACK)
@@ -4589,19 +4687,12 @@ fn eval_script_with_context_full_inner(
                 }
                 return Ok(true);
             }
-            // A push that does not fit ends the scan. Its leftover bytes are not opcodes.
-            let Some(next) = tapscript_opcode_end(script, pc) else {
-                break;
-            };
             pc = next;
         }
         if stack.len() > MAX_STACK_SIZE {
             return Err(make_stack_overflow_error());
         }
-        if stack
-            .iter()
-            .any(|item| item.len() > MAX_SCRIPT_ELEMENT_SIZE)
-        {
+        if stack.iter().any(|item| item.len() > max_element_size) {
             return Ok(false);
         }
     }
@@ -4668,7 +4759,15 @@ fn eval_script_with_context_full_inner(
 
         // Handle push opcodes (0x01-0x4b: direct push, OP_PUSHDATA1/2/4)
         if (0x01..=OP_PUSHDATA4).contains(&opcode) {
-            let Some(advance) = apply_data_push(script, i, opcode, stack, flags, in_false_branch)?
+            let Some(advance) = apply_data_push(
+                script,
+                i,
+                opcode,
+                stack,
+                flags,
+                in_false_branch,
+                max_element_size,
+            )?
             else {
                 return Ok(false);
             };
@@ -7063,6 +7162,101 @@ fn eval_checksig_tapscript(
     Ok(Some(success))
 }
 
+/// Evaluate `OP_CHECKSHRINCS`, `OP_CHECKSHRINCSVERIFY`, and `OP_CHECKSHRINCSADD` (`bip-checkshrincs`).
+///
+/// Returns `Ok(None)` on immediate script abort (empty pubkey, discouraged unknown pubkey type,
+/// validation weight exhaustion, malformed signature size/hash_type, or failed cryptographic check),
+/// `Ok(Some(false))` on empty signature, and `Ok(Some(true))` on valid signature (or non-empty
+/// signature with an allowed upgradable unknown pubkey type).
+fn eval_checkshrincs(
+    ctx: &context::ScriptContext<'_>,
+    flags: u32,
+    signature_bytes: &[u8],
+    pubkey_bytes: &[u8],
+) -> Result<Option<bool>> {
+    use crate::constants::{
+        SHRINCS_PUBKEY_SIZE, SHRINCS_STATELESS_INDICATOR, VALIDATION_WEIGHT_SHRINCS_STATEFUL,
+        VALIDATION_WEIGHT_SHRINCS_STATELESS,
+    };
+
+    if pubkey_bytes.is_empty() {
+        return Ok(None);
+    }
+
+    // Unknown non-empty pubkey types: upgradable, zero validation weight charged.
+    if pubkey_bytes.len() != SHRINCS_PUBKEY_SIZE {
+        if flags & crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE != 0 {
+            return Ok(None);
+        }
+        return Ok(Some(!signature_bytes.is_empty()));
+    }
+
+    // Empty signature on a 48-byte SHRINCS key pushes false and charges zero weight.
+    if signature_bytes.is_empty() {
+        return Ok(Some(false));
+    }
+
+    // Non-empty signature on a 48-byte SHRINCS key: charge validation weight BEFORE
+    // signature-size parsing or verification.
+    let indicator = signature_bytes[0];
+    let weight_cost = if indicator == SHRINCS_STATELESS_INDICATOR {
+        VALIDATION_WEIGHT_SHRINCS_STATELESS
+    } else {
+        VALIDATION_WEIGHT_SHRINCS_STATEFUL
+    };
+    if let Some(weight) = ctx.tapscript_validation_weight {
+        let left = weight.get() - weight_cost;
+        weight.set(left);
+        if left < 0 {
+            return Ok(None);
+        }
+    }
+
+    // Exact SHRINCS signature size S from indicator byte, with optional trailing hash_type byte.
+    let expected_len = crate::shrincs::signature_size(indicator);
+    let (raw_sig, sighash_byte) = if signature_bytes.len() == expected_len {
+        (signature_bytes, 0x00u8)
+    } else if signature_bytes.len() == expected_len + 1 {
+        let ht = signature_bytes[expected_len];
+        // Explicit SIGHASH_DEFAULT (0x00) is invalid.
+        if ht == 0x00 || !(ht <= 0x03 || (0x81..=0x83).contains(&ht)) {
+            return Ok(None);
+        }
+        (&signature_bytes[..expected_len], ht)
+    } else {
+        return Ok(None);
+    };
+
+    let (tapscript, codesep_pos) = ctx
+        .tapscript_for_sighash
+        .map(|s| (s, ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff)))
+        .unwrap_or((&[] as &[u8], 0xffff_ffff));
+
+    // BIP 342 sighash with key_version = 0x03 (SHRINCS).
+    let sighash = match crate::taproot::compute_tapscript_signature_hash_with_key_version(
+        ctx.tx,
+        ctx.input_index,
+        ctx.prevout_values,
+        ctx.prevout_script_pubkeys,
+        tapscript,
+        crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
+        codesep_pos,
+        sighash_byte,
+        ctx.taproot_annex_hash,
+        0x03u8,
+    ) {
+        Ok(h) => h,
+        Err(_) => return Ok(None),
+    };
+
+    let mut pk = [0u8; SHRINCS_PUBKEY_SIZE];
+    pk.copy_from_slice(pubkey_bytes);
+    if !crate::shrincs::verify(&sighash, raw_sig, crate::shrincs::TAPSCRIPT_CONTEXT, &pk) {
+        return Ok(None);
+    }
+    Ok(Some(true))
+}
+
 /// ECDSA CHECKSIG shared by `OP_CHECKSIG` and `OP_CHECKSIGVERIFY`.
 ///
 /// Returns whether the signature is valid. The caller applies the empty-signature
@@ -7343,6 +7537,102 @@ fn execute_opcode_with_context_full(
             let n = script_num_decode(&n_bytes, 4)?;
 
             match eval_checksig_tapscript(ctx, flags, &signature_bytes, &pubkey_bytes)? {
+                None => return Ok(false),
+                Some(ok) => {
+                    let pushed = if ok { n + 1 } else { n };
+                    stack.push(to_stack_element(&script_num_encode(pushed)));
+                    return Ok(true);
+                }
+            }
+        }
+
+        // OP_CHECKSHRINCS (0xd2) — Tapscript with SCRIPT_VERIFY_CHECKSHRINCS only.
+        // Pops pubkey, sig; verifies SHRINCS signature with BIP342 key_version 0x03.
+        OP_CHECKSHRINCS => {
+            if sigversion != SigVersion::Tapscript
+                || (flags & crate::script::flags::SCRIPT_VERIFY_CHECKSHRINCS) == 0
+            {
+                return Err(ConsensusError::ScriptErrorWithCode {
+                    code: ScriptErrorCode::BadOpcode,
+                    message: "OP_CHECKSHRINCS requires Tapscript with SCRIPT_VERIFY_CHECKSHRINCS"
+                        .into(),
+                });
+            }
+            if stack.len() < 2 {
+                return Err(ConsensusError::ScriptErrorWithCode {
+                    code: ScriptErrorCode::InvalidStackOperation,
+                    message: "OP_CHECKSHRINCS: insufficient stack items (need 2)".into(),
+                });
+            }
+            let pubkey_bytes = stack.pop().unwrap();
+            let signature_bytes = stack.pop().unwrap();
+            match eval_checkshrincs(ctx, flags, &signature_bytes, &pubkey_bytes)? {
+                None => return Ok(false),
+                Some(ok) => {
+                    stack.push(to_stack_element(script_bool_bytes(ok)));
+                    return Ok(true);
+                }
+            }
+        }
+
+        // OP_CHECKSHRINCSVERIFY (0xd3) — Tapscript with SCRIPT_VERIFY_CHECKSHRINCS only.
+        OP_CHECKSHRINCSVERIFY => {
+            if sigversion != SigVersion::Tapscript
+                || (flags & crate::script::flags::SCRIPT_VERIFY_CHECKSHRINCS) == 0
+            {
+                return Err(ConsensusError::ScriptErrorWithCode {
+                    code: ScriptErrorCode::BadOpcode,
+                    message:
+                        "OP_CHECKSHRINCSVERIFY requires Tapscript with SCRIPT_VERIFY_CHECKSHRINCS"
+                            .into(),
+                });
+            }
+            if stack.len() < 2 {
+                return Err(ConsensusError::ScriptErrorWithCode {
+                    code: ScriptErrorCode::InvalidStackOperation,
+                    message: "OP_CHECKSHRINCSVERIFY: insufficient stack items (need 2)".into(),
+                });
+            }
+            let pubkey_bytes = stack.pop().unwrap();
+            let signature_bytes = stack.pop().unwrap();
+            match eval_checkshrincs(ctx, flags, &signature_bytes, &pubkey_bytes)? {
+                Some(true) => return Ok(true),
+                _ => return Ok(false),
+            }
+        }
+
+        // OP_CHECKSHRINCSADD (0xd4) — Tapscript with SCRIPT_VERIFY_CHECKSHRINCS only.
+        // Pops pubkey, n, sig. Validates minimal CScriptNum n (<=4 bytes), then checks SHRINCS sig.
+        OP_CHECKSHRINCSADD => {
+            if sigversion != SigVersion::Tapscript
+                || (flags & crate::script::flags::SCRIPT_VERIFY_CHECKSHRINCS) == 0
+            {
+                return Err(ConsensusError::ScriptErrorWithCode {
+                    code: ScriptErrorCode::BadOpcode,
+                    message:
+                        "OP_CHECKSHRINCSADD requires Tapscript with SCRIPT_VERIFY_CHECKSHRINCS"
+                            .into(),
+                });
+            }
+            if stack.len() < 3 {
+                return Err(ConsensusError::ScriptErrorWithCode {
+                    code: ScriptErrorCode::InvalidStackOperation,
+                    message: "OP_CHECKSHRINCSADD: insufficient stack items (need 3)".into(),
+                });
+            }
+            let pubkey_bytes = stack.pop().unwrap();
+            let n_bytes = stack.pop().unwrap();
+            let signature_bytes = stack.pop().unwrap();
+            if (flags & crate::script::flags::SCRIPT_VERIFY_MINIMALDATA) != 0
+                && !script_num_is_minimally_encoded(&n_bytes)
+            {
+                return Err(ConsensusError::ScriptErrorWithCode {
+                    code: ScriptErrorCode::MinimalData,
+                    message: "OP_CHECKSHRINCSADD: non-minimal script number".into(),
+                });
+            }
+            let n = script_num_decode(&n_bytes, 4)?;
+            match eval_checkshrincs(ctx, flags, &signature_bytes, &pubkey_bytes)? {
                 None => return Ok(false),
                 Some(ok) => {
                     let pushed = if ok { n + 1 } else { n };

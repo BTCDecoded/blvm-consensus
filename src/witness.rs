@@ -230,6 +230,15 @@ pub fn is_standard_witness_program(script: &[u8]) -> bool {
     script[0] == OP_1 && program_len == TAPROOT_PROGRAM_LENGTH
 }
 
+/// BIP 360 Pay-to-Merkle-Root (P2MR) witness program: `OP_2 PUSH_32 <32-byte merkle root>`.
+#[inline]
+pub fn is_p2mr_witness_program(script: &[u8]) -> bool {
+    use crate::constants::{P2MR_PROGRAM_LENGTH, P2MR_SCRIPT_LENGTH};
+    script.len() == P2MR_SCRIPT_LENGTH
+        && script[0] == OP_2
+        && script[1] == P2MR_PROGRAM_LENGTH as u8
+}
+
 /// Witness version byte: `OP_0`, or `OP_1` through `OP_16`.
 #[inline]
 fn is_witness_version_opcode(opcode: u8) -> bool {
