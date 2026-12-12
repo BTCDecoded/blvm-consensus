@@ -5082,6 +5082,23 @@ fn eval_script_with_context_full_inner(
     Ok(true)
 }
 
+/// Default maximum byte length for signed script integer operands (`L_num_default = 4`, Orange Paper §5.4.5).
+pub const SCRIPT_NUM_DEFAULT_MAX_SIZE: usize = 4;
+
+/// Extended maximum byte length for locktime script integer operands (`L_num_locktime = 5`, BIP65/BIP112, Orange Paper §5.4.5).
+pub const SCRIPT_NUM_LOCKTIME_MAX_SIZE: usize = 5;
+
+/// Check whether a script integer operand byte length satisfies the active maximum width.
+#[cfg_attr(feature = "spec-lock", spec_locked("5.4.5", "DecodeCScriptNum"))]
+#[cfg_attr(
+    feature = "spec-lock",
+    blvm_spec_lock::ensures(result == (byte_len <= max_num_size))
+)]
+#[inline(always)]
+pub fn script_num_width_valid(byte_len: usize, max_num_size: usize) -> bool {
+    byte_len <= max_num_size
+}
+
 /// A script number whose final byte is `0x00` or `0x80` is minimal only when the
 /// previous byte's high bit requires that sign byte. `0x80` is negative zero.
 pub(crate) fn script_num_is_minimally_encoded(data: &[u8]) -> bool {
@@ -8509,5 +8526,48 @@ mod property_tests {
             let _ = eval_script(&script, &mut stack, flags, SigVersion::Base);
             assert!(stack.len() <= MAX_STACK_SIZE);
         }
+    }
+
+    #[test]
+    fn test_script_num_decode_width_bounds() {
+        assert_eq!(SCRIPT_NUM_DEFAULT_MAX_SIZE, 4);
+        assert_eq!(SCRIPT_NUM_LOCKTIME_MAX_SIZE, 5);
+        assert!(script_num_width_valid(4, SCRIPT_NUM_DEFAULT_MAX_SIZE));
+        assert!(!script_num_width_valid(5, SCRIPT_NUM_DEFAULT_MAX_SIZE));
+        assert!(script_num_width_valid(5, SCRIPT_NUM_LOCKTIME_MAX_SIZE));
+        assert!(!script_num_width_valid(6, SCRIPT_NUM_LOCKTIME_MAX_SIZE));
+
+        // Empty slice decodes to zero under both operand width limits.
+        assert_eq!(
+            script_num_decode(&[], SCRIPT_NUM_DEFAULT_MAX_SIZE).unwrap(),
+            0
+        );
+        assert_eq!(
+            script_num_decode(&[], SCRIPT_NUM_LOCKTIME_MAX_SIZE).unwrap(),
+            0
+        );
+
+        // 4-byte max positive/negative values succeed under the default 4-byte limit.
+        assert_eq!(
+            script_num_decode(&[0xff, 0xff, 0xff, 0x7f], SCRIPT_NUM_DEFAULT_MAX_SIZE).unwrap(),
+            2_147_483_647
+        );
+        assert_eq!(
+            script_num_decode(&[0xff, 0xff, 0xff, 0xff], SCRIPT_NUM_DEFAULT_MAX_SIZE).unwrap(),
+            -2_147_483_647
+        );
+
+        // 5-byte value (u32::MAX encoded as signed little-endian) fails default 4-byte limit
+        // and succeeds under the 5-byte locktime limit.
+        let five_byte_u32_max = [0xff, 0xff, 0xff, 0xff, 0x00];
+        assert!(script_num_decode(&five_byte_u32_max, SCRIPT_NUM_DEFAULT_MAX_SIZE).is_err());
+        assert_eq!(
+            script_num_decode(&five_byte_u32_max, SCRIPT_NUM_LOCKTIME_MAX_SIZE).unwrap(),
+            4_294_967_295
+        );
+
+        // 6-byte value exceeds even the 5-byte locktime limit.
+        let six_bytes = [0x01, 0x00, 0x00, 0x00, 0x00, 0x01];
+        assert!(script_num_decode(&six_bytes, SCRIPT_NUM_LOCKTIME_MAX_SIZE).is_err());
     }
 }
