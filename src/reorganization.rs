@@ -744,7 +744,9 @@ pub fn undo_log_from_connected_block(
     Ok(BlockUndoLog { entries })
 }
 
-/// Check if reorganization is beneficial
+/// Check if reorganization is beneficial (assumes `new_chain` has already been validated).
+///
+/// Prefer [`should_reorganize_valid`] when candidate validity is tracked explicitly.
 #[track_caller] // Better error messages showing caller location
 #[allow(clippy::redundant_comparisons)] // Intentional assertions for formal verification
 #[cfg_attr(feature = "spec-lock", spec_locked("11.3", "ShouldReorganize"))]
@@ -753,6 +755,21 @@ pub fn should_reorganize(new_chain: &[Block], current_chain: &[Block]) -> Result
     let new_work = calculate_chain_work(new_chain)?;
     let current_work = calculate_chain_work(current_chain)?;
     Ok(new_work > current_work)
+}
+
+/// Check if reorganization to `new_chain` should occur, requiring both candidate validity
+/// and strictly greater cumulative proof-of-work (Orange Paper §11.3).
+#[track_caller]
+#[cfg_attr(feature = "spec-lock", spec_locked("11.3", "ShouldReorganize"))]
+pub fn should_reorganize_valid(
+    new_chain_valid: bool,
+    new_chain: &[Block],
+    current_chain: &[Block],
+) -> Result<bool> {
+    if !new_chain_valid {
+        return Ok(false);
+    }
+    should_reorganize(new_chain, current_chain)
 }
 
 /// Work contribution for a single block header (matches [`calculate_chain_work`]).
@@ -980,6 +997,32 @@ mod property_tests {
             let new_w = calculate_chain_work(&new_chain).unwrap();
             let current_w = calculate_chain_work(&current_chain).unwrap();
             let should_reorg = should_reorganize(&new_chain, &current_chain).unwrap();
+            prop_assert_eq!(should_reorg, new_w > current_w);
+        }
+    }
+
+    /// Property test: invalid candidate chain never triggers reorganization regardless of work
+    proptest! {
+        #[test]
+        fn prop_should_reorganize_valid_rejects_invalid(
+            new_chain in proptest::collection::vec(arb_block(), chain_len_range()),
+            current_chain in proptest::collection::vec(arb_block(), chain_len_range())
+        ) {
+            let should_reorg = should_reorganize_valid(false, &new_chain, &current_chain).unwrap();
+            prop_assert!(!should_reorg);
+        }
+    }
+
+    /// Property test: valid candidate chain triggers reorganization iff work is strictly greater
+    proptest! {
+        #[test]
+        fn prop_should_reorganize_valid_matches_work_when_valid(
+            new_chain in proptest::collection::vec(arb_block(), chain_len_range()),
+            current_chain in proptest::collection::vec(arb_block(), chain_len_range())
+        ) {
+            let new_w = calculate_chain_work(&new_chain).unwrap();
+            let current_w = calculate_chain_work(&current_chain).unwrap();
+            let should_reorg = should_reorganize_valid(true, &new_chain, &current_chain).unwrap();
             prop_assert_eq!(should_reorg, new_w > current_w);
         }
     }

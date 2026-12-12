@@ -609,6 +609,18 @@ impl ConsensusProof {
         reorganization::should_reorganize(new_chain, current_chain)
     }
 
+    /// Check if reorganization should occur, requiring both candidate validity and strictly more work.
+    #[cfg_attr(feature = "spec-lock", spec_locked("11.3", "ShouldReorganize"))]
+    #[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == true || result == false))]
+    pub fn should_reorganize_valid(
+        &self,
+        new_chain_valid: bool,
+        new_chain: &[types::Block],
+        current_chain: &[types::Block],
+    ) -> error::Result<bool> {
+        reorganization::should_reorganize_valid(new_chain_valid, new_chain, current_chain)
+    }
+
     /// Calculate transaction weight for SegWit
     #[cfg_attr(
         feature = "spec-lock",
