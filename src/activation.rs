@@ -180,12 +180,7 @@ impl ForkActivationTable {
             Network::Signet | Network::Testnet4 => u64::MAX,
         });
 
-        let hashcover = match network {
-            Network::Mainnet => HASHCOVER_ACTIVATION_MAINNET,
-            Network::Testnet => HASHCOVER_ACTIVATION_TESTNET,
-            Network::Regtest => HASHCOVER_ACTIVATION_REGTEST,
-            Network::Signet | Network::Testnet4 => u64::MAX,
-        };
+        let hashcover = default_hashcover_activation(network).unwrap_or(u64::MAX);
 
         Self {
             bip30_deactivation,
@@ -211,6 +206,22 @@ impl ForkActivationTable {
         self.hashcover = height.unwrap_or(u64::MAX);
         self
     }
+}
+
+/// Default Hashcover (BIP360 P2MR + `OP_CHECKSHRINCS*`) activation height for `network`.
+///
+/// Returns `Some(height)` when enabled by default (`Some(1)` on Regtest, matching
+/// `bitcoin-hashcover/bitcoin`), or `None` when disabled by default (Mainnet, Testnet,
+/// Testnet4, Signet).
+#[inline]
+pub fn default_hashcover_activation(network: Network) -> Option<u64> {
+    let height = match network {
+        Network::Mainnet => HASHCOVER_ACTIVATION_MAINNET,
+        Network::Testnet => HASHCOVER_ACTIVATION_TESTNET,
+        Network::Regtest => HASHCOVER_ACTIVATION_REGTEST,
+        Network::Signet | Network::Testnet4 => u64::MAX,
+    };
+    (height != u64::MAX).then_some(height)
 }
 
 /// Whether Taproot script verification applies at `block_height`.

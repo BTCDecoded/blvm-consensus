@@ -2,7 +2,7 @@
 //!
 //! Covers:
 //! 1. All 41 official SHRINCS verifier vectors (`tests/test_data/hashcover/shrincs_vectors.json`)
-//! 2. All 90 official P2MR + `OP_CHECKSHRINCS*` script asset vectors (`tests/test_data/hashcover/pq_script_assets.json`)
+//! 2. All 104 official P2MR + `OP_CHECKSHRINCS*` script asset vectors (`tests/test_data/hashcover/pq_script_assets.json`)
 //! 3. Relay/discourage flag semantics (`SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE`,
 //!    `SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION`, `SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM`)
 //! 4. Block script flag activation gating (`ForkActivationTable::with_hashcover_activation`)
@@ -56,6 +56,17 @@ fn official_shrincs_vectors_all_41() {
             actual, v.valid,
             "SHRINCS vector #{idx} failed ({}): expected {}, got {}",
             v.comment, v.valid, actual
+        );
+        // Cached verifier must return the exact same verdict on cold and warm lookups.
+        let cached_cold = shrincs::verify_cached(&msg, &sig, &ctx, &pk_bytes);
+        let cached_warm = shrincs::verify_cached(&msg, &sig, &ctx, &pk_bytes);
+        assert_eq!(
+            cached_cold, v.valid,
+            "cached cold mismatch on vector #{idx}"
+        );
+        assert_eq!(
+            cached_warm, v.valid,
+            "cached warm mismatch on vector #{idx}"
         );
     }
 }
@@ -181,11 +192,11 @@ fn run_pq_asset(asset: &PqScriptAsset, input: &WitnessInput, extra_flags: u32) -
 }
 
 #[test]
-fn official_pq_script_assets_all_90() {
+fn official_pq_script_assets_all_104() {
     let raw = include_str!("test_data/hashcover/pq_script_assets.json");
     let assets: Vec<PqScriptAsset> =
         serde_json::from_str(raw).expect("parse pq_script_assets.json");
-    assert_eq!(assets.len(), 90, "expected 90 PQ script asset vectors");
+    assert_eq!(assets.len(), 104, "expected 104 PQ script asset vectors");
 
     for (idx, asset) in assets.iter().enumerate() {
         if let Some(ref s) = asset.success {
@@ -254,13 +265,12 @@ fn official_pq_script_assets_all_90() {
 }
 
 #[test]
-fn hashcover_activation_gating_defaults_disabled_everywhere() {
+fn hashcover_activation_gating_network_defaults() {
     for net in [
         Network::Mainnet,
         Network::Testnet,
         Network::Testnet4,
         Network::Signet,
-        Network::Regtest,
     ] {
         let table = ForkActivationTable::from_network(net);
         assert_eq!(table.hashcover, u64::MAX, "default disabled on {net:?}");
@@ -273,8 +283,25 @@ fn hashcover_activation_gating_defaults_disabled_everywhere() {
         assert_eq!(block_flags & SCRIPT_VERIFY_CHECKSHRINCS, 0);
     }
 
-    // Explicit activation at height 500
+    // Regtest defaults active from height 1 (matching bitcoin-hashcover/bitcoin).
     let zero_hash = [0u8; 32];
+    let regtest_default = ForkActivationTable::from_network(Network::Regtest);
+    assert_eq!(regtest_default.hashcover, 1);
+    assert!(!regtest_default.is_hashcover_active(0));
+    assert!(regtest_default.is_hashcover_active(1));
+    assert_eq!(hashcover_script_flags(0, &regtest_default), 0);
+    assert_eq!(
+        hashcover_script_flags(1, &regtest_default),
+        SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_CHECKSHRINCS
+    );
+
+    // Explicit disable on Regtest via `with_hashcover_activation(None)`.
+    let regtest_disabled =
+        ForkActivationTable::from_network(Network::Regtest).with_hashcover_activation(None);
+    assert_eq!(regtest_disabled.hashcover, u64::MAX);
+    assert!(!regtest_disabled.is_hashcover_active(1));
+
+    // Explicit activation at height 500
     let active =
         ForkActivationTable::from_network(Network::Regtest).with_hashcover_activation(Some(500));
     assert!(!active.is_hashcover_active(499));

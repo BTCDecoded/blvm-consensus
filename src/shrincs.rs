@@ -7,6 +7,83 @@
 //! Verification only: no secret-key operations are implemented here.
 
 use sha2::{Digest, Sha256};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Mutex, OnceLock};
+
+/// Maximum number of successful SHRINCS verifications retained in the process-wide cache.
+const SHRINCS_SIG_CACHE_CAPACITY: usize = 32_768;
+
+struct ShrincsSigCache {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl ShrincsSigCache {
+    fn new() -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.set.contains(key)
+    }
+
+    fn insert(&mut self, key: [u8; 32]) {
+        if self.set.contains(&key) {
+            return;
+        }
+        if self.order.len() >= SHRINCS_SIG_CACHE_CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.set.insert(key);
+        self.order.push_back(key);
+    }
+
+    #[cfg(any(test, feature = "benchmarking"))]
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+}
+
+static SHRINCS_SIG_CACHE: OnceLock<Mutex<ShrincsSigCache>> = OnceLock::new();
+
+fn sig_cache_key(message: &[u8], sig: &[u8], ctx: &[u8], pubkey: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"blvm/shrincs-sigcache/v1");
+    h.update((ctx.len() as u64).to_le_bytes());
+    h.update(ctx);
+    h.update((pubkey.len() as u64).to_le_bytes());
+    h.update(pubkey);
+    h.update((message.len() as u64).to_le_bytes());
+    h.update(message);
+    h.update((sig.len() as u64).to_le_bytes());
+    h.update(sig);
+    let digest = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Clear the process-wide SHRINCS verification cache (tests and benchmarks).
+#[cfg(any(test, feature = "benchmarking"))]
+pub fn clear_sig_cache() {
+    if let Some(cache) = SHRINCS_SIG_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sig_cache_len() -> usize {
+    SHRINCS_SIG_CACHE
+        .get()
+        .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).set.len())
+        .unwrap_or(0)
+}
 
 /// Size of every tree node, seed, and randomizer (bytes).
 const N: usize = 16;
@@ -621,6 +698,30 @@ pub fn verify(message: &[u8], sig: &[u8], ctx: &[u8], pubkey: &[u8]) -> bool {
     }
 }
 
+/// Verify a SHRINCS signature, consulting and populating a bounded cache of valid signatures.
+///
+/// Only successful (`true`) verifications are cached. Invalid or malformed inputs never enter
+/// the cache. Consensus semantics are identical to [`verify`].
+pub fn verify_cached(message: &[u8], sig: &[u8], ctx: &[u8], pubkey: &[u8]) -> bool {
+    if pubkey.len() != PUBKEY_SIZE || ctx.len() > CONTEXT_SIZE_MAX || sig.is_empty() {
+        return false;
+    }
+    let key = sig_cache_key(message, sig, ctx, pubkey);
+    let cache = SHRINCS_SIG_CACHE.get_or_init(|| Mutex::new(ShrincsSigCache::new()));
+    if cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
+    {
+        return true;
+    }
+    let ok = verify(message, sig, ctx, pubkey);
+    if ok {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    }
+    ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,5 +747,29 @@ mod tests {
             &[0u8; 256],
             &[0u8; PUBKEY_SIZE]
         ));
+    }
+
+    #[test]
+    fn sig_cache_bounded_and_never_caches_invalid() {
+        clear_sig_cache();
+        assert_eq!(sig_cache_len(), 0);
+        assert!(!verify_cached(
+            b"msg",
+            &[255u8; STATELESS_SIGNATURE_SIZE],
+            TAPSCRIPT_CONTEXT,
+            &[0u8; PUBKEY_SIZE]
+        ));
+        assert_eq!(sig_cache_len(), 0);
+
+        let mut cache = ShrincsSigCache::new();
+        for i in 0..(SHRINCS_SIG_CACHE_CAPACITY + 16) {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            cache.insert(key);
+        }
+        assert_eq!(cache.set.len(), SHRINCS_SIG_CACHE_CAPACITY);
+        assert_eq!(cache.order.len(), SHRINCS_SIG_CACHE_CAPACITY);
+        let evicted = [0u8; 32];
+        assert!(!cache.contains(&evicted));
     }
 }
