@@ -508,6 +508,103 @@ fn test_validate_taproot_transaction_invalid_taproot_output() {
     assert!(validate_taproot_transaction(&tx, witness.as_ref()).unwrap());
 }
 
+/// The interpreter caches the leaf hash once per input; the sighash must equal the
+/// one computed from the script bytes, for Schnorr (key_version 0x00) and SHRINCS (0x03).
+#[test]
+fn test_tapscript_sighash_with_leaf_hash_matches_script_bytes() {
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [7; 32],
+                index: 1,
+            },
+            script_sig: vec![],
+            sequence: 0xfffffffd,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 900,
+            script_pubkey: create_taproot_script(&[2u8; 32]),
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let prevout_spk = create_taproot_script(&[3u8; 32]);
+    let annex_hash = [9u8; 32];
+    let mut big_script = vec![0x4d, 0x08, 0x02]; // OP_PUSHDATA2 520
+    big_script.extend_from_slice(&[0x5a; 520]);
+    big_script.extend_from_slice(&[0x75, 0x51]); // OP_DROP OP_1
+    let scripts: [&[u8]; 3] = [
+        &[0x20; 34],
+        &[0xab, 0x51, 0xab, 0xad, 0xab, 0xac], // OP_CODESEPARATOR between checks
+        &big_script,
+    ];
+    for script in scripts {
+        let leaf_hash =
+            crate::secp256k1_backend::tap_leaf_hash(TAPROOT_LEAF_VERSION_TAPSCRIPT, script);
+        for codesep_pos in [0xffff_ffff, 0, 2, 4] {
+            for sighash_type in [0x00, 0x01, 0x83] {
+                for annex in [None, Some(&annex_hash)] {
+                    let from_script = compute_tapscript_signature_hash(
+                        &tx,
+                        0,
+                        &[1000],
+                        &[prevout_spk.as_slice()],
+                        script,
+                        TAPROOT_LEAF_VERSION_TAPSCRIPT,
+                        codesep_pos,
+                        sighash_type,
+                        annex,
+                    )
+                    .unwrap();
+                    let from_leaf_hash = compute_tapscript_signature_hash_with_leaf_hash(
+                        &tx,
+                        0,
+                        &[1000],
+                        &[prevout_spk.as_slice()],
+                        &leaf_hash,
+                        codesep_pos,
+                        sighash_type,
+                        annex,
+                    )
+                    .unwrap();
+                    assert_eq!(from_script, from_leaf_hash);
+
+                    let shrincs_from_script = compute_tapscript_signature_hash_with_key_version(
+                        &tx,
+                        0,
+                        &[1000],
+                        &[prevout_spk.as_slice()],
+                        script,
+                        TAPROOT_LEAF_VERSION_TAPSCRIPT,
+                        codesep_pos,
+                        sighash_type,
+                        annex,
+                        0x03,
+                    )
+                    .unwrap();
+                    let shrincs_from_leaf_hash =
+                        compute_tapscript_signature_hash_with_leaf_hash_and_key_version(
+                            &tx,
+                            0,
+                            &[1000],
+                            &[prevout_spk.as_slice()],
+                            &leaf_hash,
+                            codesep_pos,
+                            sighash_type,
+                            annex,
+                            0x03,
+                        )
+                        .unwrap();
+                    assert_eq!(shrincs_from_script, shrincs_from_leaf_hash);
+                    assert_ne!(from_leaf_hash, shrincs_from_leaf_hash);
+                }
+            }
+        }
+    }
+}
+
 // Helper function
 fn create_taproot_script(output_key: &[u8; 32]) -> ByteString {
     let mut script = vec![TAPROOT_SCRIPT_PREFIX, PUSH_32_BYTES];

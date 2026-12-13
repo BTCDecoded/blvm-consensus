@@ -650,7 +650,7 @@ fn eval_script_inner(
     }
 
     let mut op_count = 0;
-    let mut control_stack: Vec<control_flow::ControlBlock> = Vec::new();
+    let mut control_stack = control_flow::ControlStack::new();
     let mut altstack: Vec<StackElement> = Vec::new();
 
     let mut i = 0;
@@ -662,7 +662,7 @@ fn eval_script_inner(
         }
         finished_opcode = true;
         let opcode = script[i];
-        let in_false_branch = control_flow::in_false_branch(&control_stack);
+        let in_false_branch = control_stack.in_false_branch();
 
         // Count non-push opcodes toward op limit (Base/WitnessV0 only; BIP342 Tapscript has no 201-op cap).
         // nOpCount only for BASE || WITNESS_V0 (BIP342 Tapscript exempt).
@@ -740,14 +740,7 @@ fn eval_script_inner(
             }
             // OP_ELSE
             OP_ELSE => {
-                if let Some(block) = control_stack.last_mut() {
-                    match block {
-                        control_flow::ControlBlock::If { executing }
-                        | control_flow::ControlBlock::NotIf { executing } => {
-                            *executing = !*executing;
-                        }
-                    }
-                } else {
+                if !control_stack.toggle_top() {
                     return Err(ConsensusError::ScriptErrorWithCode {
                         code: ScriptErrorCode::UnbalancedConditional,
                         message: "OP_ELSE without matching IF/NOTIF".into(),
@@ -4705,9 +4698,9 @@ fn eval_script_with_context_full_inner(
 
     // Pre-allocate control_stack and altstack to avoid realloc in hot path
     #[cfg(feature = "production")]
-    let mut control_stack: Vec<control_flow::ControlBlock> = Vec::with_capacity(4);
+    let mut control_stack = control_flow::ControlStack::with_capacity(4);
     #[cfg(not(feature = "production"))]
-    let mut control_stack: Vec<control_flow::ControlBlock> = Vec::new();
+    let mut control_stack = control_flow::ControlStack::new();
 
     #[cfg(feature = "production")]
     let mut altstack: Vec<StackElement> = Vec::with_capacity(8);
@@ -4719,7 +4712,11 @@ fn eval_script_with_context_full_inner(
     // from after the last OP_CODESEPARATOR (or from the beginning if none).
     let mut code_separator_pos: usize = 0;
     let mut last_codesep_opcode_pos: u32 = 0xffff_ffff;
+    let mut opcode_pos: u32 = 0;
     let tapleaf_hash_cache = std::cell::OnceCell::<Hash>::new();
+    let bip341_hashes_cache = std::cell::OnceCell::<crate::taproot::Bip341PrecomputedHashes>::new();
+    let bip143_hashes_cache =
+        std::cell::OnceCell::<crate::transaction_hash::Bip143PrecomputedHashes>::new();
 
     // Use index-based iteration to properly handle push opcodes.
     // The combined stack limit is applied after an opcode finishes, not before it runs.
@@ -4730,6 +4727,8 @@ fn eval_script_with_context_full_inner(
             return Err(make_stack_overflow_error());
         }
         finished_opcode = true;
+        let current_opcode_pos = opcode_pos;
+        opcode_pos = opcode_pos.saturating_add(1);
         #[cfg(feature = "production")]
         {
             // Prefetch next cache line(s) ahead for sequential script access
@@ -4747,8 +4746,8 @@ fn eval_script_with_context_full_inner(
             }
         };
 
-        // Cache in_false_branch state - only recompute when control stack changes
-        let in_false_branch = control_flow::in_false_branch(&control_stack);
+        // O(1) false-branch check via ControlStack::false_count
+        let in_false_branch = control_stack.in_false_branch();
 
         // Count non-push opcodes toward op limit (Base/WitnessV0 only; BIP342 Tapscript has no 201-op cap).
         if sigversion != SigVersion::Tapscript && !is_push_opcode(opcode) {
@@ -4901,6 +4900,10 @@ fn eval_script_with_context_full_inner(
                     taproot_annex_hash,
                     tapleaf_hash_cache: (sigversion == SigVersion::Tapscript)
                         .then_some(&tapleaf_hash_cache),
+                    bip341_hashes_cache: (sigversion == SigVersion::Tapscript)
+                        .then_some(&bip341_hashes_cache),
+                    bip143_hashes_cache: (sigversion == SigVersion::WitnessV0)
+                        .then_some(&bip143_hashes_cache),
                     tapscript_validation_weight: weight_cell.as_ref(),
                     #[cfg(feature = "production")]
                     schnorr_collector,
@@ -5013,14 +5016,7 @@ fn eval_script_with_context_full_inner(
             }
             OP_ELSE => {
                 // OP_ELSE
-                if let Some(block) = control_stack.last_mut() {
-                    match block {
-                        control_flow::ControlBlock::If { executing }
-                        | control_flow::ControlBlock::NotIf { executing } => {
-                            *executing = !*executing;
-                        }
-                    }
-                } else {
+                if !control_stack.toggle_top() {
                     return Err(ConsensusError::ScriptErrorWithCode {
                         code: ScriptErrorCode::UnbalancedConditional,
                         message: "OP_ELSE without matching IF/NOTIF".into(),
@@ -5084,7 +5080,7 @@ fn eval_script_with_context_full_inner(
                     continue;
                 }
                 code_separator_pos = i + 1;
-                last_codesep_opcode_pos = opcode_position_at_byte(script, i);
+                last_codesep_opcode_pos = current_opcode_pos;
             }
             _ => {
                 if in_false_branch {
@@ -5144,6 +5140,10 @@ fn eval_script_with_context_full_inner(
                     taproot_annex_hash,
                     tapleaf_hash_cache: (sigversion == SigVersion::Tapscript)
                         .then_some(&tapleaf_hash_cache),
+                    bip341_hashes_cache: (sigversion == SigVersion::Tapscript)
+                        .then_some(&bip341_hashes_cache),
+                    bip143_hashes_cache: (sigversion == SigVersion::WitnessV0)
+                        .then_some(&bip143_hashes_cache),
                     tapscript_validation_weight: weight_cell.as_ref(),
                     #[cfg(feature = "production")]
                     schnorr_collector,
@@ -7055,35 +7055,6 @@ pub(crate) fn find_and_delete<'a>(script: &'a [u8], pattern: &[u8]) -> std::borr
     }
 }
 
-/// Return opcode position (0-indexed) of the opcode at byte_index in script. BIP 342 codesep_pos.
-fn opcode_position_at_byte(script: &[u8], byte_index: usize) -> u32 {
-    let mut pos = 0u32;
-    let mut i = 0usize;
-    while i < script.len() && i <= byte_index {
-        let opcode = script[i];
-        let advance = if opcode <= 0x4b {
-            1 + opcode as usize
-        } else if opcode == OP_PUSHDATA1 && i + 1 < script.len() {
-            2 + script[i + 1] as usize
-        } else if opcode == OP_PUSHDATA2 && i + 2 < script.len() {
-            3 + ((script[i + 1] as usize) | ((script[i + 2] as usize) << 8))
-        } else if opcode == OP_PUSHDATA4 && i + 4 < script.len() {
-            5 + ((script[i + 1] as usize)
-                | ((script[i + 2] as usize) << 8)
-                | ((script[i + 3] as usize) << 16)
-                | ((script[i + 4] as usize) << 24))
-        } else {
-            1
-        };
-        if i == byte_index {
-            return pos;
-        }
-        pos += 1;
-        i = std::cmp::min(i + advance, script.len());
-    }
-    0xffff_ffff
-}
-
 /// BIP342 `EvalChecksigTapscript`.
 /// `Ok(None)` fails the script. `Ok(Some(success))` is the signature success bit.
 fn eval_checksig_tapscript(
@@ -7139,7 +7110,7 @@ fn eval_checksig_tapscript(
                     tapscript,
                 ),
             };
-            crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version(
+            crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached(
                 ctx.tx,
                 ctx.input_index,
                 ctx.prevout_values,
@@ -7149,6 +7120,7 @@ fn eval_checksig_tapscript(
                 sighash_byte,
                 ctx.taproot_annex_hash,
                 0x00u8,
+                ctx.bip341_hashes_cache,
             )?
         };
         #[cfg(feature = "production")]
@@ -7244,10 +7216,10 @@ fn eval_checkshrincs(
         return Ok(None);
     };
 
-    let (tapscript, codesep_pos) = ctx
-        .tapscript_for_sighash
-        .map(|s| (s, ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff)))
-        .unwrap_or((&[] as &[u8], 0xffff_ffff));
+    let Some(tapscript) = ctx.tapscript_for_sighash else {
+        return Ok(None);
+    };
+    let codesep_pos = ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff);
 
     // BIP 342 sighash with key_version = 0x03 (SHRINCS), reusing cached tapleaf_hash.
     let tapleaf_hash = match ctx.tapleaf_hash_cache {
@@ -7263,7 +7235,7 @@ fn eval_checkshrincs(
         ),
     };
     let sighash =
-        match crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version(
+        match crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached(
             ctx.tx,
             ctx.input_index,
             ctx.prevout_values,
@@ -7273,6 +7245,7 @@ fn eval_checkshrincs(
             sighash_byte,
             ctx.taproot_annex_hash,
             0x03u8,
+            ctx.bip341_hashes_cache,
         ) {
             Ok(h) => h,
             Err(_) => return Ok(None),
@@ -7322,13 +7295,24 @@ fn eval_checksig_ecdsa(
                 .copied()
                 .unwrap_or(&[])
         });
+        let resolved_bip143 = precomputed_bip143.or_else(|| {
+            ctx.bip143_hashes_cache.map(|cell| {
+                cell.get_or_init(|| {
+                    crate::transaction_hash::Bip143PrecomputedHashes::compute(
+                        tx,
+                        prevout_values,
+                        prevout_script_pubkeys,
+                    )
+                })
+            })
+        });
         crate::transaction_hash::calculate_bip143_sighash(
             tx,
             input_index,
             script_code,
             amount,
             sighash_byte,
-            precomputed_bip143,
+            resolved_bip143,
         )?
     } else {
         use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input};
@@ -7832,6 +7816,17 @@ fn execute_opcode_with_context_full(
                 } else {
                     // WitnessV0 (P2WSH): use BIP143 sighash, not legacy.
                     let amount = prevout_values.get(input_index).copied().unwrap_or(0);
+                    let resolved_bip143 = precomputed_bip143.or_else(|| {
+                        ctx.bip143_hashes_cache.map(|cell| {
+                            cell.get_or_init(|| {
+                                crate::transaction_hash::Bip143PrecomputedHashes::compute(
+                                    tx,
+                                    prevout_values,
+                                    prevout_script_pubkeys,
+                                )
+                            })
+                        })
+                    });
                     signatures
                         .iter()
                         .filter(|s| !s.is_empty())
@@ -7843,7 +7838,7 @@ fn execute_opcode_with_context_full(
                                 &cleaned_script_for_multisig,
                                 amount,
                                 sighash_byte,
-                                precomputed_bip143,
+                                resolved_bip143,
                             )
                         })
                         .collect::<Result<Vec<_>>>()?
@@ -7968,16 +7963,24 @@ fn execute_opcode_with_context_full(
 
                     // WitnessV0 (P2WSH): BIP143 sighash; Base (P2SH legacy): legacy sighash.
                     let sighash = if sigversion == SigVersion::WitnessV0 {
+                        let resolved_bip143 = precomputed_bip143.or_else(|| {
+                            ctx.bip143_hashes_cache.map(|cell| {
+                                cell.get_or_init(|| {
+                                    crate::transaction_hash::Bip143PrecomputedHashes::compute(
+                                        tx,
+                                        prevout_values,
+                                        prevout_script_pubkeys,
+                                    )
+                                })
+                            })
+                        });
                         crate::transaction_hash::calculate_bip143_sighash(
                             tx,
                             input_index,
                             &cleaned_script_for_multisig,
                             amount,
                             sighash_byte,
-                            #[cfg(feature = "production")]
-                            precomputed_bip143,
-                            #[cfg(not(feature = "production"))]
-                            None,
+                            resolved_bip143,
                         )?
                     } else {
                         let sighash_type = SighashType::from_byte(sighash_byte);
@@ -8053,13 +8056,24 @@ fn execute_opcode_with_context_full(
 
                     // WitnessV0 (P2WSH): BIP143 sighash; Base: legacy sighash.
                     let sighash = if sigversion == SigVersion::WitnessV0 {
+                        let resolved_bip143 = precomputed_bip143.or_else(|| {
+                            ctx.bip143_hashes_cache.map(|cell| {
+                                cell.get_or_init(|| {
+                                    crate::transaction_hash::Bip143PrecomputedHashes::compute(
+                                        tx,
+                                        prevout_values,
+                                        prevout_script_pubkeys,
+                                    )
+                                })
+                            })
+                        });
                         crate::transaction_hash::calculate_bip143_sighash(
                             tx,
                             input_index,
                             &cleaned_script_for_multisig,
                             amount,
                             sighash_byte,
-                            None,
+                            resolved_bip143,
                         )?
                     } else {
                         let sighash_type = SighashType::from_byte(sighash_byte);
@@ -8114,6 +8128,8 @@ fn execute_opcode_with_context_full(
                 tapscript_codesep_pos,
                 taproot_annex_hash: None,
                 tapleaf_hash_cache: ctx.tapleaf_hash_cache,
+                bip341_hashes_cache: ctx.bip341_hashes_cache,
+                bip143_hashes_cache: ctx.bip143_hashes_cache,
                 tapscript_validation_weight: ctx.tapscript_validation_weight,
                 #[cfg(feature = "production")]
                 schnorr_collector: None,

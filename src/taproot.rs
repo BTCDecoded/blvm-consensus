@@ -771,6 +771,7 @@ fn bip341_precompute(
 /// `spend_type` is `0x00`/`0x01` on the key path and `0x02`/`0x03` on the script path.
 /// `anyone_label` is only the out-of-range text. The key-path prevout-length check
 /// stays in `compute_taproot_signature_hash`.
+#[allow(clippy::too_many_arguments)]
 fn append_bip341_sigmsg(
     tx: &Transaction,
     input_index: usize,
@@ -781,6 +782,7 @@ fn append_bip341_sigmsg(
     annex_hash: Option<&Hash>,
     capacity: usize,
     anyone_label: &str,
+    bip341_hashes_cache: Option<&std::cell::OnceCell<Bip341PrecomputedHashes>>,
 ) -> Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
 
@@ -791,15 +793,22 @@ fn append_bip341_sigmsg(
         sighash_type & 0x03
     };
 
-    let hashes = if input_type != 0x80 || output_type == 0x01 {
-        Some(bip341_precompute(
-            tx,
-            prevout_values,
-            prevout_script_pubkeys,
-        ))
-    } else {
-        None
-    };
+    let hashes: Option<std::borrow::Cow<'_, Bip341PrecomputedHashes>> =
+        if input_type != 0x80 || output_type == 0x01 {
+            if let Some(cell) = bip341_hashes_cache {
+                Some(std::borrow::Cow::Borrowed(cell.get_or_init(|| {
+                    bip341_precompute(tx, prevout_values, prevout_script_pubkeys)
+                })))
+            } else {
+                Some(std::borrow::Cow::Owned(bip341_precompute(
+                    tx,
+                    prevout_values,
+                    prevout_script_pubkeys,
+                )))
+            }
+        } else {
+            None
+        };
     let mut sigmsg = Vec::with_capacity(capacity);
 
     // epoch
@@ -921,6 +930,7 @@ pub fn compute_taproot_signature_hash(
         annex_hash,
         180,
         "ANYONECANPAY",
+        None,
     )?;
     Ok(crate::secp256k1_backend::tap_sighash_hash(&sigmsg))
 }
@@ -962,6 +972,7 @@ pub fn compute_tapscript_signature_hash(
         annex_hash,
         250,
         "script-path ANYONECANPAY",
+        None,
     )?;
 
     // BIP342 extension: tapleaf_hash || key_version(0x00) || codesep_pos
@@ -1017,35 +1028,24 @@ pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash_and_key_version(
     annex_hash: Option<&Hash>,
     key_version: u8,
 ) -> Result<Hash> {
-    if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
-        return Err(crate::error::ConsensusError::InvalidSignature(
-            "Invalid Tapscript sighash type".into(),
-        ));
-    }
-    let spend_type = if annex_hash.is_some() { 0x03u8 } else { 0x02u8 };
-    let mut sigmsg = append_bip341_sigmsg(
+    compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached(
         tx,
         input_index,
         prevout_values,
         prevout_script_pubkeys,
+        tapleaf_hash,
+        codesep_pos,
         sighash_type,
-        spend_type,
         annex_hash,
-        250,
-        "script-path ANYONECANPAY",
-    )?;
-    sigmsg.extend_from_slice(tapleaf_hash);
-    sigmsg.push(key_version);
-    sigmsg.extend_from_slice(&codesep_pos.to_le_bytes());
-
-    Ok(crate::secp256k1_backend::tap_sighash_hash(&sigmsg))
+        key_version,
+        None,
+    )
 }
 
-/// Same as [`compute_tapscript_signature_hash`], reusing a precomputed `tapleaf_hash`
-/// (avoids hashing multi-hundred-KB Ordinal tapscripts twice per input).
-#[cfg(feature = "production")]
+/// Same as [`compute_tapscript_signature_hash_with_leaf_hash_and_key_version`], also reusing
+/// lazily cached BIP341 transaction commitments across sigops within the same tapscript execution.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash(
+pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached(
     tx: &Transaction,
     input_index: usize,
     prevout_values: &[i64],
@@ -1054,6 +1054,8 @@ pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash(
     codesep_pos: u32,
     sighash_type: u8,
     annex_hash: Option<&Hash>,
+    key_version: u8,
+    bip341_hashes_cache: Option<&std::cell::OnceCell<Bip341PrecomputedHashes>>,
 ) -> Result<Hash> {
     if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
         return Err(crate::error::ConsensusError::InvalidSignature(
@@ -1071,12 +1073,41 @@ pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash(
         annex_hash,
         250,
         "script-path ANYONECANPAY",
+        bip341_hashes_cache,
     )?;
     sigmsg.extend_from_slice(tapleaf_hash);
-    sigmsg.push(0x00u8); // key_version
+    sigmsg.push(key_version);
     sigmsg.extend_from_slice(&codesep_pos.to_le_bytes());
 
     Ok(crate::secp256k1_backend::tap_sighash_hash(&sigmsg))
+}
+
+/// Same as [`compute_tapscript_signature_hash`], reusing a precomputed `tapleaf_hash`
+/// (avoids hashing multi-hundred-KB Ordinal tapscripts twice per input).
+#[cfg(any(test, feature = "production"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash(
+    tx: &Transaction,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    tapleaf_hash: &Hash,
+    codesep_pos: u32,
+    sighash_type: u8,
+    annex_hash: Option<&Hash>,
+) -> Result<Hash> {
+    compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached(
+        tx,
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        tapleaf_hash,
+        codesep_pos,
+        sighash_type,
+        annex_hash,
+        0x00u8,
+        None,
+    )
 }
 
 /// Encode a number as a Bitcoin varint

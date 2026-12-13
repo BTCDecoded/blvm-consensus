@@ -27,6 +27,12 @@ pub struct ScriptContext<'a> {
     pub taproot_annex_hash: Option<&'a Hash>,
     /// Lazily computed BIP341 tapleaf hash for the active tapscript (reused across sigops).
     pub tapleaf_hash_cache: Option<&'a std::cell::OnceCell<Hash>>,
+    /// Lazily computed BIP341 transaction commitments for the active tapscript (reused across sigops).
+    pub bip341_hashes_cache:
+        Option<&'a std::cell::OnceCell<crate::taproot::Bip341PrecomputedHashes>>,
+    /// Lazily computed BIP143 transaction commitments for WitnessV0 when not precomputed by caller.
+    pub bip143_hashes_cache:
+        Option<&'a std::cell::OnceCell<crate::transaction_hash::Bip143PrecomputedHashes>>,
     /// Remaining BIP342 validation weight. Set only while executing tapscript.
     pub tapscript_validation_weight: Option<&'a std::cell::Cell<i64>>,
     #[cfg(feature = "production")]

@@ -1116,7 +1116,9 @@ fn validate_production_transactions<'a, 'b>(
                         if spk.len() == 34 && spk[0] == OP_1 && spk[1] == PUSH_32_BYTES {
                             any_p2tr = true;
                         } else if spk.len() == 34 && spk[0] == OP_2 && spk[1] == PUSH_32_BYTES {
-                            // P2MR uses BIP341/342 sighashes, not BIP143.
+                            // P2MR uses BIP341/342 sighashes, not BIP143; allocate the shared
+                            // BIP341 precompute slot for multi-input transactions too.
+                            any_p2tr = true;
                         } else {
                             any_non_p2tr = true;
                         }
