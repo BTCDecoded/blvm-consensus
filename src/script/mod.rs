@@ -4719,6 +4719,7 @@ fn eval_script_with_context_full_inner(
     // from after the last OP_CODESEPARATOR (or from the beginning if none).
     let mut code_separator_pos: usize = 0;
     let mut last_codesep_opcode_pos: u32 = 0xffff_ffff;
+    let tapleaf_hash_cache = std::cell::OnceCell::<Hash>::new();
 
     // Use index-based iteration to properly handle push opcodes.
     // The combined stack limit is applied after an opcode finishes, not before it runs.
@@ -4898,6 +4899,8 @@ fn eval_script_with_context_full_inner(
                     tapscript_for_sighash: tapscript,
                     tapscript_codesep_pos: codesep,
                     taproot_annex_hash,
+                    tapleaf_hash_cache: (sigversion == SigVersion::Tapscript)
+                        .then_some(&tapleaf_hash_cache),
                     tapscript_validation_weight: weight_cell.as_ref(),
                     #[cfg(feature = "production")]
                     schnorr_collector,
@@ -5139,6 +5142,8 @@ fn eval_script_with_context_full_inner(
                     tapscript_for_sighash: tapscript,
                     tapscript_codesep_pos: codesep,
                     taproot_annex_hash,
+                    tapleaf_hash_cache: (sigversion == SigVersion::Tapscript)
+                        .then_some(&tapleaf_hash_cache),
                     tapscript_validation_weight: weight_cell.as_ref(),
                     #[cfg(feature = "production")]
                     schnorr_collector,
@@ -7122,16 +7127,28 @@ fn eval_checksig_tapscript(
                 None,
             )?
         } else {
-            crate::taproot::compute_tapscript_signature_hash(
+            let tapleaf_hash = match ctx.tapleaf_hash_cache {
+                Some(cell) => *cell.get_or_init(|| {
+                    crate::secp256k1_backend::tap_leaf_hash(
+                        crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
+                        tapscript,
+                    )
+                }),
+                None => crate::secp256k1_backend::tap_leaf_hash(
+                    crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
+                    tapscript,
+                ),
+            };
+            crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version(
                 ctx.tx,
                 ctx.input_index,
                 ctx.prevout_values,
                 ctx.prevout_script_pubkeys,
-                tapscript,
-                crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
+                &tapleaf_hash,
                 codesep_pos,
                 sighash_byte,
                 ctx.taproot_annex_hash,
+                0x00u8,
             )?
         };
         #[cfg(feature = "production")]
@@ -7232,26 +7249,38 @@ fn eval_checkshrincs(
         .map(|s| (s, ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff)))
         .unwrap_or((&[] as &[u8], 0xffff_ffff));
 
-    // BIP 342 sighash with key_version = 0x03 (SHRINCS).
-    let sighash = match crate::taproot::compute_tapscript_signature_hash_with_key_version(
-        ctx.tx,
-        ctx.input_index,
-        ctx.prevout_values,
-        ctx.prevout_script_pubkeys,
-        tapscript,
-        crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
-        codesep_pos,
-        sighash_byte,
-        ctx.taproot_annex_hash,
-        0x03u8,
-    ) {
-        Ok(h) => h,
-        Err(_) => return Ok(None),
+    // BIP 342 sighash with key_version = 0x03 (SHRINCS), reusing cached tapleaf_hash.
+    let tapleaf_hash = match ctx.tapleaf_hash_cache {
+        Some(cell) => *cell.get_or_init(|| {
+            crate::secp256k1_backend::tap_leaf_hash(
+                crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
+                tapscript,
+            )
+        }),
+        None => crate::secp256k1_backend::tap_leaf_hash(
+            crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
+            tapscript,
+        ),
     };
+    let sighash =
+        match crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version(
+            ctx.tx,
+            ctx.input_index,
+            ctx.prevout_values,
+            ctx.prevout_script_pubkeys,
+            &tapleaf_hash,
+            codesep_pos,
+            sighash_byte,
+            ctx.taproot_annex_hash,
+            0x03u8,
+        ) {
+            Ok(h) => h,
+            Err(_) => return Ok(None),
+        };
 
     let mut pk = [0u8; SHRINCS_PUBKEY_SIZE];
     pk.copy_from_slice(pubkey_bytes);
-    if !crate::shrincs::verify(&sighash, raw_sig, crate::shrincs::TAPSCRIPT_CONTEXT, &pk) {
+    if !crate::shrincs::verify_cached(&sighash, raw_sig, crate::shrincs::TAPSCRIPT_CONTEXT, &pk) {
         return Ok(None);
     }
     Ok(Some(true))
@@ -8084,6 +8113,7 @@ fn execute_opcode_with_context_full(
                 tapscript_for_sighash,
                 tapscript_codesep_pos,
                 taproot_annex_hash: None,
+                tapleaf_hash_cache: ctx.tapleaf_hash_cache,
                 tapscript_validation_weight: ctx.tapscript_validation_weight,
                 #[cfg(feature = "production")]
                 schnorr_collector: None,
