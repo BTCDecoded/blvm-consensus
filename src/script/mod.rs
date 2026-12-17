@@ -8679,9 +8679,9 @@ fn execute_opcode_with_context_full(
 
                 let owned_ctv_tx;
                 let ctv_tx: &Transaction = match tx {
-                    TxRef::Owned(t, _) => t,
-                    TxRef::Flat(_) => {
-                        owned_ctv_tx = tx.to_owned_tx();
+                    TxRef::Owned { tx: t, .. } => t,
+                    TxRef::Flat(ft) => {
+                        owned_ctv_tx = ft.to_owned_tx_and_witnesses().0;
                         &owned_ctv_tx
                     }
                 };

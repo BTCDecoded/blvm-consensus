@@ -2943,7 +2943,7 @@ fn validate_production_transactions<'a, 'b>(
                     total_input_lookup_time,
                     total_check_tx_inputs_time,
                     total_overlay_apply_time,
-                    block_arc.transactions.len(),
+                    block.tx_count(),
                     total_inputs,
                     schnorr_sig_count,
                     script_checks_queued_count
@@ -2972,7 +2972,7 @@ fn validate_production_transactions<'a, 'b>(
                             check_inputs_pct,
                             overlay_pct,
                             structure_pct,
-                            block_arc.transactions.len(),
+                            block.tx_count(),
                             total_inputs
                         );
                     }
@@ -2987,7 +2987,7 @@ fn validate_production_transactions<'a, 'b>(
                             check_inputs_pct,
                             overlay_pct,
                             structure_pct,
-                            block_arc.transactions.len(),
+                            block.tx_count(),
                             total_inputs
                         );
                     }
