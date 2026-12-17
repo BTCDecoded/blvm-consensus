@@ -39,6 +39,7 @@ fn get_cache() -> Option<&'static std::sync::Mutex<lru::LruCache<[u8; 32], ()>>>
 }
 
 /// Compute cache key: SHA256(witness_hash || flags_le) where witness_hash = SHA256d(serialize_tx_with_witness).
+#[allow(dead_code)]
 pub fn compute_key(
     tx: &Transaction,
     witnesses: &[crate::witness::Witness],
@@ -47,6 +48,18 @@ pub fn compute_key(
     let bytes = serialize_transaction_with_witness(tx, witnesses)
         .unwrap_or_else(|_| serialize_transaction(tx));
     let witness_hash = sha256d::Hash::hash(&bytes);
+    let mut hasher = bitcoin_hashes::sha256::Hash::engine();
+    hasher.input(&witness_hash);
+    hasher.input(&flags.to_le_bytes());
+    let result = bitcoin_hashes::sha256::Hash::from_engine(hasher);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&result);
+    key
+}
+
+/// Zero-copy [`compute_key`] operating on [`blvm_primitives::TxRef`].
+pub(crate) fn compute_key_ref(tx: blvm_primitives::TxRef<'_>, flags: u32) -> [u8; 32] {
+    let witness_hash = tx.wtx_id().unwrap_or_else(|_| tx.tx_id());
     let mut hasher = bitcoin_hashes::sha256::Hash::engine();
     hasher.input(&witness_hash);
     hasher.input(&flags.to_le_bytes());

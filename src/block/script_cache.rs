@@ -271,6 +271,7 @@ pub fn get_block_script_flags(
 
 /// Insert script exec cache keys for all txs in block (call when block validation passes).
 #[cfg(all(feature = "production", feature = "rayon"))]
+#[allow(dead_code)]
 pub(super) fn insert_script_exec_cache_for_block(
     block: &Block,
     witnesses: &[Vec<Witness>],
@@ -297,6 +298,30 @@ pub(super) fn insert_script_exec_cache_for_block(
         };
         let key =
             crate::script_exec_cache::compute_key(tx, &witnesses_vec, block_script_verify_flags);
+        crate::script_exec_cache::insert(&key);
+    }
+}
+
+/// Zero-copy [`insert_script_exec_cache_for_block`] operating on [`blvm_primitives::BlockRef`].
+#[cfg(all(feature = "production", feature = "rayon"))]
+pub(super) fn insert_script_exec_cache_for_block_ref(
+    block: blvm_primitives::BlockRef<'_>,
+    height: u64,
+    context: &BlockValidationContext,
+) {
+    if !crate::script_exec_cache::enabled() {
+        return;
+    }
+    let block_hash = crate::crypto::OptimizedSha256::new().hash256(
+        &crate::serialization::block::serialize_block_header(block.header()),
+    );
+    let block_script_verify_flags =
+        get_block_script_verify_flags_core(&block_hash, height, context, context.network);
+    for tx in block.txs() {
+        if tx.is_coinbase() {
+            continue;
+        }
+        let key = crate::script_exec_cache::compute_key_ref(tx, block_script_verify_flags);
         crate::script_exec_cache::insert(&key);
     }
 }

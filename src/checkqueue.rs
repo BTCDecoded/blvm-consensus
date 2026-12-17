@@ -7,10 +7,9 @@
 
 use crate::activation::{ForkActivationTable, IsForkActive};
 use crate::error::{ConsensusError, Result};
-use crate::script::verify_script_with_context_full;
+use crate::script::{verify_script_with_context_full, verify_script_with_context_full_ref};
 use crate::types::{Block, ForkId, Natural, Network};
-use crate::witness::Witness;
-use crate::witness::witness_stack_is_null;
+use crate::witness::{Witness, witness_stack_is_null, witness_stack_is_null_ref};
 use crossbeam_queue::SegQueue;
 
 use std::cell::RefCell;
@@ -110,6 +109,103 @@ pub struct BlockSessionContext {
     pub precomputed_p2pkh_hashes: Arc<Vec<Option<[u8; 20]>>>,
 }
 
+/// Owned or zero-copy flat block storage backing a [`UnifiedSessionContext`].
+pub(crate) enum SessionBlock {
+    Owned {
+        block: Arc<Block>,
+        witnesses: Arc<Vec<Vec<Witness>>>,
+    },
+    Flat(Arc<blvm_primitives::FlatBlock>),
+}
+
+impl SessionBlock {
+    #[inline]
+    pub(crate) fn tx(&self, tx_index: usize) -> blvm_primitives::TxRef<'_> {
+        match self {
+            Self::Owned { block, witnesses } => blvm_primitives::TxRef::Owned {
+                tx: &block.transactions[tx_index],
+                witnesses: witnesses.get(tx_index).map(Vec::as_slice),
+            },
+            Self::Flat(flat) => {
+                blvm_primitives::TxRef::Flat(flat.tx(tx_index).expect("tx_index out of bounds"))
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn witness_stack(
+        &self,
+        tx_index: usize,
+        input_idx: usize,
+    ) -> Option<blvm_primitives::WitnessStackRef<'_>> {
+        match self {
+            Self::Owned { witnesses, .. } => witnesses
+                .get(tx_index)
+                .and_then(|w| w.get(input_idx))
+                .map(|w| blvm_primitives::WitnessStackRef::Owned(w.as_slice())),
+            Self::Flat(flat) => flat
+                .tx(tx_index)
+                .and_then(|t| blvm_primitives::TxRef::Flat(t).witness_stack(input_idx)),
+        }
+    }
+}
+
+/// Internal session context used by [`ScriptCheckQueue`] workers and block validation.
+/// Supports both owned `Arc<Block>` and zero-copy `Arc<FlatBlock>` without cloning.
+pub(crate) struct UnifiedSessionContext {
+    pub block_source: SessionBlock,
+    pub prevout_values_buffer: Arc<Vec<i64>>,
+    pub script_pubkey_indices_buffer: Arc<Vec<(usize, usize)>>,
+    pub script_pubkey_buffer: Arc<Vec<u8>>,
+    pub tx_contexts: Arc<Vec<TxScriptContext>>,
+    #[cfg(feature = "production")]
+    #[allow(dead_code)]
+    pub ecdsa_sub_counters: Arc<Vec<AtomicUsize>>,
+    #[cfg(feature = "production")]
+    pub schnorr_collector: Option<Arc<crate::bip348::SchnorrSignatureCollector>>,
+    #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+    pub ecdsa_collector: Option<Arc<crate::ecdsa_batch::EcdsaSignatureCollector>>,
+    pub height: Natural,
+    pub median_time_past: Option<u64>,
+    pub network: Network,
+    pub activation: ForkActivationTable,
+    pub results: Arc<SegQueue<Vec<(usize, bool)>>>,
+    #[cfg(feature = "production")]
+    pub precomputed_sighashes: Arc<Vec<Option<[u8; 32]>>>,
+    #[cfg(feature = "production")]
+    pub precomputed_p2pkh_hashes: Arc<Vec<Option<[u8; 20]>>>,
+}
+
+impl BlockSessionContext {
+    pub(crate) fn into_unified(self) -> UnifiedSessionContext {
+        UnifiedSessionContext {
+            block_source: SessionBlock::Owned {
+                block: self.block,
+                witnesses: self.witness_buffer,
+            },
+            prevout_values_buffer: self.prevout_values_buffer,
+            script_pubkey_indices_buffer: self.script_pubkey_indices_buffer,
+            script_pubkey_buffer: self.script_pubkey_buffer,
+            tx_contexts: self.tx_contexts,
+            #[cfg(feature = "production")]
+            ecdsa_sub_counters: self.ecdsa_sub_counters,
+            #[cfg(feature = "production")]
+            schnorr_collector: self.schnorr_collector,
+            #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+            ecdsa_collector: self.ecdsa_collector,
+            height: self.height,
+            median_time_past: self.median_time_past,
+            network: self.network,
+            activation: self.activation,
+            results: self.results,
+            #[cfg(feature = "production")]
+            precomputed_sighashes: self.precomputed_sighashes,
+            #[cfg(feature = "production")]
+            precomputed_p2pkh_hashes: self.precomputed_p2pkh_hashes,
+        }
+    }
+}
+
 struct QueueState {
     checks: Vec<ScriptCheck>,
     n_todo: usize,
@@ -119,7 +215,7 @@ struct QueueState {
     n_submitted: usize,
     error_result: Option<ConsensusError>,
     request_stop: bool,
-    session: Option<Arc<BlockSessionContext>>,
+    session: Option<Arc<UnifiedSessionContext>>,
 }
 
 /// Script verification queue: N-1 dedicated workers + master joins.
@@ -307,6 +403,136 @@ impl ScriptCheckQueue {
         }
     }
 
+    /// Run a single check against a [`UnifiedSessionContext`] (zero-copy for [`SessionBlock::Flat`]).
+    pub(crate) fn run_check_unified_with_refs(
+        check: &ScriptCheck,
+        session: &UnifiedSessionContext,
+        ctx: &TxScriptContext,
+        refs: &[&[u8]],
+        buffer: &[u8],
+        #[cfg(feature = "production")] p2pkh_hash: Option<[u8; 20]>,
+        script_pubkey_prefetched: Option<&[u8]>,
+        prevout_values_prefetched: Option<&[i64]>,
+    ) -> std::result::Result<bool, ConsensusError> {
+        let tx = session.block_source.tx(ctx.tx_index);
+        let script_pubkey: &[u8] = match script_pubkey_prefetched {
+            Some(s) => s,
+            None => {
+                let spi = session.script_pubkey_indices_buffer.as_slice();
+                let (base, count) = ctx.script_pubkey_indices_range;
+                let (start, len) = if check.input_idx < count {
+                    spi[base + check.input_idx]
+                } else {
+                    (0, 0)
+                };
+                &buffer[start..start + len]
+            }
+        };
+        let witness_for_script = if !session
+            .activation
+            .is_fork_active(ForkId::SegWit, session.height)
+        {
+            None
+        } else {
+            session
+                .block_source
+                .witness_stack(ctx.tx_index, check.input_idx)
+                .and_then(|w| {
+                    if witness_stack_is_null_ref(w) {
+                        None
+                    } else {
+                        Some(w)
+                    }
+                })
+        };
+        let script_sig = tx
+            .input(check.input_idx)
+            .map(|inp| inp.script_sig())
+            .unwrap_or(&[]);
+        let ecdsa_global_idx = ctx.ecdsa_index_base + check.input_idx;
+
+        #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+        let ecdsa_collect = session
+            .ecdsa_collector
+            .as_ref()
+            .map(|col| (col.as_ref(), ecdsa_global_idx));
+
+        #[cfg(feature = "production")]
+        let sighash_cache = ctx.sighash_midstate_cache.as_ref();
+
+        #[cfg(feature = "production")]
+        let precomputed_sighash = session
+            .precomputed_sighashes
+            .get(ecdsa_global_idx)
+            .and_then(|s| *s);
+        #[cfg(feature = "production")]
+        let precomputed_p2pkh = match p2pkh_hash {
+            Some(h) => Some(h),
+            None => session
+                .precomputed_p2pkh_hashes
+                .get(ecdsa_global_idx)
+                .and_then(|h| *h),
+        };
+
+        let do_verify = |prevout_values: &[i64]| {
+            verify_script_with_context_full_ref(
+                script_sig,
+                script_pubkey,
+                witness_for_script,
+                check.flags,
+                tx,
+                check.input_idx,
+                prevout_values,
+                refs,
+                Some(session.height),
+                session.median_time_past,
+                session.network,
+                crate::script::SigVersion::Base,
+                #[cfg(feature = "production")]
+                session.schnorr_collector.as_deref(),
+                #[cfg(not(feature = "production"))]
+                None,
+                #[cfg(feature = "production")]
+                ctx.bip143.as_ref(),
+                #[cfg(not(feature = "production"))]
+                None,
+                #[cfg(feature = "production")]
+                precomputed_sighash,
+                #[cfg(feature = "production")]
+                sighash_cache,
+                #[cfg(feature = "production")]
+                precomputed_p2pkh,
+                #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+                ecdsa_collect,
+            )
+            .or_else(crate::script_err_as_false)
+            .map_err(|e| {
+                ConsensusError::BlockValidation(
+                    format!(
+                        "Script verification failed at tx {} input {}: {}",
+                        ctx.tx_index, check.input_idx, e
+                    )
+                    .into(),
+                )
+            })
+        };
+
+        match prevout_values_prefetched {
+            Some(p) => do_verify(p),
+            None => {
+                let pv = session.prevout_values_buffer.as_slice();
+                let (base, count) = ctx.prevout_values_range;
+                let slice = &pv[base..][..count];
+                PREVOUT_BUF.with(|cell| {
+                    let mut v = cell.borrow_mut();
+                    v.clear();
+                    v.extend_from_slice(slice);
+                    do_verify(&v)
+                })
+            }
+        }
+    }
+
     fn run_check<'a>(
         check: &ScriptCheck,
         session: &'a BlockSessionContext,
@@ -436,7 +662,7 @@ impl ScriptCheckQueue {
                         }
                         cached_ctx_idx = c.tx_ctx_idx;
                     }
-                    match Self::run_check_with_refs(
+                    match Self::run_check_unified_with_refs(
                         c,
                         session.as_ref(),
                         ctx,
@@ -472,6 +698,11 @@ impl ScriptCheckQueue {
 
     /// Start a block session. Must be called before any Add. Session holds shared context.
     pub fn start_session(&self, session: BlockSessionContext) {
+        self.start_unified_session(session.into_unified());
+    }
+
+    /// Start a unified block session (owned or zero-copy `FlatBlock`).
+    pub(crate) fn start_unified_session(&self, session: UnifiedSessionContext) {
         let mut guard = lock_poison_recovery(&self.state);
         guard.session = Some(Arc::new(session));
         guard.checks.clear();
@@ -542,7 +773,7 @@ impl ScriptCheckQueue {
 
         let mut n_now: usize = 0;
         let mut local_error: Option<ConsensusError> = None;
-        let mut session_opt: Option<Arc<BlockSessionContext>> = None;
+        let mut session_opt: Option<Arc<UnifiedSessionContext>> = None;
         let mut batch_buf: Vec<ScriptCheck> = Vec::with_capacity(batch_size);
 
         loop {
@@ -655,7 +886,7 @@ impl ScriptCheckQueue {
                         }
                         cached_ctx_idx = c.tx_ctx_idx;
                     }
-                    match Self::run_check_with_refs(
+                    match Self::run_check_unified_with_refs(
                         c,
                         session.as_ref(),
                         ctx,

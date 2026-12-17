@@ -308,6 +308,49 @@ pub fn connect_block_ibd_with_undo<'a>(
     Ok((result, new_utxo_set, tx_ids, utxo_delta, undo_log))
 }
 
+/// Zero-copy [`connect_block_ibd_with_undo`] accepting an [`Arc<FlatBlock>`](blvm_primitives::FlatBlock).
+///
+/// Executes the exact same consensus logic as [`connect_block_ibd_with_undo`] without
+/// constructing owned `Block`, `Transaction`, `TransactionInput`, `TransactionOutput`,
+/// or `Vec<Vec<Witness>>` allocations on the IBD hot path.
+#[cfg_attr(feature = "spec-lock", spec_locked("5.3", "ConnectBlock"))]
+#[allow(clippy::too_many_arguments)]
+pub fn connect_block_ibd_flat_with_undo<'a>(
+    flat_block: &std::sync::Arc<blvm_primitives::FlatBlock>,
+    utxo_set: UtxoSet,
+    height: Natural,
+    context: &BlockValidationContext,
+    bip30_index: Option<&mut crate::bip_validation::Bip30Index>,
+    precomputed_tx_ids: Option<&'a [Hash]>,
+    best_header_chainwork: Option<crate::pow::U256>,
+    ibd_utxo_lookup: Option<&dyn crate::utxo_overlay::UtxoLookup>,
+    assume_valid_pin_connected: bool,
+    assume_valid_buried: bool,
+) -> Result<(
+    ValidationResult,
+    UtxoSet,
+    std::borrow::Cow<'a, [Hash]>,
+    Option<UtxoDelta>,
+    crate::reorganization::BlockUndoLog,
+)> {
+    let (result, new_utxo_set, tx_ids, undo_log, utxo_delta) = connect::connect_block_inner_ref(
+        blvm_primitives::BlockRef::from_flat(flat_block.as_ref()),
+        connect::ConnectBlockArcSource::Flat(std::sync::Arc::clone(flat_block)),
+        utxo_set,
+        height,
+        context,
+        bip30_index,
+        precomputed_tx_ids,
+        true,
+        true,
+        best_header_chainwork,
+        ibd_utxo_lookup,
+        assume_valid_pin_connected,
+        assume_valid_buried,
+    )?;
+    Ok((result, new_utxo_set, tx_ids, utxo_delta, undo_log))
+}
+
 /// Helper to construct a `TimeContext` from recent headers and network time.
 ///
 /// # Consensus Engine Purity

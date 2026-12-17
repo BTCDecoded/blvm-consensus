@@ -253,6 +253,50 @@ pub fn compute_witness_merkle_root_from_nested(
     root
 }
 
+/// Zero-copy [`compute_witness_merkle_root_from_nested`] operating on [`blvm_primitives::BlockRef`].
+pub(crate) fn compute_witness_merkle_root_ref(
+    block: blvm_primitives::BlockRef<'_>,
+    tx_ids: Option<&[Hash]>,
+) -> Result<Hash> {
+    if block.tx_count() == 0 {
+        return Err(crate::error::ConsensusError::ConsensusRuleViolation(
+            "Cannot compute witness merkle root from empty block".into(),
+        ));
+    }
+    if let Some(ids) = tx_ids {
+        if ids.len() != block.tx_count() {
+            return Err(crate::error::ConsensusError::ConsensusRuleViolation(
+                format!(
+                    "tx_ids length {} does not match block transaction count {}",
+                    ids.len(),
+                    block.tx_count()
+                )
+                .into(),
+            ));
+        }
+    }
+    let mut witness_hashes = Vec::with_capacity(block.tx_count());
+    for (i, tx) in block.txs().enumerate() {
+        if i == 0 {
+            witness_hashes.push([0u8; 32]);
+        } else {
+            let has_witness =
+                tx.witness_stack_count() == Some(tx.input_count()) && tx.has_non_empty_witness();
+            let hash = if has_witness {
+                tx.wtx_id().map_err(|e| {
+                    crate::error::ConsensusError::Serialization(e.to_string().into())
+                })?
+            } else if let Some(ids) = tx_ids {
+                ids[i]
+            } else {
+                tx.tx_id()
+            };
+            witness_hashes.push(hash);
+        }
+    }
+    compute_merkle_root(&witness_hashes)
+}
+
 /// Compute merkle root from hashes (Orange Paper 8.4.1).
 /// Uses proper pair-and-hash with CVE-2012-2459 mutation detection.
 fn compute_merkle_root(hashes: &[Hash]) -> Result<Hash> {
@@ -371,6 +415,52 @@ pub(crate) fn last_witness_commitment_in_coinbase_outputs(
         }
     }
     last_commitment
+}
+
+pub(crate) fn last_witness_commitment_in_coinbase_outputs_ref(
+    coinbase_tx: blvm_primitives::TxRef<'_>,
+) -> Option<Hash> {
+    const MAGIC: [u8; 4] = [0xaa, 0x21, 0xa9, 0xed];
+    let mut last_commitment: Option<Hash> = None;
+    for output in coinbase_tx.outputs() {
+        let script = output.script_pubkey();
+        if script.len() >= 38
+            && script[0] == OP_RETURN
+            && script[1] == 0x24
+            && script[2..6] == MAGIC
+        {
+            let mut commitment = [0u8; 32];
+            commitment.copy_from_slice(&script[6..38]);
+            last_commitment = Some(commitment);
+        }
+    }
+    last_commitment
+}
+
+pub(crate) fn validate_witness_commitment_ref(
+    coinbase_tx: blvm_primitives::TxRef<'_>,
+    witness_merkle_root: &Hash,
+) -> Result<bool> {
+    let Some(commitment) = last_witness_commitment_in_coinbase_outputs_ref(coinbase_tx) else {
+        return Ok(true);
+    };
+    let Some(stack) = coinbase_tx.witness_stack(0) else {
+        return Ok(false);
+    };
+    if stack.len() != 1 {
+        return Ok(false);
+    }
+    let Some(item0) = stack.get(0) else {
+        return Ok(false);
+    };
+    if item0.len() != 32 {
+        return Ok(false);
+    }
+    let mut preimage = [0u8; 64];
+    preimage[..32].copy_from_slice(witness_merkle_root);
+    preimage[32..].copy_from_slice(item0);
+    let expected_commitment = sha256d_bytes(&preimage);
+    Ok(commitment == expected_commitment)
 }
 
 /// Check if transaction is SegWit (v0) or Taproot (v1) based on outputs.

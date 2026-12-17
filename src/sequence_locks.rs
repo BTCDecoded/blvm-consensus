@@ -184,6 +184,77 @@ pub fn calculate_sequence_locks(
     Ok((min_height, min_time))
 }
 
+/// Zero-copy [`calculate_sequence_locks`] operating on [`blvm_primitives::TxRef`].
+pub(crate) fn calculate_sequence_locks_ref(
+    tx: blvm_primitives::TxRef<'_>,
+    flags: u32,
+    prev_heights: &[u64],
+    prev_mtps: Option<&[i64]>,
+) -> Result<(i64, i64)> {
+    if prev_heights.len() != tx.input_count() {
+        return Err(crate::error::ConsensusError::ConsensusRuleViolation(
+            format!(
+                "prev_heights length {} does not match input count {}",
+                prev_heights.len(),
+                tx.input_count()
+            )
+            .into(),
+        ));
+    }
+    let mut min_height: i64 = -1;
+    let mut min_time: i64 = -1;
+    let enforce_bip68 =
+        version_enforces_relative_lock(tx.version()) && (flags & LOCKTIME_VERIFY_SEQUENCE) != 0;
+    if !enforce_bip68 {
+        return Ok((min_height, min_time));
+    }
+    for (i, input) in tx.inputs().enumerate() {
+        let seq = input.sequence() as u32;
+        if is_sequence_disabled(seq) {
+            continue;
+        }
+        let coin_height = i64::try_from(prev_heights[i]).map_err(|_| {
+            crate::error::ConsensusError::ConsensusRuleViolation(
+                "prev_height does not fit in i64 for sequence lock calculation".into(),
+            )
+        })?;
+        if extract_sequence_type_flag(seq) {
+            let coin_time = prev_mtps
+                .and_then(|mtps| mtps.get(i).copied())
+                .filter(|mtp| *mtp >= 0)
+                .ok_or_else(|| {
+                    crate::error::ConsensusError::ConsensusRuleViolation(
+                        "time-based relative lock requires the median time of the prior block"
+                            .into(),
+                    )
+                })?;
+            let locktime_value = extract_sequence_locktime_value(seq) as i64;
+            let locktime_seconds = locktime_value << SEQUENCE_LOCKTIME_GRANULARITY;
+            let required_time = coin_time
+                .checked_add(locktime_seconds)
+                .and_then(|sum| sum.checked_sub(1))
+                .ok_or_else(|| {
+                    crate::error::ConsensusError::ConsensusRuleViolation(
+                        "Sequence lock time calculation overflow".into(),
+                    )
+                })?;
+            min_time = min_time.max(required_time);
+        } else {
+            let locktime_value = extract_sequence_locktime_value(seq) as i64;
+            let required_height = coin_height
+                .checked_add(locktime_value)
+                .and_then(|sum| sum.checked_sub(1))
+                .ok_or_else(|| {
+                    crate::error::ConsensusError::ConsensusRuleViolation(
+                        "Sequence lock height calculation overflow".into(),
+                    )
+                })?;
+            min_height = min_height.max(required_height);
+        }
+    }
+    Ok((min_height, min_time))
+}
+
 /// Evaluate if sequence locks are satisfied
 ///
 /// Checks if the current block height and time satisfy the sequence lock constraints.

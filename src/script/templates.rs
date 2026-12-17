@@ -359,6 +359,36 @@ pub fn try_verify_p2tr_unexec_if_fast_path(
     network: crate::types::Network,
     schnorr_collector: Option<&crate::bip348::SchnorrSignatureCollector>,
 ) -> Option<Result<bool>> {
+    try_verify_p2tr_unexec_if_fast_path_ref(
+        script_sig.as_slice(),
+        script_pubkey,
+        blvm_primitives::WitnessStackRef::Owned(witness.as_slice()),
+        flags,
+        blvm_primitives::TxRef::from_owned(tx, None),
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        block_height,
+        network,
+        schnorr_collector,
+    )
+}
+
+#[cfg(feature = "production")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_verify_p2tr_unexec_if_fast_path_ref(
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    witness: blvm_primitives::WitnessStackRef<'_>,
+    flags: u32,
+    tx: blvm_primitives::TxRef<'_>,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    block_height: Option<u64>,
+    network: crate::types::Network,
+    schnorr_collector: Option<&crate::bip348::SchnorrSignatureCollector>,
+) -> Option<Result<bool>> {
     use crate::activation::taproot_active_at_height;
 
     if !crate::script::taproot_script_flags(flags)
@@ -375,35 +405,35 @@ pub fn try_verify_p2tr_unexec_if_fast_path(
     if witness.len() < 3 {
         return None;
     }
-    let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex(witness);
+    let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex_ref(witness);
     // Cheap shape + template scan BEFORE control-block SHA-256 + secp256k1 key tweak
     // so non-envelope Tapscripts do not pay duplicate crypto before interpreter fallback.
     if witness_body.len() != 3 {
         return None;
     }
-    let control_block = &witness_body[2];
+    let control_block = witness_body.get(2)?;
     if control_block.is_empty()
         || (control_block[0] & 0xfe) != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
     {
         return None;
     }
     let (sig_bytes, sighash_type) =
-        crate::bip348::try_parse_taproot_schnorr_witness_sig(witness_body[0].as_ref())?;
+        crate::bip348::try_parse_taproot_schnorr_witness_sig(witness_body.get(0)?)?;
     let ScriptTemplate::UnexecIf {
         remainder: UnexecIfRemainder::TapChecksig { pubkey },
         ..
-    } = scan(witness_body[1].as_ref())
+    } = scan(witness_body.get(1)?)
     else {
         return None;
     };
     let mut output_key = [0u8; 32];
     output_key.copy_from_slice(&script_pubkey[2..34]);
-    let leaf_hash =
-        match crate::taproot::verify_taproot_script_path_borrowed(&witness_body, &output_key) {
-            Ok(Some(h)) => h,
-            Ok(None) | Err(_) => return None,
-        };
-    let sighash = crate::taproot::compute_tapscript_signature_hash_with_leaf_hash(
+    let leaf_hash = match crate::taproot::verify_taproot_script_path_ref(witness_body, &output_key)
+    {
+        Ok(Some(h)) => h,
+        Ok(None) | Err(_) => return None,
+    };
+    let sighash = crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_ref(
         tx,
         input_index,
         prevout_values,

@@ -37,6 +37,10 @@ const WITNESS_SCALE_FACTOR: u64 = 4;
 /// Number of sigops in the script
 #[cfg_attr(feature = "spec-lock", spec_locked("5.2.2", "CountSigOpsInScript"))]
 pub fn count_sigops_in_script(script: &ByteString, accurate: bool) -> u32 {
+    count_sigops_in_script_slice(script.as_slice(), accurate)
+}
+
+pub(crate) fn count_sigops_in_script_slice(script: &[u8], accurate: bool) -> u32 {
     let mut count = 0u32;
     let mut last_opcode: Option<u8> = None;
     let mut i = 0;
@@ -195,9 +199,9 @@ fn sigop_count_push_opcode(op: u8) -> bool {
 /// A truncated push or any opcode above `OP_16` yields none. `OP_1NEGATE`,
 /// `OP_RESERVED`, and `OP_1`..=`OP_16` are pushes whose immediate data is empty;
 /// a later real push still supplies the redeem script.
-fn extract_redeem_script_from_scriptsig(script_sig: &ByteString) -> Option<ByteString> {
+fn extract_redeem_script_from_scriptsig(script_sig: &[u8]) -> Option<&[u8]> {
     let mut i = 0;
-    let mut last_data: Option<ByteString> = None;
+    let mut last_data: Option<&[u8]> = None;
 
     while i < script_sig.len() {
         let opcode = script_sig[i];
@@ -240,10 +244,10 @@ fn extract_redeem_script_from_scriptsig(script_sig: &ByteString) -> Option<ByteS
                 return None;
             }
 
-            last_data = Some(script_sig[i + advance..i + advance + len].to_vec());
+            last_data = Some(&script_sig[i + advance..i + advance + len]);
             i += advance + len;
         } else {
-            last_data = Some(Vec::new());
+            last_data = Some(&[]);
             i += 1;
         }
     }
@@ -309,7 +313,7 @@ pub fn get_p2sh_sigop_count<U: UtxoLookup>(tx: &Transaction, utxo_lookup: &U) ->
                 if let Some(redeem_script) = extract_redeem_script_from_scriptsig(&input.script_sig)
                 {
                     // Count sigops in redeem script (use accurate counting)
-                    count = count.saturating_add(count_sigops_in_script(&redeem_script, true));
+                    count = count.saturating_add(count_sigops_in_script_slice(redeem_script, true));
                 }
             }
         }
@@ -365,7 +369,7 @@ fn input_witness_sigops(
     }
     if flags & 0x01 != 0 && is_pay_to_script_hash(script_pubkey) {
         if let Some(redeem) = extract_redeem_script_from_scriptsig(script_sig) {
-            return witness_program_sigops(&redeem, witness);
+            return witness_program_sigops(redeem, witness);
         }
     }
     0
@@ -513,8 +517,8 @@ pub fn get_transaction_sigop_cost_with_utxos(
                     if let Some(redeem_script) =
                         extract_redeem_script_from_scriptsig(&input.script_sig)
                     {
-                        p2sh_count =
-                            p2sh_count.saturating_add(count_sigops_in_script(&redeem_script, true));
+                        p2sh_count = p2sh_count
+                            .saturating_add(count_sigops_in_script_slice(redeem_script, true));
                     }
                 }
             }
@@ -570,6 +574,189 @@ pub fn get_transaction_sigop_cost_with_witness_slices<U: UtxoLookup>(
         total_cost = total_cost.saturating_add(witness_count);
     }
 
+    Ok(total_cost)
+}
+
+fn witness_program_sigops_ref(
+    script: &[u8],
+    witness: Option<blvm_primitives::WitnessStackRef<'_>>,
+) -> u64 {
+    if script.len() == 22 && script[0] == OP_0 && script[1] == 0x14 {
+        return 1;
+    }
+    if script.len() == 34 && script[0] == OP_0 && script[1] == 0x20 {
+        let Some(witness) = witness.filter(|w| !w.is_empty()) else {
+            return 0;
+        };
+        let Some(witness_script) = witness.last() else {
+            return 0;
+        };
+        return count_sigops_in_script_slice(witness_script, true) as u64;
+    }
+    0
+}
+
+fn input_witness_sigops_ref(
+    script_pubkey: &[u8],
+    script_sig: &[u8],
+    witness: Option<blvm_primitives::WitnessStackRef<'_>>,
+    flags: u32,
+) -> u64 {
+    if flags & 0x800 == 0 {
+        return 0;
+    }
+    if is_version_zero_witness_program(script_pubkey) {
+        return witness_program_sigops_ref(script_pubkey, witness);
+    }
+    if flags & 0x01 != 0 && is_pay_to_script_hash(script_pubkey) {
+        if let Some(redeem) = extract_redeem_script_from_scriptsig(script_sig) {
+            return witness_program_sigops_ref(redeem, witness);
+        }
+    }
+    0
+}
+
+pub(crate) fn get_legacy_sigop_count_ref(tx: blvm_primitives::TxRef<'_>) -> u32 {
+    let mut count = 0u32;
+    for input in tx.inputs() {
+        count = count.saturating_add(count_sigops_in_script_slice(input.script_sig(), false));
+    }
+    for output in tx.outputs() {
+        count = count.saturating_add(count_sigops_in_script_slice(output.script_pubkey(), false));
+    }
+    count
+}
+
+pub(crate) fn get_legacy_sigop_count_accurate_ref(tx: blvm_primitives::TxRef<'_>) -> u32 {
+    let mut count = 0u32;
+    for input in tx.inputs() {
+        count = count.saturating_add(count_sigops_in_script_slice(input.script_sig(), true));
+    }
+    for output in tx.outputs() {
+        count = count.saturating_add(count_sigops_in_script_slice(output.script_pubkey(), true));
+    }
+    count
+}
+
+pub(crate) fn get_p2sh_sigop_count_ref<U: UtxoLookup>(
+    tx: blvm_primitives::TxRef<'_>,
+    utxo_lookup: &U,
+) -> Result<u32> {
+    if tx.is_coinbase() {
+        return Ok(0);
+    }
+    let mut count = 0u32;
+    for input in tx.inputs() {
+        if let Some(utxo) = utxo_lookup.get(&input.prevout()) {
+            if is_pay_to_script_hash(utxo.script_pubkey.as_ref()) {
+                if let Some(redeem_script) =
+                    extract_redeem_script_from_scriptsig(input.script_sig())
+                {
+                    count = count.saturating_add(count_sigops_in_script_slice(redeem_script, true));
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
+pub(crate) fn count_witness_sigops_ref<U: UtxoLookup>(
+    tx: blvm_primitives::TxRef<'_>,
+    utxo_lookup: &U,
+    flags: u32,
+) -> Result<u64> {
+    if tx.is_coinbase() {
+        return Ok(0);
+    }
+    let mut count = 0u64;
+    for (i, input) in tx.inputs().enumerate() {
+        if let Some(utxo) = utxo_lookup.get(&input.prevout()) {
+            count = count.saturating_add(input_witness_sigops_ref(
+                utxo.script_pubkey.as_ref(),
+                input.script_sig(),
+                tx.witness_stack(i),
+                flags,
+            ));
+        }
+    }
+    Ok(count)
+}
+
+pub(crate) fn get_transaction_sigop_count_for_bip54_ref<U: UtxoLookup>(
+    tx: blvm_primitives::TxRef<'_>,
+    utxo_lookup: &U,
+    flags: u32,
+) -> Result<u64> {
+    let legacy = get_legacy_sigop_count_accurate_ref(tx) as u64;
+    let p2sh = get_p2sh_sigop_count_ref(tx, utxo_lookup)? as u64;
+    let witness = if tx.witness_stack_count().is_some() {
+        count_witness_sigops_ref(tx, utxo_lookup, flags)?
+    } else {
+        0
+    };
+    Ok(legacy.saturating_add(p2sh).saturating_add(witness))
+}
+
+pub(crate) fn get_transaction_sigop_cost_with_utxos_ref(
+    tx: blvm_primitives::TxRef<'_>,
+    utxos: &[Option<&UTXO>],
+    flags: u32,
+) -> Result<u64> {
+    let legacy_count = get_legacy_sigop_count_ref(tx) as u64;
+    let mut total_cost = legacy_count.saturating_mul(WITNESS_SCALE_FACTOR);
+    if tx.is_coinbase() {
+        return Ok(total_cost);
+    }
+    if (flags & 0x01) != 0 {
+        let mut p2sh_count = 0u32;
+        for (input, utxo_opt) in tx.inputs().zip(utxos.iter()) {
+            if let Some(utxo) = utxo_opt {
+                if is_pay_to_script_hash(utxo.script_pubkey.as_ref()) {
+                    if let Some(redeem_script) =
+                        extract_redeem_script_from_scriptsig(input.script_sig())
+                    {
+                        p2sh_count = p2sh_count
+                            .saturating_add(count_sigops_in_script_slice(redeem_script, true));
+                    }
+                }
+            }
+        }
+        total_cost = total_cost
+            .saturating_add(p2sh_count.saturating_mul(WITNESS_SCALE_FACTOR as u32) as u64);
+    }
+    if tx.witness_stack_count().is_some() {
+        for (i, (input, utxo_opt)) in tx.inputs().zip(utxos.iter()).enumerate() {
+            if let Some(utxo) = utxo_opt {
+                total_cost = total_cost.saturating_add(input_witness_sigops_ref(
+                    utxo.script_pubkey.as_ref(),
+                    input.script_sig(),
+                    tx.witness_stack(i),
+                    flags,
+                ));
+            }
+        }
+    }
+    Ok(total_cost)
+}
+
+pub(crate) fn get_transaction_sigop_cost_ref<U: UtxoLookup>(
+    tx: blvm_primitives::TxRef<'_>,
+    utxo_lookup: &U,
+    flags: u32,
+) -> Result<u64> {
+    let legacy_count = get_legacy_sigop_count_ref(tx) as u64;
+    let mut total_cost = legacy_count.saturating_mul(WITNESS_SCALE_FACTOR);
+    if tx.is_coinbase() {
+        return Ok(total_cost);
+    }
+    if (flags & 0x01) != 0 {
+        let p2sh_count = get_p2sh_sigop_count_ref(tx, utxo_lookup)? as u64;
+        total_cost = total_cost.saturating_add(p2sh_count.saturating_mul(WITNESS_SCALE_FACTOR));
+    }
+    if tx.witness_stack_count().is_some() {
+        let witness_count = count_witness_sigops_ref(tx, utxo_lookup, flags)?;
+        total_cost = total_cost.saturating_add(witness_count);
+    }
     Ok(total_cost)
 }
 

@@ -2105,6 +2105,640 @@ fn batch_bip143_sighash_all_midstate(
     results
 }
 
+// ============================================================================
+// Zero-copy TxRef sighash helpers (P7 Phase B)
+// ============================================================================
+
+/// Zero-copy legacy sighash for [`blvm_primitives::block_view::TxRef`].
+///
+/// Mirrors [`compute_legacy_sighash_nocache`] bit-for-bit without allocating a `Transaction`.
+#[inline]
+pub fn compute_legacy_sighash_nocache_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    input_index: usize,
+    script_code: &[u8],
+    sighash_byte: u8,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let sighash_u32 = sighash_byte as u32;
+    let base_type = sighash_u32 & 0x1f;
+    let anyone_can_pay = (sighash_u32 & 0x80) != 0;
+    let hash_none = base_type == 0x02;
+    let hash_single = base_type == 0x03;
+
+    if hash_single && input_index >= tx.output_count() {
+        let mut result = [0u8; 32];
+        result[0] = 1;
+        return result;
+    }
+
+    let mut h = Sha256::new();
+    h.update((tx.version() as u32).to_le_bytes());
+
+    let n_inputs = if anyone_can_pay { 1 } else { tx.input_count() };
+    update_varint(&mut h, n_inputs as u64);
+
+    for i in 0..n_inputs {
+        let actual_i = if anyone_can_pay { input_index } else { i };
+        let input = tx
+            .input(actual_i)
+            .expect("input_index within tx.input_count()");
+        h.update(input.prevout_hash());
+        h.update(input.prevout_index().to_le_bytes());
+
+        if actual_i == input_index {
+            update_varint(&mut h, script_code.len() as u64);
+            h.update(script_code);
+        } else {
+            h.update([0u8]);
+        }
+
+        if actual_i != input_index && (hash_single || hash_none) {
+            h.update(0u32.to_le_bytes());
+        } else {
+            h.update((input.sequence() as u32).to_le_bytes());
+        }
+    }
+
+    let n_outputs = if hash_none {
+        0
+    } else if hash_single {
+        input_index + 1
+    } else {
+        tx.output_count()
+    };
+    update_varint(&mut h, n_outputs as u64);
+
+    for i in 0..n_outputs {
+        if hash_single && i != input_index {
+            h.update((-1i64).to_le_bytes());
+            h.update([0u8]);
+        } else {
+            let output = tx.output(i).expect("output index within tx.output_count()");
+            h.update(output.value().to_le_bytes());
+            let spk = output.script_pubkey();
+            update_varint(&mut h, spk.len() as u64);
+            h.update(spk);
+        }
+    }
+
+    h.update((tx.lock_time() as u32).to_le_bytes());
+    h.update(sighash_u32.to_le_bytes());
+
+    let first_hash = h.finalize();
+    let second_hash = Sha256::digest(first_hash);
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&second_hash);
+    result
+}
+
+/// Zero-copy forward-midstate batch legacy sighash for [`blvm_primitives::block_view::TxRef`].
+#[cfg(feature = "production")]
+pub fn compute_sighashes_batch_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    script_codes: &[&[u8]],
+    sighash_bytes: &[u8],
+) -> Vec<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let n = tx.input_count();
+    debug_assert_eq!(script_codes.len(), n);
+    debug_assert_eq!(sighash_bytes.len(), n);
+
+    let mut results = Vec::with_capacity(n);
+
+    let all_sighash_all = sighash_bytes.iter().all(|&b| {
+        let base = (b as u32) & 0x1f;
+        let acp = (b as u32) & 0x80;
+        acp == 0 && (base == 0x01 || base == 0x00)
+    });
+
+    if !all_sighash_all || n <= 1 {
+        for i in 0..n {
+            results.push(compute_legacy_sighash_nocache_ref(
+                tx,
+                i,
+                script_codes[i],
+                sighash_bytes[i],
+            ));
+        }
+        return results;
+    }
+
+    let mut outputs_buf: Vec<u8> = Vec::with_capacity(tx.output_count() * 40 + 16);
+    write_varint_to_vec(&mut outputs_buf, tx.output_count() as u64);
+    for output in tx.outputs() {
+        outputs_buf.extend_from_slice(&output.value().to_le_bytes());
+        let spk = output.script_pubkey();
+        write_varint_to_vec(&mut outputs_buf, spk.len() as u64);
+        outputs_buf.extend_from_slice(spk);
+    }
+    outputs_buf.extend_from_slice(&(tx.lock_time() as u32).to_le_bytes());
+
+    let mut running = Sha256::new();
+    running.update((tx.version() as u32).to_le_bytes());
+    update_varint(&mut running, n as u64);
+
+    for i in 0..n {
+        let mut h = running.clone();
+        let inp_i = tx.input(i).expect("input i in range");
+
+        h.update(inp_i.prevout_hash());
+        h.update(inp_i.prevout_index().to_le_bytes());
+        update_varint(&mut h, script_codes[i].len() as u64);
+        h.update(script_codes[i]);
+        h.update((inp_i.sequence() as u32).to_le_bytes());
+
+        for j in (i + 1)..n {
+            let inp_j = tx.input(j).expect("input j in range");
+            h.update(inp_j.prevout_hash());
+            h.update(inp_j.prevout_index().to_le_bytes());
+            h.update([0u8]);
+            h.update((inp_j.sequence() as u32).to_le_bytes());
+        }
+
+        h.update(outputs_buf.as_slice());
+        h.update((sighash_bytes[i] as u32).to_le_bytes());
+
+        let first_hash = h.finalize();
+        let second_hash = Sha256::digest(first_hash);
+        let mut result = [0u8; 32];
+        result.copy_from_slice(&second_hash);
+        results.push(result);
+
+        running.update(inp_i.prevout_hash());
+        running.update(inp_i.prevout_index().to_le_bytes());
+        running.update([0u8]);
+        running.update((inp_i.sequence() as u32).to_le_bytes());
+    }
+
+    results
+}
+
+#[cfg(feature = "production")]
+#[inline]
+fn legacy_sighash_tx_id_ref(tx: blvm_primitives::block_view::TxRef<'_>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(tx.version().to_le_bytes());
+    hasher.update(tx.lock_time().to_le_bytes());
+    hasher.update((tx.input_count() as u64).to_le_bytes());
+    for input in tx.inputs() {
+        hasher.update(input.prevout_hash());
+        hasher.update(input.prevout_index().to_le_bytes());
+        hasher.update(input.sequence().to_le_bytes());
+    }
+    hasher.update((tx.output_count() as u64).to_le_bytes());
+    for output in tx.outputs() {
+        hasher.update(output.value().to_le_bytes());
+        let spk = output.script_pubkey();
+        hasher.update((spk.len() as u64).to_le_bytes());
+        hasher.update(spk);
+    }
+    hasher.finalize().into()
+}
+
+fn build_legacy_sighash_preimage_ref_into(
+    preimage: &mut Vec<u8>,
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    input_index: usize,
+    script_code: &[u8],
+    sighash_byte: u32,
+) {
+    let anyone_can_pay = (sighash_byte & 0x80) != 0;
+    let hash_none = (sighash_byte & 0x1f) == 0x02;
+    let hash_single = (sighash_byte & 0x1f) == 0x03;
+    let n_inputs = if anyone_can_pay { 1 } else { tx.input_count() };
+    let n_outputs = if hash_none {
+        0
+    } else if hash_single {
+        input_index + 1
+    } else {
+        tx.output_count()
+    };
+    preimage.clear();
+    preimage.reserve(512);
+    preimage.extend_from_slice(&(tx.version() as u32).to_le_bytes());
+    write_varint_to_vec(preimage, n_inputs as u64);
+    for i in 0..n_inputs {
+        let actual_i = if anyone_can_pay { input_index } else { i };
+        let input = tx.input(actual_i).expect("input within bounds");
+        preimage.extend_from_slice(input.prevout_hash());
+        preimage.extend_from_slice(&input.prevout_index().to_le_bytes());
+        if actual_i == input_index {
+            write_script_code_for_sighash(preimage, script_code);
+        } else {
+            preimage.push(0);
+        }
+        if actual_i != input_index && (hash_single || hash_none) {
+            preimage.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            preimage.extend_from_slice(&(input.sequence() as u32).to_le_bytes());
+        }
+    }
+    write_varint_to_vec(preimage, n_outputs as u64);
+    for i in 0..n_outputs {
+        let use_missing_output =
+            hash_single && (i != input_index || input_index >= tx.output_count());
+        if use_missing_output {
+            preimage.extend_from_slice(&(-1i64).to_le_bytes());
+            preimage.push(0);
+        } else {
+            let output = tx.output(i).expect("output within bounds");
+            preimage.extend_from_slice(&output.value().to_le_bytes());
+            let spk = output.script_pubkey();
+            write_varint_to_vec(preimage, spk.len() as u64);
+            preimage.extend_from_slice(spk);
+        }
+    }
+    preimage.extend_from_slice(&(tx.lock_time() as u32).to_le_bytes());
+    preimage.extend_from_slice(&sighash_byte.to_le_bytes());
+}
+
+/// Zero-copy legacy sighash for one input of [`blvm_primitives::block_view::TxRef`].
+///
+/// Handles `OP_CODESEPARATOR` stripping identically to [`calculate_transaction_sighash_single_input`].
+pub fn calculate_transaction_sighash_single_input_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    input_index: usize,
+    script_for_signing: &[u8],
+    _prevout_value: i64,
+    sighash_type: SighashType,
+    #[cfg(feature = "production")] sighash_cache: Option<&SighashMidstateCache>,
+) -> Result<Hash> {
+    if input_index >= tx.input_count() {
+        return Err(crate::error::ConsensusError::InvalidInputIndex(input_index));
+    }
+    let sighash_byte = sighash_type.as_u32();
+    let hash_single = (sighash_byte & 0x1f) == 0x03;
+    if hash_single && input_index >= tx.output_count() {
+        let mut result = [0u8; 32];
+        result[0] = 1;
+        return Ok(result);
+    }
+
+    #[cfg(feature = "production")]
+    let tx_id = legacy_sighash_tx_id_ref(tx);
+    #[cfg(feature = "production")]
+    let prevout = tx
+        .input(input_index)
+        .expect("input_index validated")
+        .prevout();
+    #[cfg(feature = "production")]
+    {
+        let lookup_key = SighashCacheKey {
+            prevout,
+            code_id: script_code_id(script_for_signing),
+            sighash_byte: sighash_byte as u8,
+            tx_id,
+        };
+        let cached = if let Some(cache) = sighash_cache {
+            cache
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&lookup_key).copied())
+        } else {
+            SIGHASH_MIDSTATE_CACHE.with(|cell| cell.borrow_mut().get(&lookup_key).copied())
+        };
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+    }
+
+    #[cfg(feature = "production")]
+    let h = LEGACY_BATCH_PREIMAGES.with(|cell| {
+        let mut storage = cell.borrow_mut();
+        if storage.is_empty() {
+            storage.push(Vec::with_capacity(512));
+        }
+        build_legacy_sighash_preimage_ref_into(
+            &mut storage[0],
+            tx,
+            input_index,
+            script_for_signing,
+            sighash_byte,
+        );
+        double_sha256(&storage[0])
+    });
+    #[cfg(not(feature = "production"))]
+    let h = {
+        let mut preimage = Vec::with_capacity(512);
+        build_legacy_sighash_preimage_ref_into(
+            &mut preimage,
+            tx,
+            input_index,
+            script_for_signing,
+            sighash_byte,
+        );
+        double_sha256(&preimage)
+    };
+
+    #[cfg(feature = "production")]
+    insert_midstate_cache(
+        sighash_cache,
+        prevout,
+        script_for_signing,
+        sighash_byte as u8,
+        tx_id,
+        h,
+    );
+    Ok(h)
+}
+
+/// Zero-copy batch legacy sighash for [`blvm_primitives::block_view::TxRef`].
+#[cfg(feature = "production")]
+pub fn batch_compute_legacy_sighashes_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    specs: &[(usize, u8, &[u8])],
+) -> Result<Vec<[u8; 32]>> {
+    if prevout_values.len() != tx.input_count() || prevout_script_pubkeys.len() != tx.input_count()
+    {
+        return Err(crate::error::ConsensusError::InvalidPrevoutsCount(
+            prevout_values.len(),
+            tx.input_count(),
+        ));
+    }
+    const SIGHASH_SINGLE_INVALID: [u8; 32] = {
+        let mut h = [0u8; 32];
+        h[0] = 1;
+        h
+    };
+    LEGACY_BATCH_PREIMAGES.with(|cell| {
+        let mut storage = cell.borrow_mut();
+        storage.resize_with(specs.len(), || Vec::with_capacity(512));
+        let mut fixed_indices: Vec<usize> = Vec::new();
+        for (i, &(input_index, sighash_byte, script_code)) in specs.iter().enumerate() {
+            let hash_single = (sighash_byte & 0x1f) == 0x03;
+            if hash_single && input_index >= tx.output_count() {
+                fixed_indices.push(i);
+                continue;
+            }
+            build_legacy_sighash_preimage_ref_into(
+                &mut storage[i],
+                tx,
+                input_index,
+                script_code,
+                sighash_byte as u32,
+            );
+        }
+        let preimage_refs: Vec<&[u8]> = storage
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !fixed_indices.contains(i))
+            .map(|(_, v)| v.as_slice())
+            .collect();
+        let batch_hashes =
+            crate::optimizations::simd_vectorization::batch_double_sha256(&preimage_refs);
+        let mut result = vec![[0u8; 32]; specs.len()];
+        let mut batch_idx = 0;
+        for (i, slot) in result.iter_mut().enumerate() {
+            if fixed_indices.contains(&i) {
+                *slot = SIGHASH_SINGLE_INVALID;
+            } else {
+                *slot = batch_hashes[batch_idx];
+                batch_idx += 1;
+            }
+        }
+        Ok(result)
+    })
+}
+
+impl Bip143PrecomputedHashes {
+    /// Zero-copy BIP143 precomputed hashes from [`blvm_primitives::block_view::TxRef`].
+    #[inline]
+    pub fn compute_ref(
+        tx: blvm_primitives::block_view::TxRef<'_>,
+        _prevout_values: &[i64],
+        _prevout_script_pubkeys: &[&[u8]],
+    ) -> Self {
+        #[cfg(feature = "production")]
+        {
+            let hash_prevouts = BIP143_SERIALIZE_BUF.with(|cell| {
+                let mut data = cell.borrow_mut();
+                data.clear();
+                data.reserve(tx.input_count() * 36);
+                for input in tx.inputs() {
+                    data.extend_from_slice(input.prevout_hash());
+                    data.extend_from_slice(&input.prevout_index().to_le_bytes());
+                }
+                double_sha256(&data)
+            });
+
+            let hash_sequence = BIP143_SERIALIZE_BUF.with(|cell| {
+                let mut data = cell.borrow_mut();
+                data.clear();
+                data.reserve(tx.input_count() * 4);
+                for input in tx.inputs() {
+                    data.extend_from_slice(&(input.sequence() as u32).to_le_bytes());
+                }
+                double_sha256(&data)
+            });
+
+            let hash_outputs = BIP143_SERIALIZE_BUF.with(|cell| {
+                let mut data = cell.borrow_mut();
+                data.clear();
+                let cap = tx
+                    .outputs()
+                    .map(|o| 8 + 5 + o.script_pubkey().len())
+                    .sum::<usize>();
+                data.reserve(cap);
+                for output in tx.outputs() {
+                    data.extend_from_slice(&output.value().to_le_bytes());
+                    let spk = output.script_pubkey();
+                    write_varint_to_vec(&mut data, spk.len() as u64);
+                    data.extend_from_slice(spk);
+                }
+                double_sha256(&data)
+            });
+
+            Self {
+                hash_prevouts,
+                hash_sequence,
+                hash_outputs,
+            }
+        }
+
+        #[cfg(not(feature = "production"))]
+        {
+            let mut prev_data = Vec::with_capacity(tx.input_count() * 36);
+            for input in tx.inputs() {
+                prev_data.extend_from_slice(input.prevout_hash());
+                prev_data.extend_from_slice(&input.prevout_index().to_le_bytes());
+            }
+            let hash_prevouts = double_sha256(&prev_data);
+
+            let mut seq_data = Vec::with_capacity(tx.input_count() * 4);
+            for input in tx.inputs() {
+                seq_data.extend_from_slice(&(input.sequence() as u32).to_le_bytes());
+            }
+            let hash_sequence = double_sha256(&seq_data);
+
+            let mut out_data = Vec::with_capacity(tx.output_count() * 34);
+            for output in tx.outputs() {
+                out_data.extend_from_slice(&output.value().to_le_bytes());
+                let spk = output.script_pubkey();
+                write_varint_to_vec(&mut out_data, spk.len() as u64);
+                out_data.extend_from_slice(spk);
+            }
+            let hash_outputs = double_sha256(&out_data);
+
+            Self {
+                hash_prevouts,
+                hash_sequence,
+                hash_outputs,
+            }
+        }
+    }
+}
+
+/// Zero-copy BIP143 sighash for [`blvm_primitives::block_view::TxRef`].
+pub fn calculate_bip143_sighash_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    input_index: usize,
+    script_code: &[u8],
+    amount: i64,
+    sighash_type: u8,
+    precomputed: Option<&Bip143PrecomputedHashes>,
+) -> Result<Hash> {
+    if input_index >= tx.input_count() {
+        return Err(crate::error::ConsensusError::InvalidInputIndex(input_index));
+    }
+
+    let anyone_can_pay = (sighash_type & 0x80) != 0;
+    let base_type = sighash_type & 0x1f;
+    let is_none = base_type == 0x02;
+    let is_single = base_type == 0x03;
+
+    let computed;
+    let hashes = match precomputed {
+        Some(h) => h,
+        None => {
+            computed = Bip143PrecomputedHashes::compute_ref(tx, &[], &[]);
+            &computed
+        }
+    };
+
+    #[cfg(feature = "production")]
+    {
+        BIP143_PREIMAGE_BUF.with(|buf_cell| {
+            let mut preimage = buf_cell.borrow_mut();
+            preimage.clear();
+            let cap = 160 + script_code.len();
+            if preimage.capacity() < cap {
+                preimage.reserve(cap);
+            }
+            build_bip143_preimage_ref(
+                tx,
+                input_index,
+                script_code,
+                amount,
+                sighash_type,
+                anyone_can_pay,
+                is_none,
+                is_single,
+                hashes,
+                &mut preimage,
+            )
+        })
+    }
+    #[cfg(not(feature = "production"))]
+    {
+        let mut preimage = Vec::with_capacity(160 + script_code.len());
+        build_bip143_preimage_ref(
+            tx,
+            input_index,
+            script_code,
+            amount,
+            sighash_type,
+            anyone_can_pay,
+            is_none,
+            is_single,
+            hashes,
+            &mut preimage,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn build_bip143_preimage_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    input_index: usize,
+    script_code: &[u8],
+    amount: i64,
+    sighash_type: u8,
+    anyone_can_pay: bool,
+    is_none: bool,
+    is_single: bool,
+    hashes: &Bip143PrecomputedHashes,
+    preimage: &mut Vec<u8>,
+) -> Result<Hash> {
+    preimage.extend_from_slice(&(tx.version() as u32).to_le_bytes());
+
+    if anyone_can_pay {
+        preimage.extend_from_slice(&[0u8; 32]);
+    } else {
+        preimage.extend_from_slice(&hashes.hash_prevouts);
+    }
+
+    if anyone_can_pay || is_none || is_single {
+        preimage.extend_from_slice(&[0u8; 32]);
+    } else {
+        preimage.extend_from_slice(&hashes.hash_sequence);
+    }
+
+    let input = tx.input(input_index).expect("input_index validated");
+    preimage.extend_from_slice(input.prevout_hash());
+    preimage.extend_from_slice(&input.prevout_index().to_le_bytes());
+
+    write_varint_to_vec(preimage, script_code.len() as u64);
+    preimage.extend_from_slice(script_code);
+
+    preimage.extend_from_slice(&amount.to_le_bytes());
+    preimage.extend_from_slice(&(input.sequence() as u32).to_le_bytes());
+
+    if is_none {
+        preimage.extend_from_slice(&[0u8; 32]);
+    } else if is_single {
+        if let Some(output) = tx.output(input_index) {
+            let spk = output.script_pubkey();
+            #[cfg(feature = "production")]
+            let hash_outputs = BIP143_SINGLE_OUTPUT_BUF.with(|buf_cell| {
+                let mut output_data = buf_cell.borrow_mut();
+                output_data.clear();
+                let cap = 8 + 9 + spk.len();
+                if output_data.capacity() < cap {
+                    output_data.reserve(cap);
+                }
+                output_data.extend_from_slice(&output.value().to_le_bytes());
+                write_varint_to_vec(&mut output_data, spk.len() as u64);
+                output_data.extend_from_slice(spk);
+                double_sha256(&output_data)
+            });
+            #[cfg(not(feature = "production"))]
+            let hash_outputs = {
+                let mut output_data = Vec::with_capacity(8 + 9 + spk.len());
+                output_data.extend_from_slice(&output.value().to_le_bytes());
+                write_varint_to_vec(&mut output_data, spk.len() as u64);
+                output_data.extend_from_slice(spk);
+                double_sha256(&output_data)
+            };
+            preimage.extend_from_slice(&hash_outputs);
+        } else {
+            preimage.extend_from_slice(&[0u8; 32]);
+        }
+    } else {
+        preimage.extend_from_slice(&hashes.hash_outputs);
+    }
+
+    preimage.extend_from_slice(&(tx.lock_time() as u32).to_le_bytes());
+    preimage.extend_from_slice(&(sighash_type as u32).to_le_bytes());
+
+    Ok(double_sha256(preimage))
+}
+
 #[cfg(test)]
 #[path = "transaction_hash_tests.rs"]
 mod tests;

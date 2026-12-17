@@ -660,6 +660,295 @@ pub fn check_tx_inputs_with_owned_data(
     Ok((ValidationResult::Valid, fee))
 }
 
+/// Zero-copy [`check_transaction`] operating on [`blvm_primitives::TxRef`].
+pub(crate) fn check_transaction_ref(tx: blvm_primitives::TxRef<'_>) -> Result<ValidationResult> {
+    if tx.input_count() == 0 {
+        return Ok(ValidationResult::Invalid(
+            "Transaction must have inputs unless it's a coinbase".to_string(),
+        ));
+    }
+    if tx.output_count() == 0 {
+        return Ok(ValidationResult::Invalid(
+            "Transaction must have at least one output".to_string(),
+        ));
+    }
+
+    let mut total_output_value = 0i64;
+    for (i, output) in tx.outputs().enumerate() {
+        let v = output.value();
+        if !(0..=MAX_MONEY).contains(&v) {
+            return Ok(ValidationResult::Invalid(format!(
+                "Invalid output value {v} at index {i}"
+            )));
+        }
+        total_output_value = match total_output_value.checked_add(v) {
+            Some(sum) => sum,
+            None => {
+                return Ok(ValidationResult::Invalid(
+                    "Output value sum overflow".to_string(),
+                ));
+            }
+        };
+    }
+    if !(0..=MAX_MONEY).contains(&total_output_value) {
+        return Ok(ValidationResult::Invalid(format!(
+            "Total output value {total_output_value} is out of valid range [0, {MAX_MONEY}]"
+        )));
+    }
+
+    use crate::constants::MAX_BLOCK_WEIGHT;
+    const WITNESS_SCALE_FACTOR: usize = 4;
+    let tx_stripped_size = tx.stripped_size();
+    if tx_stripped_size * WITNESS_SCALE_FACTOR > MAX_BLOCK_WEIGHT {
+        return Ok(ValidationResult::Invalid(format!(
+            "Transaction too large: stripped size {} bytes (weight {} > {})",
+            tx_stripped_size,
+            tx_stripped_size * WITNESS_SCALE_FACTOR,
+            MAX_BLOCK_WEIGHT
+        )));
+    }
+
+    if tx.input_count() > 1 {
+        if tx.input_count() <= 8 {
+            // Stack-only duplicate check for small inputs (zero heap allocation).
+            let mut prevs = [OutPoint {
+                hash: [0u8; 32],
+                index: 0,
+            }; 8];
+            for (i, input) in tx.inputs().enumerate() {
+                let p = input.prevout();
+                for prev in &prevs[..i] {
+                    if *prev == p {
+                        return Ok(ValidationResult::Invalid(format!(
+                            "Duplicate input prevout at index {i}"
+                        )));
+                    }
+                }
+                prevs[i] = p;
+            }
+        } else {
+            let mut seen_prevouts = std::collections::HashSet::with_capacity(tx.input_count());
+            for (i, input) in tx.inputs().enumerate() {
+                if !seen_prevouts.insert(input.prevout()) {
+                    return Ok(ValidationResult::Invalid(format!(
+                        "Duplicate input prevout at index {i}"
+                    )));
+                }
+            }
+        }
+    }
+
+    if tx.is_coinbase() {
+        let script_sig_len = tx.input(0).map(|i| i.script_sig().len()).unwrap_or(0);
+        if !(2..=100).contains(&script_sig_len) {
+            return Ok(ValidationResult::Invalid(format!(
+                "Coinbase scriptSig length {script_sig_len} must be between 2 and 100 bytes"
+            )));
+        }
+    } else {
+        for (i, input) in tx.inputs().enumerate() {
+            if *input.prevout_hash() == [0u8; 32] && input.prevout_index() == 0xffffffff {
+                return Ok(ValidationResult::Invalid(format!(
+                    "Non-coinbase input {i} has null prevout"
+                )));
+            }
+        }
+    }
+
+    Ok(ValidationResult::Valid)
+}
+
+/// Zero-copy [`check_tx_inputs_with_owned_data`] operating on [`blvm_primitives::TxRef`].
+pub(crate) fn check_tx_inputs_with_owned_data_ref(
+    tx: blvm_primitives::TxRef<'_>,
+    height: Natural,
+    utxo_data: &[Option<(i64, bool, u64)>],
+) -> Result<(ValidationResult, Integer)> {
+    if tx.is_coinbase() {
+        return Ok((ValidationResult::Valid, 0));
+    }
+    if tx.input_count() == 0 {
+        return Ok((
+            ValidationResult::Invalid("Non-coinbase transaction must have inputs".to_string()),
+            0,
+        ));
+    }
+    if utxo_data.len() != tx.input_count() {
+        return Ok((
+            ValidationResult::Invalid("UTXO data length mismatch".to_string()),
+            0,
+        ));
+    }
+    let mut total_input_value = 0i64;
+    for (i, opt) in utxo_data.iter().enumerate() {
+        if let Some((value, is_coinbase, utxo_height)) = opt {
+            if *value < 0 || *value > MAX_MONEY {
+                return Ok((
+                    ValidationResult::Invalid(format!(
+                        "UTXO value {value} out of bounds at input {i}"
+                    )),
+                    0,
+                ));
+            }
+            if *is_coinbase && !check_coinbase_maturity(height, *utxo_height, true) {
+                return Ok((
+                    ValidationResult::Invalid(format!(
+                        "Premature spend of coinbase output at input {i}"
+                    )),
+                    0,
+                ));
+            }
+            total_input_value = total_input_value.checked_add(*value).ok_or_else(|| {
+                ConsensusError::TransactionValidation(
+                    format!("Input value overflow at input {i}").into(),
+                )
+            })?;
+            if total_input_value > MAX_MONEY {
+                return Ok((
+                    ValidationResult::Invalid(format!(
+                        "Total input value {total_input_value} exceeds maximum at input {i}"
+                    )),
+                    0,
+                ));
+            }
+        } else {
+            return Ok((
+                ValidationResult::Invalid(format!("Input {i} not found in UTXO set")),
+                0,
+            ));
+        }
+    }
+    let mut total_output_value = 0i64;
+    for (i, out) in tx.outputs().enumerate() {
+        let v = out.value();
+        if !(0..=MAX_MONEY).contains(&v) {
+            return Ok((
+                ValidationResult::Invalid(format!("Output {i} value {v} out of bounds")),
+                0,
+            ));
+        }
+        total_output_value = total_output_value.checked_add(v).ok_or_else(|| {
+            ConsensusError::TransactionValidation(
+                format!("Output value overflow at output {i}").into(),
+            )
+        })?;
+    }
+    if total_output_value > MAX_MONEY {
+        return Ok((
+            ValidationResult::Invalid(format!(
+                "Total output value {total_output_value} exceeds maximum"
+            )),
+            0,
+        ));
+    }
+    if total_input_value < total_output_value {
+        return Ok((
+            ValidationResult::Invalid("Insufficient input value".to_string()),
+            0,
+        ));
+    }
+    let fee = total_input_value
+        .checked_sub(total_output_value)
+        .ok_or_else(make_fee_calculation_underflow_error)?;
+    Ok((ValidationResult::Valid, fee))
+}
+
+/// Zero-copy [`check_tx_inputs`] operating on [`blvm_primitives::TxRef`].
+#[cfg(not(feature = "production"))]
+pub(crate) fn check_tx_inputs_ref<U: UtxoLookup>(
+    tx: blvm_primitives::TxRef<'_>,
+    utxo_lookup: &U,
+    height: Natural,
+) -> Result<(ValidationResult, Integer)> {
+    if tx.is_coinbase() {
+        return Ok((ValidationResult::Valid, 0));
+    }
+    if tx.input_count() == 0 {
+        return Ok((
+            ValidationResult::Invalid("Non-coinbase transaction must have inputs".to_string()),
+            0,
+        ));
+    }
+    let mut total_input_value = 0i64;
+    for (i, input) in tx.inputs().enumerate() {
+        if *input.prevout_hash() == [0u8; 32] && input.prevout_index() == 0xffffffff {
+            return Ok((
+                ValidationResult::Invalid(format!("Non-coinbase input {i} has null prevout")),
+                0,
+            ));
+        }
+        let Some(utxo) = utxo_lookup.get(&input.prevout()) else {
+            return Ok((
+                ValidationResult::Invalid(format!("Input {i} not found in UTXO set")),
+                0,
+            ));
+        };
+        if utxo.value < 0 || utxo.value > MAX_MONEY {
+            return Ok((
+                ValidationResult::Invalid(format!(
+                    "UTXO value {} out of bounds at input {i}",
+                    utxo.value
+                )),
+                0,
+            ));
+        }
+        if utxo.is_coinbase && !check_coinbase_maturity(height, utxo.height, true) {
+            return Ok((
+                ValidationResult::Invalid(format!(
+                    "Premature spend of coinbase output at input {i}"
+                )),
+                0,
+            ));
+        }
+        total_input_value = total_input_value.checked_add(utxo.value).ok_or_else(|| {
+            ConsensusError::TransactionValidation(
+                format!("Input value overflow at input {i}").into(),
+            )
+        })?;
+        if total_input_value > MAX_MONEY {
+            return Ok((
+                ValidationResult::Invalid(format!(
+                    "Total input value {total_input_value} exceeds maximum at input {i}"
+                )),
+                0,
+            ));
+        }
+    }
+    let mut total_output_value = 0i64;
+    for (i, out) in tx.outputs().enumerate() {
+        let v = out.value();
+        if !(0..=MAX_MONEY).contains(&v) {
+            return Ok((
+                ValidationResult::Invalid(format!("Output {i} value {v} out of bounds")),
+                0,
+            ));
+        }
+        total_output_value = total_output_value.checked_add(v).ok_or_else(|| {
+            ConsensusError::TransactionValidation(
+                format!("Output value overflow at output {i}").into(),
+            )
+        })?;
+    }
+    if total_output_value > MAX_MONEY {
+        return Ok((
+            ValidationResult::Invalid(format!(
+                "Total output value {total_output_value} exceeds maximum"
+            )),
+            0,
+        ));
+    }
+    if total_input_value < total_output_value {
+        return Ok((
+            ValidationResult::Invalid("Insufficient input value".to_string()),
+            0,
+        ));
+    }
+    let fee = total_input_value
+        .checked_sub(total_output_value)
+        .ok_or_else(make_fee_calculation_underflow_error)?;
+    Ok((ValidationResult::Valid, fee))
+}
+
 /// Check if transaction is coinbase
 ///
 /// Hot-path function called frequently during validation.

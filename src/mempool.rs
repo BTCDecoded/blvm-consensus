@@ -951,6 +951,33 @@ pub fn is_final_tx(tx: &Transaction, height: Natural, block_time: Natural) -> bo
     true
 }
 
+/// Zero-copy [`is_final_tx`] operating on [`blvm_primitives::TxRef`].
+pub(crate) fn is_final_tx_ref(
+    tx: blvm_primitives::TxRef<'_>,
+    height: Natural,
+    block_time: Natural,
+) -> bool {
+    use crate::constants::SEQUENCE_FINAL;
+    let lock_time = tx.lock_time();
+    if lock_time == 0 {
+        return true;
+    }
+    let locktime_satisfied = if (lock_time as u32) < LOCKTIME_THRESHOLD {
+        lock_time < height
+    } else {
+        lock_time < block_time
+    };
+    if locktime_satisfied {
+        return true;
+    }
+    for input in tx.inputs() {
+        if (input.sequence() as u32) != SEQUENCE_FINAL {
+            return false;
+        }
+    }
+    true
+}
+
 /// True when a BIP68 relative lock is not satisfied at `height`.
 ///
 /// A missing prevout is treated as confirming in this block. A time-based lock

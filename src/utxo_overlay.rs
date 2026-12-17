@@ -541,6 +541,127 @@ fn apply_transaction_to_overlay_no_undo_impl<B: UtxoLookup + ?Sized>(
     }
 }
 
+/// Zero-copy [`apply_transaction_to_overlay`] operating on [`blvm_primitives::TxRef`].
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn apply_transaction_to_overlay_ref<B: UtxoLookup + ?Sized>(
+    overlay: &mut UtxoOverlay<'_, B>,
+    tx: blvm_primitives::TxRef<'_>,
+    tx_id: crate::types::Hash,
+    height: crate::types::Natural,
+) -> Vec<crate::reorganization::UndoEntry> {
+    use crate::reorganization::UndoEntry;
+
+    let is_cb = tx.is_coinbase();
+    let mut undo_entries = Vec::with_capacity(tx.input_count() + tx.output_count());
+
+    if !is_cb {
+        for input in tx.inputs() {
+            let prevout = input.prevout();
+            if let Some(previous_utxo) = overlay.remove(&prevout) {
+                undo_entries.push(UndoEntry {
+                    outpoint: prevout,
+                    previous_utxo: Some(previous_utxo),
+                    new_utxo: None,
+                });
+            }
+        }
+    }
+
+    for (i, output) in tx.outputs().enumerate() {
+        let outpoint = OutPoint {
+            hash: tx_id,
+            index: i as u32,
+        };
+        let utxo = UTXO {
+            value: output.value(),
+            script_pubkey: output.script_pubkey().into(),
+            height,
+            is_coinbase: is_cb,
+        };
+        let utxo_arc = std::sync::Arc::new(utxo);
+        undo_entries.push(UndoEntry {
+            outpoint,
+            previous_utxo: None,
+            new_utxo: Some(std::sync::Arc::clone(&utxo_arc)),
+        });
+        overlay.insert_arc(outpoint, utxo_arc);
+    }
+
+    undo_entries
+}
+
+/// Zero-copy [`build_block_output_utxo_cache`] operating on [`blvm_primitives::BlockRef`].
+pub(crate) fn build_block_output_utxo_cache_ref(
+    block: blvm_primitives::BlockRef<'_>,
+    tx_ids: &[crate::types::Hash],
+    height: crate::types::Natural,
+) -> FxHashMap<OutPoint, std::sync::Arc<UTXO>> {
+    let cap: usize = block.txs().map(|tx| tx.output_count()).sum();
+    let mut cache = FxHashMap::with_capacity_and_hasher(cap.max(1), Default::default());
+    for (ti, tx) in block.txs().enumerate() {
+        if ti >= tx_ids.len() {
+            break;
+        }
+        let tx_id = tx_ids[ti];
+        let is_cb = tx.is_coinbase();
+        for (oi, output) in tx.outputs().enumerate() {
+            let op = OutPoint {
+                hash: tx_id,
+                index: oi as u32,
+            };
+            cache.insert(
+                op,
+                std::sync::Arc::new(UTXO {
+                    value: output.value(),
+                    script_pubkey: output.script_pubkey().into(),
+                    height,
+                    is_coinbase: is_cb,
+                }),
+            );
+        }
+    }
+    cache
+}
+
+/// Zero-copy [`apply_transaction_to_overlay_no_undo_cached`] operating on [`blvm_primitives::TxRef`].
+#[inline]
+pub(crate) fn apply_transaction_to_overlay_no_undo_cached_ref<B: UtxoLookup + ?Sized>(
+    overlay: &mut UtxoOverlay<'_, B>,
+    tx: blvm_primitives::TxRef<'_>,
+    tx_id: crate::types::Hash,
+    height: crate::types::Natural,
+    output_cache: Option<&FxHashMap<OutPoint, std::sync::Arc<UTXO>>>,
+) {
+    let is_cb = tx.is_coinbase();
+    if !is_cb {
+        for input in tx.inputs() {
+            overlay.mark_spent(&input.prevout());
+        }
+    }
+    for (i, output) in tx.outputs().enumerate() {
+        let outpoint = OutPoint {
+            hash: tx_id,
+            index: i as u32,
+        };
+        if let Some(cache) = output_cache {
+            if let Some(arc) = cache.get(&outpoint) {
+                overlay.insert_arc(outpoint, std::sync::Arc::clone(arc));
+                continue;
+            }
+        }
+        overlay.insert(
+            outpoint,
+            UTXO {
+                value: output.value(),
+                script_pubkey: output.script_pubkey().into(),
+                height,
+                is_coinbase: is_cb,
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

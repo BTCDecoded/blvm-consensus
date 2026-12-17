@@ -247,6 +247,174 @@ pub(crate) fn apply_transaction_with_id(
     Ok((utxo_set, undo_entries))
 }
 
+/// Zero-copy [`apply_transaction_with_id`] operating on [`blvm_primitives::TxRef`].
+pub(crate) fn apply_transaction_with_id_ref(
+    tx: blvm_primitives::TxRef<'_>,
+    tx_id: Hash,
+    mut utxo_set: UtxoSet,
+    height: Natural,
+    bip30_index: &mut Option<&mut Bip30Index>,
+    collect_undo: bool,
+) -> Result<(UtxoSet, Vec<UndoEntry>)> {
+    let is_cb = tx.is_coinbase();
+    if tx.input_count() == 0 && !is_cb {
+        return Err(crate::error::ConsensusError::TransactionValidation(
+            "Transaction must have inputs unless it's a coinbase".into(),
+        ));
+    }
+    if tx.output_count() == 0 {
+        return Err(crate::error::ConsensusError::TransactionValidation(
+            "Transaction must have at least one output".into(),
+        ));
+    }
+    if height > i64::MAX as u64 {
+        return Err(crate::error::ConsensusError::BlockValidation(
+            format!("Block height {height} must fit in i64").into(),
+        ));
+    }
+
+    let mut undo_entries = if collect_undo {
+        Vec::with_capacity(tx.input_count().saturating_add(tx.output_count()))
+    } else {
+        Vec::new()
+    };
+    let initial_utxo_count = utxo_set.len();
+
+    #[cfg(feature = "production")]
+    {
+        let estimated_new_size = utxo_set
+            .len()
+            .saturating_add(tx.output_count())
+            .saturating_sub(if is_cb { 0 } else { tx.input_count() });
+        if estimated_new_size > utxo_set.capacity() {
+            utxo_set.reserve(estimated_new_size.saturating_sub(utxo_set.len()));
+        }
+    }
+
+    if !is_cb {
+        for input in tx.inputs() {
+            let prevout = input.prevout();
+            if prevout.hash == [0u8; 32] && prevout.index == 0xffffffff {
+                return Err(crate::error::ConsensusError::TransactionValidation(
+                    "Prevout must be valid for non-coinbase input".into(),
+                ));
+            }
+            if let Some(arc) = utxo_set.remove(&prevout) {
+                let previous_utxo = arc.as_ref();
+                if let Some(idx) = bip30_index.as_deref_mut() {
+                    if let std::collections::hash_map::Entry::Occupied(mut o) =
+                        idx.entry(prevout.hash)
+                    {
+                        *o.get_mut() = o.get().saturating_sub(1);
+                        if *o.get() == 0 {
+                            o.remove();
+                        }
+                    }
+                }
+                if previous_utxo.value < 0 || previous_utxo.value > MAX_MONEY {
+                    return Err(crate::error::ConsensusError::EconomicValidation(
+                        format!(
+                            "Previous UTXO value {} must be in [0, MAX_MONEY]",
+                            previous_utxo.value
+                        )
+                        .into(),
+                    ));
+                }
+                if collect_undo {
+                    undo_entries.push(UndoEntry {
+                        outpoint: prevout,
+                        previous_utxo: Some(std::sync::Arc::clone(&arc)),
+                        new_utxo: None,
+                    });
+                }
+            }
+        }
+    }
+
+    for (i, output) in tx.outputs().enumerate() {
+        let v = output.value();
+        if !(0..=MAX_MONEY).contains(&v) {
+            return Err(crate::error::ConsensusError::EconomicValidation(
+                format!("Output value {v} must be in [0, MAX_MONEY]").into(),
+            ));
+        }
+        let outpoint = OutPoint {
+            hash: tx_id,
+            index: i as u32,
+        };
+        let utxo = UTXO {
+            value: v,
+            script_pubkey: output.script_pubkey().into(),
+            height,
+            is_coinbase: is_cb,
+        };
+        let utxo_arc = std::sync::Arc::new(utxo);
+        if collect_undo {
+            undo_entries.push(UndoEntry {
+                outpoint,
+                previous_utxo: None,
+                new_utxo: Some(std::sync::Arc::clone(&utxo_arc)),
+            });
+        }
+        utxo_set.insert(outpoint, utxo_arc);
+        if let Some(idx) = bip30_index.as_deref_mut() {
+            *idx.entry(tx_id).or_insert(0) += 1;
+        }
+    }
+
+    if !is_cb {
+        let current_count = utxo_set.len();
+        let expected_count = initial_utxo_count
+            .saturating_sub(tx.input_count())
+            .saturating_add(tx.output_count());
+        if current_count < expected_count {
+            for (j, output) in tx.outputs().enumerate() {
+                let op = OutPoint {
+                    hash: tx_id,
+                    index: j as u32,
+                };
+                utxo_set.entry(op).or_insert_with(|| {
+                    std::sync::Arc::new(UTXO {
+                        value: output.value(),
+                        script_pubkey: output.script_pubkey().into(),
+                        height,
+                        is_coinbase: false,
+                    })
+                });
+            }
+        }
+    }
+
+    let final_utxo_count = utxo_set.len();
+    if is_cb {
+        if final_utxo_count < initial_utxo_count
+            || final_utxo_count > initial_utxo_count + tx.output_count()
+        {
+            return Err(crate::error::ConsensusError::BlockValidation(
+                format!(
+                    "UTXO set size {final_utxo_count} out of range after coinbase (was {initial_utxo_count}, outputs {})",
+                    tx.output_count()
+                )
+                .into(),
+            ));
+        }
+    } else {
+        let actual_change = final_utxo_count as i64 - initial_utxo_count as i64;
+        let lower = -(tx.input_count() as i64);
+        if actual_change < lower {
+            return Err(crate::error::ConsensusError::BlockValidation(
+                format!("UTXO set size change {actual_change} below lower bound {lower}").into(),
+            ));
+        }
+    }
+    if utxo_set.len() > u32::MAX as usize {
+        return Err(crate::error::ConsensusError::BlockValidation(
+            format!("UTXO set size {} must not exceed maximum", utxo_set.len()).into(),
+        ));
+    }
+    Ok((utxo_set, undo_entries))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
