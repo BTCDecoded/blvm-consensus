@@ -3722,8 +3722,6 @@ pub(crate) fn connect_block_inner_ref<'a>(
             estimated_inputs.max(100),
         );
         let mut prevout_values_reusable: Vec<i64> = Vec::with_capacity(256);
-        let mut input_utxos_reusable: Vec<Option<&UTXO>> = Vec::with_capacity(256);
-        let mut prevout_script_pubkeys_reusable: Vec<&[u8]> = Vec::with_capacity(256);
         for (i, tx) in block.txs().enumerate() {
             let tx_flags = block_script_verify_flags;
             total_sigop_cost = total_sigop_cost
@@ -3775,17 +3773,16 @@ pub(crate) fn connect_block_inner_ref<'a>(
                 );
             }
             if !tx.is_coinbase() && !skip_signatures {
-                input_utxos_reusable.clear();
-                for input in tx.inputs() {
-                    input_utxos_reusable.push(overlay.get(&input.prevout()));
-                }
-                let input_utxos = &input_utxos_reusable;
+                let input_utxos: Vec<Option<&UTXO>> = tx
+                    .inputs()
+                    .map(|input| overlay.get(&input.prevout()))
+                    .collect();
                 prevout_values_reusable.clear();
-                prevout_script_pubkeys_reusable.clear();
-                for opt_utxo in input_utxos {
+                let mut prevout_script_pubkeys: Vec<&[u8]> = Vec::with_capacity(input_utxos.len());
+                for opt_utxo in &input_utxos {
                     prevout_values_reusable.push(opt_utxo.map(|utxo| utxo.value).unwrap_or(0));
                     if let Some(utxo) = opt_utxo {
-                        prevout_script_pubkeys_reusable.push(utxo.script_pubkey.as_ref());
+                        prevout_script_pubkeys.push(utxo.script_pubkey.as_ref());
                     }
                 }
                 let median_time_past = time_context
@@ -3808,7 +3805,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
                             tx,
                             j,
                             &prevout_values_reusable,
-                            &prevout_script_pubkeys_reusable,
+                            &prevout_script_pubkeys,
                             Some(height),
                             median_time_past,
                             network,
@@ -3826,8 +3823,6 @@ pub(crate) fn connect_block_inner_ref<'a>(
                     }
                 }
             }
-            prevout_script_pubkeys_reusable.clear();
-            input_utxos_reusable.clear();
             let tx_id = tx_ids[i];
             crate::utxo_overlay::apply_transaction_to_overlay_no_undo_cached_ref(
                 &mut overlay,
