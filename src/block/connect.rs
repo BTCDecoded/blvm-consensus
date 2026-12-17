@@ -3814,7 +3814,6 @@ pub(crate) fn connect_block_inner_ref<'a>(
                             network,
                             crate::script::SigVersion::Base,
                             None,
-                            None,
                         )
                         .or_else(crate::script_err_as_false)?
                         {
