@@ -4,6 +4,7 @@
 //! argument count in execute_opcode_with_context_full.
 
 use crate::types::*;
+use blvm_primitives::TxRef;
 
 use super::SigVersion;
 
@@ -11,7 +12,7 @@ use super::SigVersion;
 /// Passed to execute_opcode_with_context_full instead of 15+ separate arguments.
 #[derive(Clone, Copy)]
 pub struct ScriptContext<'a> {
-    pub tx: &'a Transaction,
+    pub tx: TxRef<'a>,
     pub input_index: usize,
     pub prevout_values: &'a [i64],
     pub prevout_script_pubkeys: &'a [&'a [u8]],
@@ -21,7 +22,7 @@ pub struct ScriptContext<'a> {
     pub sigversion: SigVersion,
     #[allow(dead_code)]
     pub redeem_script_for_sighash: Option<&'a [u8]>,
-    pub script_sig_for_sighash: Option<&'a ByteString>,
+    pub script_sig_for_sighash: Option<&'a [u8]>,
     pub tapscript_for_sighash: Option<&'a [u8]>,
     pub tapscript_codesep_pos: Option<u32>,
     pub taproot_annex_hash: Option<&'a Hash>,

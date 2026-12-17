@@ -350,6 +350,10 @@ pub(crate) fn witness_stack_is_null(witness: &Witness) -> bool {
     witness.is_empty()
 }
 
+pub(crate) fn witness_stack_is_null_ref(witness: blvm_primitives::WitnessStackRef<'_>) -> bool {
+    witness.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -390,6 +390,112 @@ pub fn check_bip54_coinbase(coinbase: &Transaction, height: Natural) -> bool {
     true
 }
 
+pub(crate) fn check_bip30_ref(
+    block: blvm_primitives::BlockRef<'_>,
+    utxo_set: &UtxoSet,
+    bip30_index: Option<&Bip30Index>,
+    height: Natural,
+    activation: &impl IsForkActive,
+    coinbase_txid: Option<&Hash>,
+    skip_lookup: bool,
+) -> Result<bool> {
+    if !activation.is_fork_active(ForkId::Bip30, height) {
+        return Ok(true);
+    }
+    if height == 91_842 || height == 91_880 {
+        let hash = crate::block::block_header_hash(block.header());
+        if is_bip30_repeat_block(height, &hash) {
+            return Ok(true);
+        }
+    }
+    if skip_lookup {
+        return Ok(true);
+    }
+    let txid_at = |i: usize, tx: blvm_primitives::TxRef<'_>| -> Hash {
+        if i == 0 {
+            coinbase_txid.copied().unwrap_or_else(|| tx.tx_id())
+        } else {
+            tx.tx_id()
+        }
+    };
+    if let Some(index) = bip30_index {
+        for (i, tx) in block.txs().enumerate() {
+            let txid = txid_at(i, tx);
+            if index.get(&txid).is_some_and(|&c| c > 0) {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    for (i, tx) in block.txs().enumerate() {
+        let txid = txid_at(i, tx);
+        for (outpoint, _utxo) in utxo_set.iter() {
+            if outpoint.hash == txid {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn check_bip34_ref(
+    block: blvm_primitives::BlockRef<'_>,
+    height: Natural,
+    activation: &impl IsForkActive,
+) -> Result<bool> {
+    if !activation.is_fork_active(ForkId::Bip34, height) {
+        return Ok(true);
+    }
+    if let Some(tx) = block.tx(0) {
+        if !tx.is_coinbase() {
+            return Ok(true);
+        }
+        let script_sig = tx.input(0).map(|i| i.script_sig()).unwrap_or(&[]);
+        if !script_sig_starts_with_height(script_sig, height) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn check_bip54_tx_stripped_size_ref(tx: blvm_primitives::TxRef<'_>) -> bool {
+    tx.is_coinbase() || tx.stripped_size() != 64
+}
+
+pub(crate) fn check_bip54_sigop_limit_ref<U: crate::utxo_overlay::UtxoLookup>(
+    bip54_active: bool,
+    tx: blvm_primitives::TxRef<'_>,
+    utxo_lookup: &U,
+    tx_flags: u32,
+) -> Result<Option<&'static str>> {
+    if !bip54_active || tx.is_coinbase() {
+        return Ok(None);
+    }
+    let sigop_count =
+        crate::sigop::get_transaction_sigop_count_for_bip54_ref(tx, utxo_lookup, tx_flags)?;
+    if sigop_count > crate::constants::BIP54_MAX_SIGOPS_PER_TX {
+        return Ok(Some("BIP54: Transaction sigop count exceeds 2500"));
+    }
+    Ok(None)
+}
+
+pub(crate) fn check_bip54_coinbase_ref(
+    coinbase: blvm_primitives::TxRef<'_>,
+    height: Natural,
+) -> bool {
+    let required_lock_time = height.saturating_sub(1);
+    if coinbase.lock_time() != required_lock_time {
+        return false;
+    }
+    let Some(inp0) = coinbase.input(0) else {
+        return false;
+    };
+    if inp0.sequence() == 0xffff_ffff {
+        return false;
+    }
+    true
+}
+
 // Network type is now in crate::types::Network
 
 /// BIP66: Strict DER Signature Validation

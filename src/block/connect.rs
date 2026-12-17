@@ -9,19 +9,9 @@ use crate::error::{ConsensusError, Result};
 use crate::opcodes::*;
 #[cfg(feature = "profile")]
 use crate::profile_log;
-#[cfg(not(feature = "production"))]
-use crate::script::verify_script_with_context_full;
-use crate::segwit::{Witness, validate_witness_commitment};
-#[cfg(not(feature = "production"))]
-use crate::transaction::check_tx_inputs;
-use crate::transaction::{check_transaction, is_coinbase};
+use crate::segwit::Witness;
 use crate::types::*;
-use crate::utxo_overlay::{
-    UtxoOverlay, apply_transaction_to_overlay_no_undo_cached, build_block_output_utxo_cache,
-};
-use crate::witness::is_witness_empty;
-#[cfg(all(not(feature = "production"), not(feature = "rayon")))]
-use crate::witness::witness_stack_is_null;
+use crate::utxo_overlay::UtxoOverlay;
 use std::borrow::Cow;
 
 #[cfg(feature = "production")]
@@ -69,16 +59,8 @@ fn make_fee_overflow_error(transaction_index: Option<usize>) -> ConsensusError {
     ConsensusError::BlockValidation(message.into())
 }
 
-fn coinbase_script_sig_len(coinbase: &crate::types::Transaction) -> usize {
-    coinbase
-        .inputs
-        .first()
-        .map(|i| i.script_sig.len())
-        .unwrap_or(0)
-}
-
-fn is_genesis_block(block: &Block, network: Network) -> bool {
-    header::block_header_hash(&block.header) == header::genesis_header_hash(network)
+fn is_genesis_block(block: blvm_primitives::BlockRef<'_>, network: Network) -> bool {
+    header::block_header_hash(block.header()) == header::genesis_header_hash(network)
 }
 
 fn genesis_utxo_unchanged<'a>(
@@ -128,12 +110,12 @@ fn invalid_block_result<'a>(
 /// Bitcoin `ContextualCheckBlock`: after CSV (BIP112) the locktime cutoff is
 /// the median time past; before that it is the block header time.
 fn enforce_tx_finality(
-    block: &Block,
+    block: blvm_primitives::BlockRef<'_>,
     height: Natural,
     context: &BlockValidationContext,
 ) -> std::result::Result<(), String> {
     let csv_active = context.is_fork_active(ForkId::Bip112, height);
-    let header_time = block.header.timestamp;
+    let header_time = block.header().timestamp;
     let lock_time_cutoff = if csv_active {
         context
             .time_context
@@ -143,8 +125,8 @@ fn enforce_tx_finality(
     } else {
         header_time
     };
-    for (i, tx) in block.transactions.iter().enumerate() {
-        if !crate::mempool::is_final_tx(tx, height, lock_time_cutoff) {
+    for (i, tx) in block.txs().enumerate() {
+        if !crate::mempool::is_final_tx_ref(tx, height, lock_time_cutoff) {
             return Err(format!("non-final transaction {i}"));
         }
     }
@@ -159,7 +141,7 @@ fn enforce_tx_finality(
 /// before that transaction's outputs are recorded. A time lock with no median
 /// time is rejected.
 fn enforce_relative_locks(
-    block: &Block,
+    block: blvm_primitives::BlockRef<'_>,
     height: Natural,
     tx_ids: &[Hash],
     utxo_set: &UtxoSet,
@@ -169,16 +151,25 @@ fn enforce_relative_locks(
     if !context.is_fork_active(ForkId::Bip112, height) {
         return Ok(());
     }
-    if tx_ids.len() != block.transactions.len() {
+    if tx_ids.len() != block.tx_count() {
         return Err(format!(
             "Transaction ID count {} must match transaction count {}",
             tx_ids.len(),
-            block.transactions.len()
+            block.tx_count()
         ));
     }
     // Most blocks have no relative lock. Stop once the last locking transaction is checked;
     // later outputs cannot be inputs of that transaction.
-    let Some(last_lock) = block.transactions.iter().rposition(tx_has_relative_lock) else {
+    let mut last_lock: Option<usize> = None;
+    for i in (0..block.tx_count()).rev() {
+        if let Some(tx) = block.tx(i) {
+            if tx_has_relative_lock(tx) {
+                last_lock = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(last_lock) = last_lock else {
         return Ok(());
     };
 
@@ -195,14 +186,15 @@ fn enforce_relative_locks(
     let mut mtp_cache: std::collections::HashMap<u64, Option<u64>> =
         std::collections::HashMap::new();
 
-    for (i, tx) in block.transactions.iter().enumerate().take(last_lock + 1) {
-        if !is_coinbase(tx) && tx_has_relative_lock(tx) {
-            let mut prev_heights = Vec::with_capacity(tx.inputs.len());
-            let mut prev_mtps = Vec::with_capacity(tx.inputs.len());
-            for input in tx.inputs.iter() {
-                let coin_height = if let Some(h) = created.get(&input.prevout) {
+    for (i, tx) in block.txs().enumerate().take(last_lock + 1) {
+        if !tx.is_coinbase() && tx_has_relative_lock(tx) {
+            let mut prev_heights = Vec::with_capacity(tx.input_count());
+            let mut prev_mtps = Vec::with_capacity(tx.input_count());
+            for input in tx.inputs() {
+                let prevout = input.prevout();
+                let coin_height = if let Some(h) = created.get(&prevout) {
                     *h
-                } else if let Some(utxo) = lookup.get(&input.prevout) {
+                } else if let Some(utxo) = lookup.get(&prevout) {
                     utxo.height
                 } else {
                     return Err(format!(
@@ -210,7 +202,7 @@ fn enforce_relative_locks(
                     ));
                 };
                 prev_heights.push(coin_height);
-                let seq = input.sequence as u32;
+                let seq = input.sequence() as u32;
                 if crate::locktime::extract_sequence_type_flag(seq)
                     && !crate::locktime::is_sequence_disabled(seq)
                 {
@@ -238,7 +230,7 @@ fn enforce_relative_locks(
                     prev_mtps.push(-1);
                 }
             }
-            let locks = crate::sequence_locks::calculate_sequence_locks(
+            let locks = crate::sequence_locks::calculate_sequence_locks_ref(
                 tx,
                 crate::sequence_locks::LOCKTIME_VERIFY_SEQUENCE,
                 &prev_heights,
@@ -253,7 +245,7 @@ fn enforce_relative_locks(
             break;
         }
         let txid = tx_ids[i];
-        for (n, _) in tx.outputs.iter().enumerate() {
+        for n in 0..tx.output_count() {
             created.insert(
                 OutPoint {
                     hash: txid,
@@ -266,12 +258,12 @@ fn enforce_relative_locks(
     Ok(())
 }
 
-fn tx_has_relative_lock(tx: &Transaction) -> bool {
-    if !crate::sequence_locks::version_enforces_relative_lock(tx.version) {
+fn tx_has_relative_lock(tx: blvm_primitives::TxRef<'_>) -> bool {
+    if !crate::sequence_locks::version_enforces_relative_lock(tx.version()) {
         return false;
     }
-    tx.inputs.iter().any(|input| {
-        let seq = input.sequence as u32;
+    tx.inputs().any(|input| {
+        let seq = input.sequence() as u32;
         if crate::locktime::is_sequence_disabled(seq) {
             return false;
         }
@@ -417,11 +409,11 @@ fn try_precompute_p2pkh_hash160(script_sig: &[u8]) -> Option<[u8; 20]> {
 /// Note: midstate-on-mixed + n==1 precompute REVERT S10 184 vs champ 197.9 (2026-07-31).
 #[cfg(feature = "production")]
 fn try_batch_precompute_sighashes_ibd(
-    tx: &crate::types::Transaction,
+    tx: blvm_primitives::TxRef<'_>,
     prevout_script_pubkeys: &[&[u8]],
 ) -> Vec<Option<[u8; 32]>> {
     const P2PKH_LEN: usize = 25;
-    let n = tx.inputs.len();
+    let n = tx.input_count();
     let mut out = vec![None; n];
     if n < 2 || prevout_script_pubkeys.len() != n {
         return out;
@@ -432,7 +424,7 @@ fn try_batch_precompute_sighashes_ibd(
     let mut eligible: Vec<bool> = Vec::with_capacity(n);
     let mut all_eligible = true;
 
-    for (i, input) in tx.inputs.iter().enumerate() {
+    for (i, input) in tx.inputs().enumerate() {
         let spk = prevout_script_pubkeys[i];
         let ok = spk.len() == P2PKH_LEN
             && spk[0] == 0x76 // OP_DUP
@@ -447,7 +439,7 @@ fn try_batch_precompute_sighashes_ibd(
             sighash_bytes.push(0);
             continue;
         }
-        let ss = input.script_sig.as_slice();
+        let ss = input.script_sig();
         let Some((sig_slice, _)) = crate::script::parse_p2pkh_script_sig(ss) else {
             eligible.push(false);
             all_eligible = false;
@@ -481,7 +473,7 @@ fn try_batch_precompute_sighashes_ibd(
 
     if all_eligible {
         let hashes =
-            crate::transaction_hash::compute_sighashes_batch(tx, &script_codes, &sighash_bytes);
+            crate::transaction_hash::compute_sighashes_batch_ref(tx, &script_codes, &sighash_bytes);
         for (i, h) in hashes.into_iter().enumerate() {
             out[i] = Some(h);
         }
@@ -493,7 +485,7 @@ fn try_batch_precompute_sighashes_ibd(
         if !eligible[i] {
             continue;
         }
-        out[i] = Some(crate::transaction_hash::compute_legacy_sighash_nocache(
+        out[i] = Some(crate::transaction_hash::compute_legacy_sighash_nocache_ref(
             tx,
             i,
             script_codes[i],
@@ -501,6 +493,16 @@ fn try_batch_precompute_sighashes_ibd(
         ));
     }
     out
+}
+
+/// Owned or flat Arc backing for parallel script verification in [`connect_block_inner_ref`].
+pub(crate) enum ConnectBlockArcSource<'b> {
+    Owned {
+        block_arc: Option<std::sync::Arc<Block>>,
+        witnesses: &'b [Vec<Witness>],
+        witnesses_arc: Option<&'b std::sync::Arc<Vec<Vec<Witness>>>>,
+    },
+    Flat(std::sync::Arc<blvm_primitives::FlatBlock>),
 }
 
 #[cfg(feature = "production")]
@@ -528,8 +530,8 @@ enum ProductionTxFlow<'a> {
 #[cfg(feature = "production")]
 struct ProductionTxIn<'a, 'b> {
     bip54_active: bool,
-    block: &'b Block,
-    block_arc: Option<std::sync::Arc<Block>>,
+    block: blvm_primitives::BlockRef<'b>,
+    block_source: ConnectBlockArcSource<'b>,
     block_script_verify_flags: u32,
     context: &'b BlockValidationContext,
     estimated_inputs: usize,
@@ -550,8 +552,6 @@ struct ProductionTxIn<'a, 'b> {
     tx_ids: &'b [Hash],
     tx_ids_cow: &'b Cow<'a, [Hash]>,
     utxo_set: UtxoSet,
-    witnesses: &'b [Vec<Witness>],
-    witnesses_arc: Option<&'b std::sync::Arc<Vec<Vec<Witness>>>>,
 }
 
 #[cfg(feature = "production")]
@@ -561,7 +561,7 @@ fn validate_production_transactions<'a, 'b>(
     let ProductionTxIn {
         bip54_active,
         block,
-        block_arc,
+        block_source,
         block_script_verify_flags,
         context,
         estimated_inputs,
@@ -579,16 +579,13 @@ fn validate_production_transactions<'a, 'b>(
         tx_ids,
         tx_ids_cow,
         utxo_set,
-        witnesses,
-        witnesses_arc,
     } = ctx;
     // Batch fee calculation - pre-fetch all UTXOs for fee calculation
     // Pre-collect prevouts for prefetch only (64 for better cache warmup)
-    let prefetch_prevouts: Vec<&OutPoint> = block
-        .transactions
-        .iter()
-        .filter(|tx| !is_coinbase(tx))
-        .flat_map(|tx| tx.inputs.iter().map(|input| &input.prevout))
+    let prefetch_prevouts: Vec<OutPoint> = block
+        .txs()
+        .filter(|tx| !tx.is_coinbase())
+        .flat_map(|tx| tx.inputs().map(|input| input.prevout()))
         .take(64)
         .collect();
 
@@ -641,14 +638,15 @@ fn validate_production_transactions<'a, 'b>(
             if let Some(ref arc) = context.ibd_block_outputs {
                 Some(arc.as_ref())
             } else {
-                local_ibd_output_cache = build_block_output_utxo_cache(block, tx_ids, height);
+                local_ibd_output_cache =
+                    crate::utxo_overlay::build_block_output_utxo_cache_ref(block, tx_ids, height);
                 Some(&local_ibd_output_cache)
             }
         } else {
             None
         };
         let mut validation_results: Vec<Result<(ValidationResult, i64, bool)>> =
-            Vec::with_capacity(block.transactions.len());
+            Vec::with_capacity(block.tx_count());
         // NOTE: Undo entries are created when applying to real UTXO set, not during validation
 
         // prevout_script_pubkeys: per-tx allocation required (refs into overlay; must not outlive overlay mutation)
@@ -676,23 +674,24 @@ fn validate_production_transactions<'a, 'b>(
         // A duplicate prevout is rejected here (CVE-2018-17144).
         #[cfg(feature = "profile")]
         let structure_start = std::time::Instant::now();
-        let mut valid_tx_indices = Vec::with_capacity(block.transactions.len());
+        let mut valid_tx_indices = Vec::with_capacity(block.tx_count());
         {
+            let tx_count = block.tx_count();
             let tx_structure_results: Vec<(usize, Result<ValidationResult>)> = {
-                if block.transactions.len() < 500 {
+                if tx_count < 500 {
                     block
-                        .transactions
-                        .iter()
+                        .txs()
                         .enumerate()
-                        .map(|(i, tx)| (i, check_transaction(tx)))
+                        .map(|(i, tx)| (i, crate::transaction::check_transaction_ref(tx)))
                         .collect()
                 } else {
                     use rayon::prelude::*;
-                    block
-                        .transactions
-                        .par_iter()
-                        .enumerate()
-                        .map(|(i, tx)| (i, check_transaction(tx)))
+                    (0..tx_count)
+                        .into_par_iter()
+                        .map(|i| {
+                            let tx = block.tx(i).expect("tx index in range");
+                            (i, crate::transaction::check_transaction_ref(tx))
+                        })
                         .collect()
                 }
             };
@@ -727,7 +726,7 @@ fn validate_production_transactions<'a, 'b>(
         } else {
             valid_tx_indices
                 .iter()
-                .map(|&idx| block.transactions[idx].inputs.len())
+                .map(|&idx| block.tx(idx).map(|t| t.input_count()).unwrap_or(0))
                 .sum()
         };
         #[cfg(feature = "production")]
@@ -759,15 +758,36 @@ fn validate_production_transactions<'a, 'b>(
         );
 
         // Hoist for parallel block validation
-        // Caller MUST pass Some(Arc<Block>) to avoid full block clone — see connect_block_ibd.
+        // Caller MUST pass Some(Arc<Block>) or Arc<FlatBlock> to avoid full block clone.
         #[cfg(all(feature = "production", feature = "rayon"))]
-        let block_arc = match block_arc {
-            Some(a) => a,
-            None => {
-                return Err(ConsensusError::BlockValidation(
-                        "block Arc required for production+rayon validation (caller must pass Some(Arc::new(block)))"
-                            .into(),
-                    ));
+        let session_block_source: crate::checkqueue::SessionBlock = match block_source {
+            ConnectBlockArcSource::Flat(flat) => crate::checkqueue::SessionBlock::Flat(flat),
+            ConnectBlockArcSource::Owned {
+                block_arc,
+                witnesses,
+                witnesses_arc,
+            } => {
+                let block_arc = match block_arc {
+                    Some(a) => a,
+                    None => {
+                        return Err(ConsensusError::BlockValidation(
+                            "block Arc required for production+rayon validation (caller must pass Some(Arc::new(block)))"
+                                .into(),
+                        ));
+                    }
+                };
+                let witness_buffer: std::sync::Arc<Vec<Vec<Witness>>> =
+                    witnesses_arc.map(Arc::clone).unwrap_or_else(|| {
+                        if witnesses.is_empty() {
+                            arc_empty_witness_rows()
+                        } else {
+                            Arc::new(witnesses.to_vec())
+                        }
+                    });
+                crate::checkqueue::SessionBlock::Owned {
+                    block: block_arc,
+                    witnesses: witness_buffer,
+                }
             }
         };
         #[cfg(all(feature = "production", feature = "rayon"))]
@@ -785,7 +805,7 @@ fn validate_production_transactions<'a, 'b>(
         } else {
             valid_tx_indices
                 .iter()
-                .map(|&i| block.transactions[i].inputs.len())
+                .map(|&i| block.tx(i).map(|t| t.input_count()).unwrap_or(0))
                 .sum()
         };
         #[cfg(all(feature = "production", feature = "rayon"))]
@@ -799,10 +819,9 @@ fn validate_production_transactions<'a, 'b>(
         // Dedicated script workers: build buffers+tx_contexts, freeze to Arc, create session, add checks.
         #[cfg(all(feature = "production", feature = "rayon"))]
         {
-            use crate::checkqueue::{BlockSessionContext, TxScriptContext};
+            use crate::checkqueue::{TxScriptContext, UnifiedSessionContext};
 
             let block_ref = block;
-            let witnesses_ref = witnesses;
             let time_ctx = time_context;
             let mut queue_results: Vec<Option<Result<(ValidationResult, i64, bool)>>> =
                 vec![None; valid_tx_indices.len()];
@@ -845,231 +864,207 @@ fn validate_production_transactions<'a, 'b>(
                 if early_return.is_some() {
                     break;
                 }
-                let tx = &block_ref.transactions[i];
-
-                let wits_i = witnesses_ref.get(i).map(|w| w.as_slice());
-                let has_wit_i = segwit_active
-                    && wits_i
-                        .map(|w| w.iter().any(|wit| !is_witness_empty(wit)))
-                        .unwrap_or(false);
+                let tx = block_ref.tx(i).expect("tx index in range");
+                let has_wit_i = segwit_active && tx.has_non_empty_witness();
                 let tx_flags_i = block_script_verify_flags;
 
-                let (input_valid, fee, prevout_values_range, script_pubkey_indices_range) =
-                    if is_coinbase(tx) {
-                        match crate::sigop::get_transaction_sigop_cost_with_witness_slices(
-                            tx, &overlay, wits_i, tx_flags_i,
-                        ) {
-                            Ok(cost) => {
-                                total_sigop_cost = match total_sigop_cost.checked_add(cost) {
-                                    Some(v) => v,
-                                    None => {
-                                        early_return = Some(Err(ConsensusError::BlockValidation(
-                                            "Sigop cost overflow".into(),
-                                        )));
-                                        break;
-                                    }
-                                };
-                                if total_sigop_cost > crate::constants::MAX_BLOCK_SIGOPS_COST {
-                                    early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(
-                                        format!(
-                                            "Block sigop cost {total_sigop_cost} exceeds maximum {}",
-                                            crate::constants::MAX_BLOCK_SIGOPS_COST
-                                        ),
+                let (input_valid, fee, prevout_values_range, script_pubkey_indices_range) = if tx
+                    .is_coinbase()
+                {
+                    match crate::sigop::get_transaction_sigop_cost_ref(tx, &overlay, tx_flags_i) {
+                        Ok(cost) => {
+                            total_sigop_cost = match total_sigop_cost.checked_add(cost) {
+                                Some(v) => v,
+                                None => {
+                                    early_return = Some(Err(ConsensusError::BlockValidation(
+                                        "Sigop cost overflow".into(),
                                     )));
                                     break;
                                 }
+                            };
+                            if total_sigop_cost > crate::constants::MAX_BLOCK_SIGOPS_COST {
+                                early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(format!(
+                                    "Block sigop cost {total_sigop_cost} exceeds maximum {}",
+                                    crate::constants::MAX_BLOCK_SIGOPS_COST
+                                ))));
+                                break;
                             }
+                        }
+                        Err(e) => {
+                            early_return = Some(Err(e));
+                            break;
+                        }
+                    };
+                    (ValidationResult::Valid, 0, (0, 0), (0, 0))
+                } else if skip_signatures {
+                    // Scripts are skipped. Signature-operation cost is not.
+                    match crate::sigop::get_transaction_sigop_cost_ref(tx, &overlay, tx_flags_i) {
+                        Ok(cost) => {
+                            total_sigop_cost = match total_sigop_cost.checked_add(cost) {
+                                Some(v) => v,
+                                None => {
+                                    early_return = Some(Err(ConsensusError::BlockValidation(
+                                        "Sigop cost overflow".into(),
+                                    )));
+                                    break;
+                                }
+                            };
+                            if total_sigop_cost > crate::constants::MAX_BLOCK_SIGOPS_COST {
+                                early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(format!(
+                                    "Block sigop cost {total_sigop_cost} exceeds maximum {}",
+                                    crate::constants::MAX_BLOCK_SIGOPS_COST
+                                ))));
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            early_return = Some(Err(e));
+                            break;
+                        }
+                    }
+                    if let Some(msg) = crate::bip_validation::check_bip54_sigop_limit_ref(
+                        bip54_active,
+                        tx,
+                        &overlay,
+                        tx_flags_i,
+                    )? {
+                        early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(msg.to_string())));
+                        break;
+                    }
+                    utxo_data_reusable.clear();
+                    utxo_data_reusable.reserve(tx.input_count());
+                    let mut utxo_missing: Option<(usize, crate::types::OutPoint)> = None;
+                    for (input_idx, input) in tx.inputs().enumerate() {
+                        let prevout = input.prevout();
+                        match overlay.get(&prevout) {
+                            Some(u) => {
+                                utxo_data_reusable.push(Some((u.value, u.is_coinbase, u.height)));
+                            }
+                            None => {
+                                utxo_data_reusable.push(None);
+                                utxo_missing = Some((input_idx, prevout));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((idx, prevout)) = utxo_missing {
+                        early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(format!(
+                            "UTXO not found for input {} (prevout {}:{} tx_idx={})",
+                            idx,
+                            hex::encode(prevout.hash),
+                            prevout.index,
+                            i,
+                        ))));
+                        break;
+                    }
+                    let (input_valid, fee) =
+                        match crate::transaction::check_tx_inputs_with_owned_data_ref(
+                            tx,
+                            height,
+                            &utxo_data_reusable,
+                        ) {
+                            Ok(x) => x,
                             Err(e) => {
                                 early_return = Some(Err(e));
                                 break;
                             }
                         };
-                        (ValidationResult::Valid, 0, (0, 0), (0, 0))
-                    } else if skip_signatures {
-                        // Scripts are skipped. Signature-operation cost is not.
-                        match crate::sigop::get_transaction_sigop_cost_with_witness_slices(
-                            tx, &overlay, wits_i, tx_flags_i,
-                        ) {
-                            Ok(cost) => {
-                                total_sigop_cost = match total_sigop_cost.checked_add(cost) {
-                                    Some(v) => v,
-                                    None => {
-                                        early_return = Some(Err(ConsensusError::BlockValidation(
-                                            "Sigop cost overflow".into(),
-                                        )));
-                                        break;
-                                    }
-                                };
-                                if total_sigop_cost > crate::constants::MAX_BLOCK_SIGOPS_COST {
-                                    early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(
-                                        format!(
-                                            "Block sigop cost {total_sigop_cost} exceeds maximum {}",
-                                            crate::constants::MAX_BLOCK_SIGOPS_COST
-                                        ),
+                    (input_valid, fee, (0, 0), (0, 0))
+                } else {
+                    // Full path: build utxo_refs for sigop + script check buffers.
+                    utxo_data_reusable.clear();
+                    utxo_data_reusable.reserve(tx.input_count());
+                    let mut utxo_refs: Vec<Option<&crate::types::UTXO>> =
+                        Vec::with_capacity(tx.input_count());
+                    let pv_start = prevout_values_vec.len();
+                    let spi_start = script_pubkey_indices_vec.len();
+                    let mut utxo_missing: Option<(usize, crate::types::OutPoint)> = None;
+                    for (input_idx, input) in tx.inputs().enumerate() {
+                        let prevout = input.prevout();
+                        match overlay.get(&prevout) {
+                            Some(u) => {
+                                utxo_refs.push(Some(u));
+                                utxo_data_reusable.push(Some((u.value, u.is_coinbase, u.height)));
+                                prevout_values_vec.push(u.value);
+                                let start = script_pubkey_vec.len();
+                                script_pubkey_vec.extend_from_slice(u.script_pubkey.as_ref());
+                                script_pubkey_indices_vec.push((start, u.script_pubkey.len()));
+                            }
+                            None => {
+                                utxo_refs.push(None);
+                                utxo_data_reusable.push(None);
+                                utxo_missing = Some((input_idx, prevout));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((idx, prevout)) = utxo_missing {
+                        early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(format!(
+                            "UTXO not found for input {} (prevout {}:{} tx_idx={})",
+                            idx,
+                            hex::encode(prevout.hash),
+                            prevout.index,
+                            i,
+                        ))));
+                        break;
+                    }
+                    match crate::sigop::get_transaction_sigop_cost_with_utxos_ref(
+                        tx, &utxo_refs, tx_flags_i,
+                    ) {
+                        Ok(cost) => {
+                            total_sigop_cost = match total_sigop_cost.checked_add(cost) {
+                                Some(v) => v,
+                                None => {
+                                    early_return = Some(Err(ConsensusError::BlockValidation(
+                                        "Sigop cost overflow".into(),
                                     )));
                                     break;
                                 }
+                            };
+                            if total_sigop_cost > crate::constants::MAX_BLOCK_SIGOPS_COST {
+                                early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(format!(
+                                    "Block sigop cost {total_sigop_cost} exceeds maximum {}",
+                                    crate::constants::MAX_BLOCK_SIGOPS_COST
+                                ))));
+                                break;
                             }
+                        }
+                        Err(e) => {
+                            early_return = Some(Err(e));
+                            break;
+                        }
+                    }
+                    if let Some(msg) = crate::bip_validation::check_bip54_sigop_limit_ref(
+                        bip54_active,
+                        tx,
+                        &overlay,
+                        tx_flags_i,
+                    )? {
+                        early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(msg.to_string())));
+                        break;
+                    }
+                    drop(utxo_refs);
+                    let (input_valid, fee) =
+                        match crate::transaction::check_tx_inputs_with_owned_data_ref(
+                            tx,
+                            height,
+                            &utxo_data_reusable,
+                        ) {
+                            Ok(x) => x,
                             Err(e) => {
                                 early_return = Some(Err(e));
                                 break;
                             }
-                        }
-                        if let Some(msg) = crate::bip_validation::check_bip54_sigop_limit(
-                            bip54_active,
-                            tx,
-                            &overlay,
-                            wits_i,
-                            tx_flags_i,
-                        )? {
-                            early_return =
-                                Some(Ok(ConnectQueueEarlyExit::Invalid(msg.to_string())));
-                            break;
-                        }
-                        utxo_data_reusable.clear();
-                        utxo_data_reusable.reserve(tx.inputs.len());
-                        let mut utxo_missing: Option<(usize, crate::types::OutPoint)> = None;
-                        for (input_idx, input) in tx.inputs.iter().enumerate() {
-                            match overlay.get(&input.prevout) {
-                                Some(u) => {
-                                    utxo_data_reusable.push(Some((
-                                        u.value,
-                                        u.is_coinbase,
-                                        u.height,
-                                    )));
-                                }
-                                None => {
-                                    utxo_data_reusable.push(None);
-                                    utxo_missing = Some((input_idx, input.prevout));
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some((idx, prevout)) = utxo_missing {
-                            early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(format!(
-                                "UTXO not found for input {} (prevout {}:{} tx_idx={})",
-                                idx,
-                                hex::encode(prevout.hash),
-                                prevout.index,
-                                i,
-                            ))));
-                            break;
-                        }
-                        let (input_valid, fee) =
-                            match crate::transaction::check_tx_inputs_with_owned_data(
-                                tx,
-                                height,
-                                &utxo_data_reusable,
-                            ) {
-                                Ok(x) => x,
-                                Err(e) => {
-                                    early_return = Some(Err(e));
-                                    break;
-                                }
-                            };
-                        (input_valid, fee, (0, 0), (0, 0))
-                    } else {
-                        // Full path: build utxo_refs for sigop + script check buffers.
-                        utxo_data_reusable.clear();
-                        utxo_data_reusable.reserve(tx.inputs.len());
-                        let mut utxo_refs: Vec<Option<&crate::types::UTXO>> =
-                            Vec::with_capacity(tx.inputs.len());
-                        let pv_start = prevout_values_vec.len();
-                        let spi_start = script_pubkey_indices_vec.len();
-                        let mut utxo_missing: Option<(usize, crate::types::OutPoint)> = None;
-                        for (input_idx, input) in tx.inputs.iter().enumerate() {
-                            match overlay.get(&input.prevout) {
-                                Some(u) => {
-                                    utxo_refs.push(Some(u));
-                                    utxo_data_reusable.push(Some((
-                                        u.value,
-                                        u.is_coinbase,
-                                        u.height,
-                                    )));
-                                    prevout_values_vec.push(u.value);
-                                    let start = script_pubkey_vec.len();
-                                    script_pubkey_vec.extend_from_slice(u.script_pubkey.as_ref());
-                                    script_pubkey_indices_vec.push((start, u.script_pubkey.len()));
-                                }
-                                None => {
-                                    utxo_refs.push(None);
-                                    utxo_data_reusable.push(None);
-                                    utxo_missing = Some((input_idx, input.prevout));
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some((idx, prevout)) = utxo_missing {
-                            early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(format!(
-                                "UTXO not found for input {} (prevout {}:{} tx_idx={})",
-                                idx,
-                                hex::encode(prevout.hash),
-                                prevout.index,
-                                i,
-                            ))));
-                            break;
-                        }
-                        match crate::sigop::get_transaction_sigop_cost_with_utxos(
-                            tx, &utxo_refs, wits_i, tx_flags_i,
-                        ) {
-                            Ok(cost) => {
-                                total_sigop_cost = match total_sigop_cost.checked_add(cost) {
-                                    Some(v) => v,
-                                    None => {
-                                        early_return = Some(Err(ConsensusError::BlockValidation(
-                                            "Sigop cost overflow".into(),
-                                        )));
-                                        break;
-                                    }
-                                };
-                                if total_sigop_cost > crate::constants::MAX_BLOCK_SIGOPS_COST {
-                                    early_return = Some(Ok(ConnectQueueEarlyExit::Invalid(
-                                        format!(
-                                            "Block sigop cost {total_sigop_cost} exceeds maximum {}",
-                                            crate::constants::MAX_BLOCK_SIGOPS_COST
-                                        ),
-                                    )));
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                early_return = Some(Err(e));
-                                break;
-                            }
-                        }
-                        if let Some(msg) = crate::bip_validation::check_bip54_sigop_limit(
-                            bip54_active,
-                            tx,
-                            &overlay,
-                            wits_i,
-                            tx_flags_i,
-                        )? {
-                            early_return =
-                                Some(Ok(ConnectQueueEarlyExit::Invalid(msg.to_string())));
-                            break;
-                        }
-                        drop(utxo_refs);
-                        let (input_valid, fee) =
-                            match crate::transaction::check_tx_inputs_with_owned_data(
-                                tx,
-                                height,
-                                &utxo_data_reusable,
-                            ) {
-                                Ok(x) => x,
-                                Err(e) => {
-                                    early_return = Some(Err(e));
-                                    break;
-                                }
-                            };
-                        let pv_count = prevout_values_vec.len() - pv_start;
-                        let spi_count = script_pubkey_indices_vec.len() - spi_start;
-                        (
-                            input_valid,
-                            fee,
-                            (pv_start, pv_count),
-                            (spi_start, spi_count),
-                        )
-                    };
+                        };
+                    let pv_count = prevout_values_vec.len() - pv_start;
+                    let spi_count = script_pubkey_indices_vec.len() - spi_start;
+                    (
+                        input_valid,
+                        fee,
+                        (pv_start, pv_count),
+                        (spi_start, spi_count),
+                    )
+                };
 
                 if !matches!(input_valid, ValidationResult::Valid) {
                     queue_results[loop_idx] = Some(Ok((
@@ -1082,9 +1077,9 @@ fn validate_production_transactions<'a, 'b>(
                     continue;
                 }
 
-                if is_coinbase(tx) || skip_signatures {
+                if tx.is_coinbase() || skip_signatures {
                     let tx_id = tx_ids[i];
-                    apply_transaction_to_overlay_no_undo_cached(
+                    crate::utxo_overlay::apply_transaction_to_overlay_no_undo_cached_ref(
                         &mut overlay,
                         tx,
                         tx_id,
@@ -1095,7 +1090,6 @@ fn validate_production_transactions<'a, 'b>(
                     continue;
                 }
 
-                let tx_witnesses = witnesses_ref.get(i);
                 // Reuse tx_flags_i from sigop (same has_witness)
                 let flags = tx_flags_i;
 
@@ -1128,12 +1122,9 @@ fn validate_production_transactions<'a, 'b>(
 
                 #[cfg(feature = "production")]
                 let bip143 = if has_wit_i && needs_bip143 {
-                    // Production compute() ignores prevout_values/script_pubkeys; pass empty to avoid alloc
-                    Some(crate::transaction_hash::Bip143PrecomputedHashes::compute(
-                        tx,
-                        &[],
-                        &[],
-                    ))
+                    Some(
+                        crate::transaction_hash::Bip143PrecomputedHashes::compute_ref(tx, &[], &[]),
+                    )
                 } else {
                     None
                 };
@@ -1152,7 +1143,7 @@ fn validate_production_transactions<'a, 'b>(
                     #[cfg(feature = "production")]
                     sighash_midstate_cache: None, // thread-local used when None
                 });
-                tx_bip341_slots.push(if has_p2tr_input && tx.inputs.len() >= 2 {
+                tx_bip341_slots.push(if has_p2tr_input && tx.input_count() >= 2 {
                     Some(std::sync::OnceLock::new())
                 } else {
                     None
@@ -1166,36 +1157,31 @@ fn validate_production_transactions<'a, 'b>(
                 let pv = prevout_values_vec.as_slice();
                 // Script exec cache: skip all checks if (witness_hash, flags) cached.
                 #[cfg(all(feature = "production", feature = "rayon"))]
-                if segwit_active && crate::script_exec_cache::enabled() {
-                    if let Some(tx_witnesses) = witnesses_ref.get(i) {
-                        if tx_witnesses.len() == tx.inputs.len() {
-                            let key =
-                                crate::script_exec_cache::compute_key(tx, tx_witnesses, flags);
-                            if crate::script_exec_cache::contains(&key) {
-                                let synthetic: Vec<_> =
-                                    (0..tx.inputs.len()).map(|_| (tx_ctx_idx, true)).collect();
-                                results_arc.push(synthetic);
-                                queue_results[loop_idx] =
-                                    Some(Ok((ValidationResult::Valid, fee, true)));
-                                #[cfg(feature = "production")]
-                                {
-                                    // Keep precomp vecs aligned with ecdsa_index_base.
-                                    let n = tx.inputs.len();
-                                    precomputed_sighashes.extend(std::iter::repeat_n(None, n));
-                                    precomputed_p2pkh_hashes.extend(std::iter::repeat_n(None, n));
-                                }
-                                ecdsa_index_base += tx.inputs.len();
-                                let tx_id = tx_ids[i];
-                                apply_transaction_to_overlay_no_undo_cached(
-                                    &mut overlay,
-                                    tx,
-                                    tx_id,
-                                    height,
-                                    ibd_output_cache_ref,
-                                );
-                                continue;
-                            }
+                if segwit_active
+                    && crate::script_exec_cache::enabled()
+                    && tx.witness_stack_count() == Some(tx.input_count())
+                {
+                    let key = crate::script_exec_cache::compute_key_ref(tx, flags);
+                    if crate::script_exec_cache::contains(&key) {
+                        let n = tx.input_count();
+                        let synthetic: Vec<_> = (0..n).map(|_| (tx_ctx_idx, true)).collect();
+                        results_arc.push(synthetic);
+                        queue_results[loop_idx] = Some(Ok((ValidationResult::Valid, fee, true)));
+                        #[cfg(feature = "production")]
+                        {
+                            precomputed_sighashes.extend(std::iter::repeat_n(None, n));
+                            precomputed_p2pkh_hashes.extend(std::iter::repeat_n(None, n));
                         }
+                        ecdsa_index_base += n;
+                        let tx_id = tx_ids[i];
+                        crate::utxo_overlay::apply_transaction_to_overlay_no_undo_cached_ref(
+                            &mut overlay,
+                            tx,
+                            tx_id,
+                            height,
+                            ibd_output_cache_ref,
+                        );
+                        continue;
                     }
                 }
                 // Legacy P2PKH/SIGHASH_ALL: midstate-share all sighashes once per tx
@@ -1203,7 +1189,7 @@ fn validate_production_transactions<'a, 'b>(
                 #[cfg(feature = "production")]
                 {
                     debug_assert_eq!(precomputed_sighashes.len(), ecdsa_index_base);
-                    let n_in = tx.inputs.len();
+                    let n_in = tx.input_count();
                     if !has_wit_i && n_in >= 2 {
                         let mut spks: Vec<&[u8]> = Vec::with_capacity(n_in);
                         let mut ok = true;
@@ -1232,14 +1218,13 @@ fn validate_production_transactions<'a, 'b>(
                     }
                     // HASH160(pubkey) for every parseable P2PKH scriptSig (any n_in).
                     debug_assert_eq!(precomputed_p2pkh_hashes.len(), ecdsa_index_base);
-                    for j in 0..n_in {
-                        precomputed_p2pkh_hashes.push(try_precompute_p2pkh_hash160(
-                            tx.inputs[j].script_sig.as_slice(),
-                        ));
+                    for inp in tx.inputs() {
+                        precomputed_p2pkh_hashes
+                            .push(try_precompute_p2pkh_hash160(inp.script_sig()));
                     }
                 }
 
-                for j in 0..tx.inputs.len() {
+                for j in 0..tx.input_count() {
                     let (spk_off, spk_l) = if j < spi_count {
                         spi[spi_base + j]
                     } else {
@@ -1257,10 +1242,10 @@ fn validate_production_transactions<'a, 'b>(
                     });
                 }
 
-                ecdsa_index_base += tx.inputs.len();
+                ecdsa_index_base += tx.input_count();
 
                 let tx_id = tx_ids[i];
-                apply_transaction_to_overlay_no_undo_cached(
+                crate::utxo_overlay::apply_transaction_to_overlay_no_undo_cached_ref(
                     &mut overlay,
                     tx,
                     tx_id,
@@ -1299,14 +1284,6 @@ fn validate_production_transactions<'a, 'b>(
                     script_checks_queued_count = 0;
                 }
             } else {
-                let witness_buffer: std::sync::Arc<Vec<Vec<Witness>>> =
-                    witnesses_arc.map(Arc::clone).unwrap_or_else(|| {
-                        if witnesses.is_empty() {
-                            arc_empty_witness_rows()
-                        } else {
-                            Arc::new(witnesses.to_vec())
-                        }
-                    });
                 let tx_contexts_arc = Arc::new(tx_contexts);
                 let script_pubkey_buffer = Arc::new(script_pubkey_vec);
                 let prevout_values_buffer = Arc::new(prevout_values_vec);
@@ -1346,12 +1323,11 @@ fn validate_production_transactions<'a, 'b>(
                 let use_serial_path =
                     (ibd_mode && ecdsa_collect_n < 2) || total_inputs < SMALL_BLOCK_THRESHOLD;
                 let check_results = {
-                    let rayon_session = Arc::new(BlockSessionContext {
-                        block: Arc::clone(&block_arc),
+                    let rayon_session = Arc::new(UnifiedSessionContext {
+                        block_source: session_block_source,
                         prevout_values_buffer: Arc::clone(&prevout_values_buffer),
                         script_pubkey_indices_buffer: Arc::clone(&script_pubkey_indices_buffer),
                         script_pubkey_buffer: Arc::clone(&script_pubkey_buffer),
-                        witness_buffer: Arc::clone(&witness_buffer),
                         tx_contexts: Arc::clone(&tx_contexts_arc),
                         #[cfg(feature = "production")]
                         ecdsa_sub_counters: Arc::clone(&ecdsa_sub_counters),
@@ -1378,7 +1354,11 @@ fn validate_production_transactions<'a, 'b>(
                             let session = rayon_session.as_ref();
                             let buffer = session.script_pubkey_buffer.as_slice();
                             let ctx = &session.tx_contexts[c.tx_ctx_idx];
-                            let tx = &session.block.transactions[ctx.tx_index];
+                            let tx = session.block_source.tx(ctx.tx_index);
+                            let input_ss = tx
+                                .input(c.input_idx)
+                                .map(|inp| inp.script_sig())
+                                .unwrap_or(&[]);
                             let flags = ctx.flags;
                             // BIP141: a non-empty witness on these legacy shapes is
                             // SCRIPT_ERR_WITNESS_UNEXPECTED. Decline the fast path.
@@ -1386,9 +1366,8 @@ fn validate_production_transactions<'a, 'b>(
                                 & crate::script::flags::SCRIPT_VERIFY_WITNESS)
                                 != 0
                                 && session
-                                    .witness_buffer
-                                    .get(ctx.tx_index)
-                                    .and_then(|w| w.get(c.input_idx))
+                                    .block_source
+                                    .witness_stack(ctx.tx_index, c.input_idx)
                                     .is_some_and(|w| !w.is_empty());
                             let height = session.height;
                             let network = session.network;
@@ -1411,10 +1390,7 @@ fn validate_production_transactions<'a, 'b>(
                             // Gate: script_sig must parse as exactly <sig> (1 push).
                             if !unexpected_witness
                                 && crate::script::canonical_p2pk_pubkey(script_pubkey).is_some()
-                                && crate::script::parse_p2pk_script_sig(
-                                    tx.inputs[c.input_idx].script_sig.as_slice(),
-                                )
-                                .is_some()
+                                && crate::script::parse_p2pk_script_sig(input_ss).is_some()
                             {
                                 #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
                                 let collect = session
@@ -1423,8 +1399,8 @@ fn validate_production_transactions<'a, 'b>(
                                     .map(|col| (col.as_ref(), ctx.ecdsa_index_base + c.input_idx));
                                 #[cfg(all(feature = "production", feature = "profile"))]
                                 let _arm_t0 = std::time::Instant::now();
-                                let out = crate::script::verify_p2pk_inline(
-                                    tx.inputs[c.input_idx].script_sig.as_slice(),
+                                let out = crate::script::verify_p2pk_inline_ref(
+                                    input_ss,
                                     script_pubkey,
                                     flags,
                                     tx,
@@ -1465,10 +1441,7 @@ fn validate_production_transactions<'a, 'b>(
                                 && script_pubkey[2] == PUSH_20_BYTES
                                 && script_pubkey[23] == OP_EQUALVERIFY
                                 && last_byte == OP_CHECKSIG
-                                && crate::script::parse_p2pkh_script_sig(
-                                    tx.inputs[c.input_idx].script_sig.as_slice(),
-                                )
-                                .is_some()
+                                && crate::script::parse_p2pkh_script_sig(input_ss).is_some()
                             {
                                 #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
                                 let collect = session
@@ -1491,8 +1464,8 @@ fn validate_production_transactions<'a, 'b>(
                                     .flatten();
                                 #[cfg(all(feature = "production", feature = "profile"))]
                                 let _arm_t0 = std::time::Instant::now();
-                                let out = crate::script::verify_p2pkh_inline(
-                                    tx.inputs[c.input_idx].script_sig.as_slice(),
+                                let out = crate::script::verify_p2pkh_inline_ref(
+                                    input_ss,
                                     script_pubkey,
                                     flags,
                                     tx,
@@ -1534,7 +1507,7 @@ fn validate_production_transactions<'a, 'b>(
                                 && script_pubkey[1] == PUSH_20_BYTES
                                 && script_pubkey[22] == OP_EQUAL
                             {
-                                let ss = tx.inputs[c.input_idx].script_sig.as_slice();
+                                let ss = input_ss;
                                 // push(22) ‖ OP_0 ‖ PUSH_20 ‖ <20-byte program>
                                 let nested_p2wpkh_redeem = ss.len() == 23
                                     && ss[0] == 22
@@ -1542,10 +1515,9 @@ fn validate_production_transactions<'a, 'b>(
                                     && ss[2] == PUSH_20_BYTES;
                                 if nested_p2wpkh_redeem {
                                     if let Some(witness) = session
-                                        .witness_buffer
-                                        .get(ctx.tx_index)
-                                        .and_then(|w| w.get(c.input_idx))
-                                        .filter(|w| !is_witness_empty(w))
+                                        .block_source
+                                        .witness_stack(ctx.tx_index, c.input_idx)
+                                        .filter(|w| !w.is_empty())
                                         .filter(|w| w.len() == 2)
                                     {
                                         #[cfg(all(
@@ -1562,7 +1534,7 @@ fn validate_production_transactions<'a, 'b>(
                                             prevout_slice.get(c.input_idx).copied().unwrap_or(0);
                                         #[cfg(all(feature = "production", feature = "profile"))]
                                         let _arm_t0 = std::time::Instant::now();
-                                        let out = crate::script::verify_p2wpkh_in_p2sh_inline(
+                                        let out = crate::script::verify_p2wpkh_in_p2sh_inline_ref(
                                             ss,
                                             witness,
                                             script_pubkey,
@@ -1604,13 +1576,12 @@ fn validate_production_transactions<'a, 'b>(
                                 && spk_len == 22
                                 && script_pubkey[0] == OP_0
                                 && script_pubkey[1] == PUSH_20_BYTES
-                                && tx.inputs[c.input_idx].script_sig.is_empty()
+                                && input_ss.is_empty()
                             {
                                 if let Some(witness) = session
-                                    .witness_buffer
-                                    .get(ctx.tx_index)
-                                    .and_then(|w| w.get(c.input_idx))
-                                    .filter(|w| !is_witness_empty(w))
+                                    .block_source
+                                    .witness_stack(ctx.tx_index, c.input_idx)
+                                    .filter(|w| !w.is_empty())
                                     .filter(|w| w.len() == 2)
                                 {
                                     #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
@@ -1626,7 +1597,7 @@ fn validate_production_transactions<'a, 'b>(
                                         prevout_slice.get(c.input_idx).copied().unwrap_or(0);
                                     #[cfg(all(feature = "production", feature = "profile"))]
                                     let _arm_t0 = std::time::Instant::now();
-                                    let out = crate::script::verify_p2wpkh_inline(
+                                    let out = crate::script::verify_p2wpkh_inline_ref(
                                         witness,
                                         script_pubkey,
                                         flags,
@@ -1669,7 +1640,7 @@ fn validate_production_transactions<'a, 'b>(
                                 && script_pubkey[1] == PUSH_20_BYTES
                                 && script_pubkey[22] == OP_EQUAL
                             {
-                                let ss = tx.inputs[c.input_idx].script_sig.as_slice();
+                                let ss = input_ss;
                                 // push(34) ‖ OP_0 ‖ PUSH_32 ‖ <32-byte program>
                                 let nested_p2wsh = ss.len() == 35
                                     && ss[0] == 34
@@ -1677,10 +1648,9 @@ fn validate_production_transactions<'a, 'b>(
                                     && ss[2] == PUSH_32_BYTES;
                                 if nested_p2wsh {
                                     if let Some(witness) = session
-                                        .witness_buffer
-                                        .get(ctx.tx_index)
-                                        .and_then(|w| w.get(c.input_idx))
-                                        .filter(|w| !is_witness_empty(w))
+                                        .block_source
+                                        .witness_stack(ctx.tx_index, c.input_idx)
+                                        .filter(|w| !w.is_empty())
                                     {
                                         let pv = session.prevout_values_buffer.as_slice();
                                         let spi = session.script_pubkey_indices_buffer.as_slice();
@@ -1701,7 +1671,7 @@ fn validate_production_transactions<'a, 'b>(
                                         let _arm_t0 = std::time::Instant::now();
                                         if let Some(result) =
                                             crate::script::try_verify_p2wsh_in_p2sh_fast_path(
-                                                &tx.inputs[c.input_idx].script_sig,
+                                                input_ss,
                                                 script_pubkey,
                                                 witness,
                                                 flags,
@@ -1778,7 +1748,7 @@ fn validate_production_transactions<'a, 'b>(
                                 #[cfg(all(feature = "production", feature = "profile"))]
                                 let _arm_t0 = std::time::Instant::now();
                                 if let Some(result) = crate::script::try_verify_p2sh_multisig_ibd(
-                                    &tx.inputs[c.input_idx].script_sig,
+                                    input_ss,
                                     script_pubkey,
                                     flags,
                                     tx,
@@ -1829,7 +1799,7 @@ fn validate_production_transactions<'a, 'b>(
                                 .and_then(|opt| opt.as_ref())
                                 .map(|cell| {
                                     cell.get_or_init(|| {
-                                        crate::taproot::Bip341PrecomputedHashes::compute(
+                                        crate::taproot::Bip341PrecomputedHashes::compute_ref(
                                             tx,
                                             prevout_slice,
                                             &refs,
@@ -1838,7 +1808,7 @@ fn validate_production_transactions<'a, 'b>(
                                 });
                             let _bip341_guard =
                                 crate::taproot::Bip341ActiveGuard::enter(bip341_ref);
-                            let valid = crate::checkqueue::ScriptCheckQueue::run_check_with_refs(
+                            let valid = crate::checkqueue::ScriptCheckQueue::run_check_unified_with_refs(
                                 c,
                                 session,
                                 ctx,
@@ -1851,7 +1821,7 @@ fn validate_production_transactions<'a, 'b>(
                             )?;
                             #[cfg(all(feature = "production", feature = "profile"))]
                             {
-                                let ss = tx.inputs[c.input_idx].script_sig.as_slice();
+                                let ss = input_ss;
                                 let kind = if spk_len == 23
                                     && script_pubkey[0] == OP_HASH160
                                     && script_pubkey[1] == PUSH_20_BYTES
@@ -1914,14 +1884,17 @@ fn validate_production_transactions<'a, 'b>(
                                         continue;
                                     }
                                 };
-                                let tx = &session.block.transactions[ctx.tx_index];
+                                let tx = session.block_source.tx(ctx.tx_index);
+                                let input_ss = tx
+                                    .input(c.input_idx)
+                                    .map(|inp| inp.script_sig())
+                                    .unwrap_or(&[]);
                                 let flags_s = ctx.flags;
                                 let unexpected_witness =
                                     (flags_s & crate::script::flags::SCRIPT_VERIFY_WITNESS) != 0
                                         && session
-                                            .witness_buffer
-                                            .get(ctx.tx_index)
-                                            .and_then(|w| w.get(c.input_idx))
+                                            .block_source
+                                            .witness_stack(ctx.tx_index, c.input_idx)
                                             .is_some_and(|w| !w.is_empty());
                                 let s = c.spk_offset as usize;
                                 let l = c.spk_len as usize;
@@ -1939,10 +1912,7 @@ fn validate_production_transactions<'a, 'b>(
                                 // P2PK fast path: push opcode equals the key length, then OP_CHECKSIG.
                                 if !unexpected_witness
                                     && crate::script::canonical_p2pk_pubkey(script_pubkey).is_some()
-                                    && crate::script::parse_p2pk_script_sig(
-                                        tx.inputs[c.input_idx].script_sig.as_slice(),
-                                    )
-                                    .is_some()
+                                    && crate::script::parse_p2pk_script_sig(input_ss).is_some()
                                 {
                                     #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
                                     let collect = session.ecdsa_collector.as_ref().map(|col| {
@@ -1951,8 +1921,8 @@ fn validate_production_transactions<'a, 'b>(
                                     #[cfg(all(feature = "production", feature = "profile"))]
                                     let _arm_t0 = std::time::Instant::now();
                                     serial_results.push(
-                                        crate::script::verify_p2pk_inline(
-                                            tx.inputs[c.input_idx].script_sig.as_slice(),
+                                        crate::script::verify_p2pk_inline_ref(
+                                            input_ss,
                                             script_pubkey,
                                             flags_s,
                                             tx,
@@ -1993,9 +1963,7 @@ fn validate_production_transactions<'a, 'b>(
                                     && last_byte == OP_CHECKSIG
                                 {
                                     if let Some((sig_b, pk_b)) =
-                                        crate::script::parse_p2pkh_script_sig(
-                                            tx.inputs[c.input_idx].script_sig.as_slice(),
-                                        )
+                                        crate::script::parse_p2pkh_script_sig(input_ss)
                                     {
                                         #[cfg(all(
                                             feature = "production",
@@ -2021,7 +1989,7 @@ fn validate_production_transactions<'a, 'b>(
                                         #[cfg(all(feature = "production", feature = "profile"))]
                                         let _arm_t0 = std::time::Instant::now();
                                         serial_results.push(
-                                            crate::script::verify_p2pkh_inline_parsed(
+                                            crate::script::verify_p2pkh_inline_parsed_ref(
                                                 sig_b,
                                                 pk_b,
                                                 script_pubkey,
@@ -2071,17 +2039,16 @@ fn validate_production_transactions<'a, 'b>(
                                     && script_pubkey[1] == PUSH_20_BYTES
                                     && script_pubkey[22] == OP_EQUAL
                                 {
-                                    let ss = tx.inputs[c.input_idx].script_sig.as_slice();
+                                    let ss = input_ss;
                                     let nested_p2wpkh_redeem = ss.len() == 23
                                         && ss[0] == 22
                                         && ss[1] == OP_0
                                         && ss[2] == PUSH_20_BYTES;
                                     if nested_p2wpkh_redeem {
                                         if let Some(witness) = session
-                                            .witness_buffer
-                                            .get(ctx.tx_index)
-                                            .and_then(|w| w.get(c.input_idx))
-                                            .filter(|w| !is_witness_empty(w))
+                                            .block_source
+                                            .witness_stack(ctx.tx_index, c.input_idx)
+                                            .filter(|w| !w.is_empty())
                                             .filter(|w| w.len() == 2)
                                         {
                                             #[cfg(all(
@@ -2107,7 +2074,7 @@ fn validate_production_transactions<'a, 'b>(
                                             ))]
                                             let _arm_t0 = std::time::Instant::now();
                                             serial_results.push(
-                                                crate::script::verify_p2wpkh_in_p2sh_inline(
+                                                crate::script::verify_p2wpkh_in_p2sh_inline_ref(
                                                     ss,
                                                     witness,
                                                     script_pubkey,
@@ -2155,13 +2122,12 @@ fn validate_production_transactions<'a, 'b>(
                                     && spk_len == 22
                                     && script_pubkey[0] == OP_0
                                     && script_pubkey[1] == PUSH_20_BYTES
-                                    && tx.inputs[c.input_idx].script_sig.is_empty()
+                                    && input_ss.is_empty()
                                 {
                                     if let Some(witness) = session
-                                        .witness_buffer
-                                        .get(ctx.tx_index)
-                                        .and_then(|w| w.get(c.input_idx))
-                                        .filter(|w| !is_witness_empty(w))
+                                        .block_source
+                                        .witness_stack(ctx.tx_index, c.input_idx)
+                                        .filter(|w| !w.is_empty())
                                         .filter(|w| w.len() == 2)
                                     {
                                         #[cfg(all(
@@ -2180,7 +2146,7 @@ fn validate_production_transactions<'a, 'b>(
                                         #[cfg(all(feature = "production", feature = "profile"))]
                                         let _arm_t0 = std::time::Instant::now();
                                         serial_results.push(
-                                            crate::script::verify_p2wpkh_inline(
+                                            crate::script::verify_p2wpkh_inline_ref(
                                                 witness,
                                                 script_pubkey,
                                                 flags_s,
@@ -2228,7 +2194,7 @@ fn validate_production_transactions<'a, 'b>(
                                     && script_pubkey[1] == PUSH_20_BYTES
                                     && script_pubkey[22] == OP_EQUAL
                                 {
-                                    let ss = tx.inputs[c.input_idx].script_sig.as_slice();
+                                    let ss = input_ss;
                                     // push(34) ‖ OP_0 ‖ PUSH_32 ‖ <32-byte program>
                                     let nested_p2wsh = ss.len() == 35
                                         && ss[0] == 34
@@ -2236,10 +2202,9 @@ fn validate_production_transactions<'a, 'b>(
                                         && ss[2] == PUSH_32_BYTES;
                                     if nested_p2wsh {
                                         if let Some(witness) = session
-                                            .witness_buffer
-                                            .get(ctx.tx_index)
-                                            .and_then(|w| w.get(c.input_idx))
-                                            .filter(|w| !is_witness_empty(w))
+                                            .block_source
+                                            .witness_stack(ctx.tx_index, c.input_idx)
+                                            .filter(|w| !w.is_empty())
                                         {
                                             let (pv_base, pv_count) = ctx.prevout_values_range;
                                             let prevout_slice = &pv[pv_base..][..pv_count];
@@ -2264,7 +2229,7 @@ fn validate_production_transactions<'a, 'b>(
                                             let _arm_t0 = std::time::Instant::now();
                                             if let Some(result) =
                                                 crate::script::try_verify_p2wsh_in_p2sh_fast_path(
-                                                    &tx.inputs[c.input_idx].script_sig,
+                                                    input_ss,
                                                     script_pubkey,
                                                     witness,
                                                     flags_s,
@@ -2343,7 +2308,7 @@ fn validate_production_transactions<'a, 'b>(
                                     }
                                     if let Some(result) =
                                         crate::script::try_verify_p2sh_multisig_ibd(
-                                            &tx.inputs[c.input_idx].script_sig,
+                                            input_ss,
                                             script_pubkey,
                                             flags_s,
                                             tx,
@@ -2374,24 +2339,23 @@ fn validate_production_transactions<'a, 'b>(
                                     }
                                 }
                                 // Direct P2TR (Taproot key-path + P2PK script-path) IBD arm:
-                                // bypasses `ScriptCheckQueue::run_check_with_refs` + legacy
+                                // bypasses `ScriptCheckQueue::run_check_unified_with_refs` + legacy
                                 // fast-path cascade on 30–60% of post-Taproot inputs while
                                 // reusing the per-tx `Bip341PrecomputedHashes` slot.
                                 if !crate::script::fast_paths_disabled()
                                     && spk_len == 34
                                     && script_pubkey[0] == OP_1
                                     && script_pubkey[1] == PUSH_32_BYTES
-                                    && tx.inputs[c.input_idx].script_sig.is_empty()
+                                    && input_ss.is_empty()
                                     && crate::script::taproot_script_flags(flags_s)
                                     && session
                                         .activation
                                         .is_fork_active(ForkId::Taproot, block_height_s)
                                 {
                                     if let Some(witness) = session
-                                        .witness_buffer
-                                        .get(ctx.tx_index)
-                                        .and_then(|w| w.get(c.input_idx))
-                                        .filter(|w| !is_witness_empty(w))
+                                        .block_source
+                                        .witness_stack(ctx.tx_index, c.input_idx)
+                                        .filter(|w| !w.is_empty())
                                     {
                                         let (pv_base, pv_count) = ctx.prevout_values_range;
                                         let prevout_slice = &pv[pv_base..][..pv_count];
@@ -2414,7 +2378,7 @@ fn validate_production_transactions<'a, 'b>(
                                             .and_then(|opt| opt.as_ref())
                                             .map(|cell| {
                                                 cell.get_or_init(|| {
-                                                    crate::taproot::Bip341PrecomputedHashes::compute(
+                                                    crate::taproot::Bip341PrecomputedHashes::compute_ref(
                                                         tx,
                                                         prevout_slice,
                                                         &refs_buf,
@@ -2425,7 +2389,7 @@ fn validate_production_transactions<'a, 'b>(
                                             crate::taproot::Bip341ActiveGuard::enter(bip341_ref);
                                         let p2tr_res =
                                             crate::script::try_verify_p2tr_keypath_fast_path(
-                                                &tx.inputs[c.input_idx].script_sig,
+                                                input_ss,
                                                 script_pubkey,
                                                 witness,
                                                 flags_s,
@@ -2439,7 +2403,7 @@ fn validate_production_transactions<'a, 'b>(
                                             )
                                             .or_else(|| {
                                                 crate::script::try_verify_p2tr_scriptpath_p2pk_fast_path(
-                                                    &tx.inputs[c.input_idx].script_sig,
+                                                    input_ss,
                                                     script_pubkey,
                                                     witness,
                                                     flags_s,
@@ -2494,7 +2458,7 @@ fn validate_production_transactions<'a, 'b>(
                                     .and_then(|opt| opt.as_ref())
                                     .map(|cell| {
                                         cell.get_or_init(|| {
-                                            crate::taproot::Bip341PrecomputedHashes::compute(
+                                            crate::taproot::Bip341PrecomputedHashes::compute_ref(
                                                 tx,
                                                 prevout_slice,
                                                 &refs_buf,
@@ -2504,7 +2468,7 @@ fn validate_production_transactions<'a, 'b>(
                                 let _bip341_guard =
                                     crate::taproot::Bip341ActiveGuard::enter(bip341_ref);
                                 let valid =
-                                    crate::checkqueue::ScriptCheckQueue::run_check_with_refs(
+                                    crate::checkqueue::ScriptCheckQueue::run_check_unified_with_refs(
                                         c,
                                         session,
                                         ctx,
@@ -2517,7 +2481,7 @@ fn validate_production_transactions<'a, 'b>(
                                     );
                                 #[cfg(all(feature = "production", feature = "profile"))]
                                 {
-                                    let ss = tx.inputs[c.input_idx].script_sig.as_slice();
+                                    let ss = input_ss;
                                     let kind = if spk_len == 23
                                         && script_pubkey[0] == OP_HASH160
                                         && script_pubkey[1] == PUSH_20_BYTES
@@ -2642,12 +2606,12 @@ fn validate_production_transactions<'a, 'b>(
 
         // Sequential application (write operations) — must be sequential
         // NOTE: Use block_arc (block moved into parallel block at 741)
-        if validation_results.len() != block_arc.transactions.len() {
+        if validation_results.len() != block.tx_count() {
             return Err(ConsensusError::BlockValidation(
                 format!(
                     "Validation results count {} must match transaction count {}",
                     validation_results.len(),
-                    block_arc.transactions.len()
+                    block.tx_count()
                 )
                 .into(),
             ));
@@ -2696,11 +2660,10 @@ fn validate_production_transactions<'a, 'b>(
         #[cfg(all(feature = "production", feature = "profile"))]
         let validation_elapsed = validation_start.elapsed();
         #[cfg(all(feature = "production", feature = "profile"))]
-        let total_inputs: usize = block_arc
-            .transactions
-            .iter()
-            .filter(|tx| !is_coinbase(tx))
-            .map(|tx| tx.inputs.len())
+        let total_inputs: usize = block
+            .txs()
+            .filter(|tx| !tx.is_coinbase())
+            .map(|tx| tx.input_count())
             .sum();
         #[cfg(all(feature = "production", feature = "profile"))]
         {
@@ -2980,7 +2943,7 @@ fn validate_production_transactions<'a, 'b>(
                     total_input_lookup_time,
                     total_check_tx_inputs_time,
                     total_overlay_apply_time,
-                    block_arc.transactions.len(),
+                    block.tx_count(),
                     total_inputs,
                     schnorr_sig_count,
                     script_checks_queued_count
@@ -3009,7 +2972,7 @@ fn validate_production_transactions<'a, 'b>(
                             check_inputs_pct,
                             overlay_pct,
                             structure_pct,
-                            block_arc.transactions.len(),
+                            block.tx_count(),
                             total_inputs
                         );
                     }
@@ -3024,7 +2987,7 @@ fn validate_production_transactions<'a, 'b>(
                             check_inputs_pct,
                             overlay_pct,
                             structure_pct,
-                            block_arc.transactions.len(),
+                            block.tx_count(),
                             total_inputs
                         );
                     }
@@ -3050,13 +3013,95 @@ fn validate_production_transactions<'a, 'b>(
 pub(crate) fn connect_block_inner<'a>(
     block: &Block,
     witnesses: &[Vec<Witness>],
-    mut utxo_set: UtxoSet,
+    utxo_set: UtxoSet,
     witnesses_arc: Option<&std::sync::Arc<Vec<Vec<Witness>>>>,
     height: Natural,
     context: &BlockValidationContext,
     bip30_index: Option<&mut crate::bip_validation::Bip30Index>,
     precomputed_tx_ids: Option<&'a [Hash]>,
     block_arc: Option<std::sync::Arc<Block>>,
+    ibd_mode: bool,
+    collect_undo: bool,
+    best_header_chainwork: Option<crate::pow::U256>,
+    ibd_utxo_lookup: Option<&dyn crate::utxo_overlay::UtxoLookup>,
+    assume_valid_pin_connected: bool,
+    assume_valid_buried: bool,
+) -> Result<(
+    ValidationResult,
+    UtxoSet,
+    Cow<'a, [Hash]>,
+    crate::reorganization::BlockUndoLog,
+    Option<UtxoDelta>,
+)> {
+    // Reject mismatched non-empty witness row count before expanding legacy empty witness slice.
+    if !witnesses.is_empty() && witnesses.len() != block.transactions.len() {
+        return invalid_block_result(
+            utxo_set,
+            &[],
+            format!(
+                "Witness count {} must match transaction count {} (or pass empty witness matrix for legacy)",
+                witnesses.len(),
+                block.transactions.len()
+            ),
+        );
+    }
+
+    // Empty `witnesses` means "no witness stacks" from legacy/non-witness callers.
+    // Expand to one empty stack per input so weight, script checks, and witness
+    // commitment logic all use `witnesses.len() == block.transactions.len()`.
+    let witness_row_fallback: Option<Vec<Vec<Witness>>> =
+        if witnesses.is_empty() && !block.transactions.is_empty() {
+            Some(
+                block
+                    .transactions
+                    .iter()
+                    .map(|tx| vec![Witness::new(); tx.inputs.len()])
+                    .collect(),
+            )
+        } else {
+            None
+        };
+    let witnesses_arc = if witness_row_fallback.is_some() {
+        None
+    } else {
+        witnesses_arc
+    };
+    let witnesses: &[Vec<Witness>] = witness_row_fallback.as_deref().unwrap_or(witnesses);
+
+    connect_block_inner_ref(
+        blvm_primitives::BlockRef::from_owned(block, witnesses),
+        ConnectBlockArcSource::Owned {
+            block_arc,
+            witnesses,
+            witnesses_arc,
+        },
+        utxo_set,
+        height,
+        context,
+        bip30_index,
+        precomputed_tx_ids,
+        ibd_mode,
+        collect_undo,
+        best_header_chainwork,
+        ibd_utxo_lookup,
+        assume_valid_pin_connected,
+        assume_valid_buried,
+    )
+}
+
+/// Unified zero-copy block connection operating on [`blvm_primitives::BlockRef`].
+///
+/// Both owned `&Block` (via [`connect_block_inner`]) and zero-copy `&Arc<FlatBlock>`
+/// (via [`super::connect_block_ibd_flat_with_undo`]) execute the exact same consensus logic.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn connect_block_inner_ref<'a>(
+    block: blvm_primitives::BlockRef<'_>,
+    block_source: ConnectBlockArcSource<'_>,
+    mut utxo_set: UtxoSet,
+    height: Natural,
+    context: &BlockValidationContext,
+    bip30_index: Option<&mut crate::bip_validation::Bip30Index>,
+    precomputed_tx_ids: Option<&'a [Hash]>,
     ibd_mode: bool,
     collect_undo: bool,
     best_header_chainwork: Option<crate::pow::U256>,
@@ -3088,64 +3133,22 @@ pub(crate) fn connect_block_inner<'a>(
             "UTXO set size exceeds maximum".into(),
         ));
     }
-    if !witnesses.is_empty() && witnesses.len() != block.transactions.len() {
-        return invalid_block_result(
-            utxo_set,
-            &[],
-            format!(
-                "Witness count {} must match transaction count {} (or pass empty witness matrix for legacy)",
-                witnesses.len(),
-                block.transactions.len()
-            ),
-        );
-    }
-
-    // Empty `witnesses` means "no witness stacks" from legacy/non-witness callers.
-    // Expand to one empty stack per input so weight, script checks, and witness
-    // commitment logic all use `witnesses.len() == block.transactions.len()`.
-    // An empty row (zero stacks) is a mismatched witness and fails the weight check.
-    // Drop `witnesses_arc` when expanding: callers may pass a shared empty Arc (wrong length).
-    let witness_row_fallback: Option<Vec<Vec<Witness>>> =
-        if witnesses.is_empty() && !block.transactions.is_empty() {
-            Some(
-                block
-                    .transactions
-                    .iter()
-                    .map(|tx| vec![Witness::new(); tx.inputs.len()])
-                    .collect(),
-            )
-        } else {
-            None
-        };
-    let witnesses_arc = if witness_row_fallback.is_some() {
-        None
-    } else {
-        witnesses_arc
-    };
-    let witnesses: &[Vec<Witness>] = witness_row_fallback.as_deref().unwrap_or(witnesses);
-
-    // Note: Header validation is handled by validate_block_header() below,
-    // not by assertions, to allow tests to verify validation behavior
-    // We only assert on values that are truly programming errors, not validation errors
 
     // Check block size and transaction count before validation
     #[cfg(feature = "production")]
     {
         // Quick reject: empty block (invalid)
-        if block.transactions.is_empty() {
+        if block.tx_count() == 0 {
             return invalid_block_result(utxo_set, &[], "Block has no transactions");
         }
 
         // Quick reject: impossible tx count (before expensive validation). Real limit is weight;
         // use the same weight-derived ceiling as `compute_block_tx_ids` / parallel batch paths.
-        if block.transactions.len() > crate::constants::MAX_TRANSACTIONS_PER_BLOCK {
+        if block.tx_count() > crate::constants::MAX_TRANSACTIONS_PER_BLOCK {
             return invalid_block_result(
                 utxo_set,
                 &[],
-                format!(
-                    "Block has too many transactions: {}",
-                    block.transactions.len()
-                ),
+                format!("Block has too many transactions: {}", block.tx_count()),
             );
         }
     }
@@ -3153,7 +3156,7 @@ pub(crate) fn connect_block_inner<'a>(
     #[cfg(feature = "profile")]
     let _fn_start = std::time::Instant::now();
     // 1. Validate block header (cheap — defer tx_ids until after)
-    if !header::validate_block_header(&block.header, time_context.as_ref())? {
+    if !header::validate_block_header(block.header(), time_context.as_ref())? {
         return invalid_block_result(utxo_set, &[], "Invalid block header");
     }
 
@@ -3161,18 +3164,19 @@ pub(crate) fn connect_block_inner<'a>(
         match crate::pow::next_required_bits(
             network,
             height,
-            block.header.timestamp,
+            block.header().timestamp,
             lookup.as_ref(),
         ) {
             Ok(None) => {}
-            Ok(Some(required)) if block.header.bits == required => {}
+            Ok(Some(required)) if block.header().bits == required => {}
             Ok(Some(required)) => {
                 return invalid_block_result(
                     utxo_set,
                     &[],
                     format!(
                         "Block bits {:#x} do not match required work {:#x}",
-                        block.header.bits, required
+                        block.header().bits,
+                        required
                     ),
                 );
             }
@@ -3189,7 +3193,7 @@ pub(crate) fn connect_block_inner<'a>(
         if network == crate::types::Network::Testnet4 && height > 0 && height % 2016 == 0 {
             if let Some((_, parent_time)) = lookup.as_ref()(height - 1) {
                 const MAX_TIMEWARP: u64 = 600;
-                if block.header.timestamp < parent_time.saturating_sub(MAX_TIMEWARP) {
+                if block.header().timestamp < parent_time.saturating_sub(MAX_TIMEWARP) {
                     return invalid_block_result(
                         utxo_set,
                         &[],
@@ -3200,13 +3204,13 @@ pub(crate) fn connect_block_inner<'a>(
         }
     }
 
-    if !crate::pow::check_proof_of_work(&block.header).unwrap_or(false) {
+    if !crate::pow::check_proof_of_work(block.header()).unwrap_or(false) {
         return invalid_block_result(utxo_set, &[], "Block header failed proof of work");
     }
 
     // BIP54 timewarp: at period boundaries require boundary timestamps and enforce rules
     if !crate::bip_validation::check_bip54_timewarp(
-        &block.header,
+        block.header(),
         height,
         bip54_boundary.as_ref(),
         bip54_active,
@@ -3216,8 +3220,9 @@ pub(crate) fn connect_block_inner<'a>(
 
     // Check block weight (DoS prevention)
     // This must be done before expensive transaction validation
-    use crate::segwit::calculate_block_weight_from_nested;
-    let block_weight = calculate_block_weight_from_nested(block, witnesses)?;
+    let block_weight = block
+        .block_weight()
+        .map_err(|e| ConsensusError::BlockValidation(e.to_string().into()))?;
     if block_weight == 0 {
         return invalid_block_result(utxo_set, &[], "Block weight must be positive");
     }
@@ -3241,16 +3246,19 @@ pub(crate) fn connect_block_inner<'a>(
     }
 
     // Optional: Serialization size validation (debug builds only, matches libbitcoin-consensus)
-    // This is a defensive check for externally-provided blocks to ensure serialized size matches expected.
-    // Most callers construct blocks from deserialized data, so this is optional.
     #[cfg(debug_assertions)]
     {
-        use crate::serialization::block::serialize_block_with_witnesses;
-        let serialized_size = serialize_block_with_witnesses(block, witnesses, true).len();
-        // Note: We don't have a provided_size parameter, so we just verify serialization works
-        // In production, if receiving pre-serialized blocks, validate: serialized_size == provided_size
-        // Use MAX_BLOCK_SERIALIZED_SIZE (4MB) for serialized size check
         const MAX_BLOCK_SERIALIZED_SIZE: usize = 4_000_000; // 4MB
+        let serialized_size = match block {
+            blvm_primitives::BlockRef::Flat(flat) => flat.bytes_consumed(),
+            blvm_primitives::BlockRef::Owned {
+                block: b,
+                witnesses: w,
+            } => {
+                use crate::serialization::block::serialize_block_with_witnesses;
+                serialize_block_with_witnesses(b, w, true).len()
+            }
+        };
         debug_assert!(
             serialized_size <= MAX_BLOCK_SERIALIZED_SIZE,
             "Serialized block size {serialized_size} exceeds MAX_BLOCK_SERIALIZED_SIZE {MAX_BLOCK_SERIALIZED_SIZE}"
@@ -3259,14 +3267,15 @@ pub(crate) fn connect_block_inner<'a>(
 
     // BIP90: height-dependent version floors. Version 0 is valid before BIP34.
     // CRITICAL: This check MUST be called - see tests/integration/bip_enforcement_tests.rs
-    let bip90_result = crate::bip_validation::check_bip90(block.header.version, height, context)?;
+    let bip90_result = crate::bip_validation::check_bip90(block.header().version, height, context)?;
     if !bip90_result {
         return invalid_block_result(
             utxo_set,
             &[],
             format!(
                 "BIP90: Block version {} invalid at height {}",
-                block.header.version, height
+                block.header().version,
+                height
             ),
         );
     }
@@ -3280,10 +3289,10 @@ pub(crate) fn connect_block_inner<'a>(
     let tx_ids_cow: Cow<'a, [Hash]> = match precomputed_tx_ids {
         Some(s) => Cow::Borrowed(s),
         None => {
-            if block.transactions.is_empty() {
+            if block.tx_count() == 0 {
                 Cow::Owned(vec![])
             } else {
-                Cow::Owned(crate::block::compute_block_tx_ids(block))
+                Cow::Owned(block.compute_tx_ids())
             }
         }
     };
@@ -3294,7 +3303,7 @@ pub(crate) fn connect_block_inner<'a>(
     // root matches but mutation detected (CVE-2012-2459 duplicate-tx attack).
     let (computed_merkle_root, merkle_mutated) =
         crate::mining::compute_merkle_root_and_mutated(tx_ids)?;
-    if computed_merkle_root != block.header.merkle_root {
+    if computed_merkle_root != block.header().merkle_root {
         return invalid_block_result(
             utxo_set,
             &[],
@@ -3313,7 +3322,7 @@ pub(crate) fn connect_block_inner<'a>(
 
     // BIP30: a transaction id that still has an unspent output.
     // CRITICAL: This check MUST be called - see tests/integration/bip_enforcement_tests.rs
-    if block.transactions.is_empty() {
+    if block.tx_count() == 0 {
         return invalid_block_result(
             utxo_set,
             &[],
@@ -3325,7 +3334,7 @@ pub(crate) fn connect_block_inner<'a>(
         height,
         context.bip34_hash_matches,
     );
-    let bip30_result = crate::bip_validation::check_bip30(
+    let bip30_result = crate::bip_validation::check_bip30_ref(
         block,
         &utxo_set,
         bip30_index.as_deref(),
@@ -3336,7 +3345,7 @@ pub(crate) fn connect_block_inner<'a>(
     )?;
     #[cfg(any(debug_assertions, feature = "runtime-invariants"))]
     debug_assert!(
-        bip30_result || !block.transactions.is_empty(),
+        bip30_result || block.tx_count() > 0,
         "BIP30 check was called but returned false - this should be handled below"
     );
     if !bip30_result {
@@ -3346,7 +3355,7 @@ pub(crate) fn connect_block_inner<'a>(
     // BIP34: Block height in coinbase (only after activation)
     // CRITICAL: This check MUST be called - see tests/integration/bip_enforcement_tests.rs
     // If this check is removed, integration tests will fail
-    let bip34_result = crate::bip_validation::check_bip34(block, height, context)?;
+    let bip34_result = crate::bip_validation::check_bip34_ref(block, height, context)?;
     if !bip34_result {
         return invalid_block_result(
             utxo_set,
@@ -3357,18 +3366,18 @@ pub(crate) fn connect_block_inner<'a>(
 
     // BIP54: Consensus Cleanup (activation-gated)
     if bip54_active {
-        let Some(coinbase) = block.transactions.first() else {
+        let Some(coinbase) = block.tx(0) else {
             return invalid_block_result(utxo_set, &[], "Block has no transactions");
         };
-        if !crate::bip_validation::check_bip54_coinbase(coinbase, height) {
+        if !crate::bip_validation::check_bip54_coinbase_ref(coinbase, height) {
             return invalid_block_result(
                 utxo_set,
                 &[],
                 "BIP54: Coinbase must have nLockTime = height - 1 and nSequence != 0xffffffff",
             );
         }
-        for tx in block.transactions.iter().skip(1) {
-            if !crate::bip_validation::check_bip54_tx_stripped_size(tx) {
+        for tx in block.txs().skip(1) {
+            if !crate::bip_validation::check_bip54_tx_stripped_size_ref(tx) {
                 return invalid_block_result(
                     utxo_set,
                     &[],
@@ -3379,14 +3388,14 @@ pub(crate) fn connect_block_inner<'a>(
     }
 
     // Validate witnesses length matches transactions length (post legacy expansion).
-    if witnesses.len() != block.transactions.len() {
+    if block.witness_row_count() != block.tx_count() {
         return invalid_block_result(
             utxo_set,
             &[],
             format!(
                 "Witness count {} does not match transaction count {}",
-                witnesses.len(),
-                block.transactions.len()
+                block.witness_row_count(),
+                block.tx_count()
             ),
         );
     }
@@ -3394,7 +3403,7 @@ pub(crate) fn connect_block_inner<'a>(
     // tx_ids already computed above (before BIP30) for #21/#2
 
     // Compute block hash once — reused below by get_block_script_verify_flags_core.
-    let serialized_header = crate::serialization::block::serialize_block_header(&block.header);
+    let serialized_header = crate::serialization::block::serialize_block_header(block.header());
     let block_hash: Hash = crate::crypto::OptimizedSha256::new().hash256(&serialized_header);
 
     // Assume-valid (`assume_valid_hash`) is only an optimization to skip script verification on
@@ -3458,18 +3467,17 @@ pub(crate) fn connect_block_inner<'a>(
 
     // A coinbase after the first mints outputs the subsidy check never sees.
     if let Some((i, _)) = block
-        .transactions
-        .iter()
+        .txs()
         .enumerate()
         .skip(1)
-        .find(|(_, tx)| is_coinbase(tx))
+        .find(|(_, tx)| tx.is_coinbase())
     {
         return invalid_block_result(utxo_set, &[], format!("Transaction {i} is a coinbase"));
     }
 
     // Pre-compute overlay capacities once (used by all validation paths)
-    let estimated_outputs: usize = block.transactions.iter().map(|tx| tx.outputs.len()).sum();
-    let estimated_inputs: usize = block.transactions.iter().map(|tx| tx.inputs.len()).sum();
+    let estimated_outputs: usize = block.txs().map(|tx| tx.output_count()).sum();
+    let estimated_inputs: usize = block.txs().map(|tx| tx.input_count()).sum();
 
     // 2. Validate all transactions
     #[cfg(feature = "profile")]
@@ -3496,7 +3504,7 @@ pub(crate) fn connect_block_inner<'a>(
         match validate_production_transactions(ProductionTxIn {
             bip54_active,
             block,
-            block_arc,
+            block_source,
             block_script_verify_flags,
             context,
             estimated_inputs,
@@ -3514,8 +3522,6 @@ pub(crate) fn connect_block_inner<'a>(
             tx_ids,
             tx_ids_cow: &tx_ids_cow,
             utxo_set,
-            witnesses,
-            witnesses_arc,
         })? {
             ProductionTxFlow::Stop(done) => return done,
             ProductionTxFlow::Continue {
@@ -3535,36 +3541,24 @@ pub(crate) fn connect_block_inner<'a>(
     // Add profiling to non-production path too
     #[cfg(all(not(feature = "production"), feature = "profile"))]
     {
+        let _ = block_source;
         profile_log!("[DEBUG] NON-PRODUCTION PATH - Block {}", height);
-        // Sequential validation (default, verification-safe)
-        // CRITICAL FIX: Validate and apply transactions incrementally
-        // Transactions in the same block CAN spend outputs from earlier transactions in that block
-        // So we must validate each transaction against the UTXO set that includes outputs from
-        // all previous transactions in this block, not the initial UTXO set.
-        // Validate and apply in a single loop (not validate-then-apply).
-        // UtxoOverlay is O(1) creation vs O(n) clone of the full UTXO set
-        // Pre-allocate overlay with capacity (computed above)
         let mut overlay = UtxoOverlay::with_capacity(
             &utxo_set,
             estimated_outputs.max(100),
             estimated_inputs.max(100),
         );
 
-        // Pre-allocate reusable Vecs to avoid per-transaction allocations
         let mut prevout_values_reusable: Vec<i64> = Vec::with_capacity(256);
         let mut input_utxos_reusable: Vec<Option<&UTXO>> = Vec::with_capacity(256);
         let mut prevout_script_pubkeys_reusable: Vec<&[u8]> = Vec::with_capacity(256);
 
-        for (i, tx) in block.transactions.iter().enumerate() {
-            // Accumulate sigop for this tx (non-production path; overlay has prev txs)
-            let wits_i = witnesses.get(i).map(|w| w.as_slice());
+        for (i, tx) in block.txs().enumerate() {
             let tx_flags = block_script_verify_flags;
             total_sigop_cost = total_sigop_cost
-                .checked_add(
-                    crate::sigop::get_transaction_sigop_cost_with_witness_slices(
-                        tx, &overlay, wits_i, tx_flags,
-                    )?,
-                )
+                .checked_add(crate::sigop::get_transaction_sigop_cost_ref(
+                    tx, &overlay, tx_flags,
+                )?)
                 .ok_or_else(|| ConsensusError::BlockValidation("Sigop cost overflow".into()))?;
             if total_sigop_cost > crate::constants::MAX_BLOCK_SIGOPS_COST {
                 return invalid_block_result(
@@ -3577,18 +3571,19 @@ pub(crate) fn connect_block_inner<'a>(
                 );
             }
 
-            if let Some(msg) = crate::bip_validation::check_bip54_sigop_limit(
+            if let Some(msg) = crate::bip_validation::check_bip54_sigop_limit_ref(
                 bip54_active,
                 tx,
                 &overlay,
-                wits_i,
                 tx_flags,
             )? {
                 return invalid_block_result(utxo_set, tx_ids, msg);
             }
 
-            // Validate transaction structure
-            if !matches!(check_transaction(tx)?, ValidationResult::Valid) {
+            if !matches!(
+                crate::transaction::check_transaction_ref(tx)?,
+                ValidationResult::Valid
+            ) {
                 return invalid_block_result(
                     utxo_set,
                     tx_ids,
@@ -3596,9 +3591,7 @@ pub(crate) fn connect_block_inner<'a>(
                 );
             }
 
-            // Check transaction inputs and calculate fees
-            // CRITICAL: Use overlay which includes outputs from previous transactions in this block
-            let (input_valid, fee) = check_tx_inputs(tx, &overlay, height)?;
+            let (input_valid, fee) = crate::transaction::check_tx_inputs_ref(tx, &overlay, height)?;
 
             if matches!(input_valid, ValidationResult::Valid) && fee < 0 {
                 return invalid_block_result(
@@ -3608,11 +3601,6 @@ pub(crate) fn connect_block_inner<'a>(
                 );
             }
             if !matches!(input_valid, ValidationResult::Valid) {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "   ❌ Block {} TX {}: input_valid={:?}",
-                    height, i, input_valid
-                );
                 return invalid_block_result(
                     utxo_set,
                     tx_ids,
@@ -3620,22 +3608,17 @@ pub(crate) fn connect_block_inner<'a>(
                 );
             }
 
-            // Verify scripts for non-coinbase transactions BEFORE applying transaction
-            // (because apply_transaction removes spent UTXOs from the set)
-            // Skip signature verification if assume-valid
-            // CRITICAL: Use overlay (still has the UTXOs we need to verify)
-            if !is_coinbase(tx) && !skip_signatures {
-                // Reuse buffer: avoid per-tx Vec allocation
+            if !tx.is_coinbase() && !skip_signatures {
                 input_utxos_reusable.clear();
-                if input_utxos_reusable.capacity() < tx.inputs.len() {
-                    input_utxos_reusable.reserve(tx.inputs.len() - input_utxos_reusable.capacity());
+                if input_utxos_reusable.capacity() < tx.input_count() {
+                    input_utxos_reusable
+                        .reserve(tx.input_count() - input_utxos_reusable.capacity());
                 }
-                for input in &tx.inputs {
-                    input_utxos_reusable.push(overlay.get(&input.prevout));
+                for input in tx.inputs() {
+                    input_utxos_reusable.push(overlay.get(&input.prevout()));
                 }
                 let input_utxos = &input_utxos_reusable;
 
-                // Reuse pre-allocated Vecs instead of allocating per transaction
                 prevout_values_reusable.clear();
                 prevout_script_pubkeys_reusable.clear();
                 if prevout_script_pubkeys_reusable.capacity() < input_utxos.len() {
@@ -3650,7 +3633,6 @@ pub(crate) fn connect_block_inner<'a>(
                         .reserve(input_utxos.len() - prevout_values_reusable.capacity());
                 }
 
-                // Populate reusable Vecs (single loop for cache locality)
                 for opt_utxo in input_utxos {
                     prevout_values_reusable.push(opt_utxo.map(|utxo| utxo.value).unwrap_or(0));
                     if let Some(utxo) = opt_utxo {
@@ -3658,91 +3640,35 @@ pub(crate) fn connect_block_inner<'a>(
                     }
                 }
 
-                // Cache witness lookup once per transaction
-                let tx_witnesses = witnesses.get(i);
-                let has_witness = tx_witnesses
-                    .map(|w| w.iter().any(|wit| !is_witness_empty(wit)))
-                    .unwrap_or(false);
                 let flags = block_script_verify_flags;
                 let median_time_past = time_context
                     .map(|ctx| ctx.median_time_past)
                     .filter(|&mtp| mtp > 0);
-                #[cfg(feature = "production")]
-                let needs_bip143 = prevout_script_pubkeys_reusable.iter().any(|spk| {
-                    !(spk.len() == 34
-                        && (spk[0] == OP_1 || spk[0] == OP_2)
-                        && spk[1] == PUSH_32_BYTES)
-                });
-                #[cfg(feature = "production")]
-                let bip143_hashes = if has_witness && needs_bip143 {
-                    Some(crate::transaction_hash::Bip143PrecomputedHashes::compute(
-                        tx,
-                        &prevout_values_reusable,
-                        &prevout_script_pubkeys_reusable,
-                    ))
-                } else {
-                    None
-                };
 
-                // OPTIMIZATION: Collect Schnorr signatures for batch verification (ECDSA: per-sig only)
-                #[cfg(feature = "production")]
-                let schnorr_collector = crate::bip348::SchnorrSignatureCollector::new();
-
-                // Batch-precompute sighashes for large non-SegWit P2PKH/SIGHASH_ALL txs (halves O(N²) cost).
-                #[cfg(feature = "production")]
-                let batch_sighashes: Vec<Option<[u8; 32]>> = if !has_witness && tx.inputs.len() >= 2
-                {
-                    try_batch_precompute_sighashes_ibd(tx, &prevout_script_pubkeys_reusable)
-                } else {
-                    vec![None; tx.inputs.len()]
-                };
-
-                for (j, input) in tx.inputs.iter().enumerate() {
+                for (j, input) in tx.inputs().enumerate() {
                     if let Some(utxo) = input_utxos.get(j).and_then(|opt| *opt) {
-                        // Reuse cached tx_witnesses and flags from above
-                        // Get witness stack for this transaction input if available
-                        // witnesses is Vec<Vec<Witness>> where each Vec<Witness> is for one transaction
-                        // and each Witness is for one input
-                        let witness_stack = tx_witnesses.and_then(|tx_wits| tx_wits.get(j));
-                        let witness_for_script = witness_stack.and_then(|w| {
-                            if witness_stack_is_null(w) {
+                        let witness_for_script = tx.witness_stack(j).and_then(|w| {
+                            if crate::witness::witness_stack_is_null_ref(w) {
                                 None
                             } else {
                                 Some(w)
                             }
                         });
-                        let input_flags = flags;
-
-                        // Use verify_script_with_context_full for BIP65/112 support
-                        if !verify_script_with_context_full(
-                            &input.script_sig,
+                        if !crate::script::verify_script_with_context_full_ref(
+                            input.script_sig(),
                             &utxo.script_pubkey,
                             witness_for_script,
-                            input_flags,
+                            flags,
                             tx,
-                            j, // Input index
+                            j,
                             &prevout_values_reusable,
                             &prevout_script_pubkeys_reusable,
-                            Some(height), // Block height for block-height CLTV validation
-                            median_time_past, // Median time-past for timestamp CLTV validation (BIP113)
-                            network,          // Network for BIP66 and BIP147 activation heights
+                            Some(height),
+                            median_time_past,
+                            network,
                             crate::script::SigVersion::Base,
-                            #[cfg(feature = "production")]
-                            Some(&schnorr_collector),
-                            #[cfg(feature = "production")]
-                            None, // ECDSA: per-sig only (no batch)
-                            #[cfg(feature = "production")]
                             None,
-                            #[cfg(feature = "production")]
-                            bip143_hashes.as_ref(),
-                            #[cfg(not(feature = "production"))]
                             None,
-                            #[cfg(feature = "production")]
-                            batch_sighashes.get(j).copied().flatten(), // precomputed_sighash_all
-                            #[cfg(feature = "production")]
-                            None, // precomputed_p2pkh_hash
-                            #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
-                            None, // ecdsa_collect
                         )
                         .or_else(crate::script_err_as_false)?
                         {
@@ -3754,34 +3680,157 @@ pub(crate) fn connect_block_inner<'a>(
                         }
                     }
                 }
+            }
 
-                // OPTIMIZATION: Batch verify Schnorr signatures (ECDSA uses per-sig only)
-                #[cfg(feature = "production")]
-                {
-                    if !schnorr_collector.is_empty() {
-                        let batch_results = schnorr_collector.verify_batch()?;
-                        if batch_results.iter().any(|&valid| !valid) {
+            prevout_script_pubkeys_reusable.clear();
+            input_utxos_reusable.clear();
+            let tx_id = tx_ids[i];
+            crate::utxo_overlay::apply_transaction_to_overlay_no_undo_cached_ref(
+                &mut overlay,
+                tx,
+                tx_id,
+                height,
+                None,
+            );
+
+            if fee < 0 {
+                return invalid_block_result(
+                    utxo_set,
+                    tx_ids,
+                    format!("Fee {fee} must be non-negative at transaction {i}"),
+                );
+            }
+            total_fees = total_fees
+                .checked_add(fee)
+                .ok_or_else(|| make_fee_overflow_error(Some(i)))?;
+            if total_fees < 0 {
+                return invalid_block_result(
+                    utxo_set,
+                    tx_ids,
+                    format!("Total fees {total_fees} must be non-negative after transaction {i}"),
+                );
+            }
+        }
+    }
+
+    #[cfg(all(not(feature = "production"), not(feature = "profile")))]
+    {
+        let _ = block_source;
+        let mut overlay = UtxoOverlay::with_capacity(
+            &utxo_set,
+            estimated_outputs.max(100),
+            estimated_inputs.max(100),
+        );
+        let mut prevout_values_reusable: Vec<i64> = Vec::with_capacity(256);
+        for (i, tx) in block.txs().enumerate() {
+            let tx_flags = block_script_verify_flags;
+            total_sigop_cost = total_sigop_cost
+                .checked_add(crate::sigop::get_transaction_sigop_cost_ref(
+                    tx, &overlay, tx_flags,
+                )?)
+                .ok_or_else(|| ConsensusError::BlockValidation("Sigop cost overflow".into()))?;
+            if total_sigop_cost > crate::constants::MAX_BLOCK_SIGOPS_COST {
+                return invalid_block_result(
+                    utxo_set,
+                    tx_ids,
+                    format!(
+                        "Block sigop cost {total_sigop_cost} exceeds maximum {}",
+                        crate::constants::MAX_BLOCK_SIGOPS_COST
+                    ),
+                );
+            }
+            if let Some(msg) = crate::bip_validation::check_bip54_sigop_limit_ref(
+                bip54_active,
+                tx,
+                &overlay,
+                tx_flags,
+            )? {
+                return invalid_block_result(utxo_set, tx_ids, msg);
+            }
+            if !matches!(
+                crate::transaction::check_transaction_ref(tx)?,
+                ValidationResult::Valid
+            ) {
+                return invalid_block_result(
+                    utxo_set,
+                    tx_ids,
+                    format!("Invalid transaction at index {i}"),
+                );
+            }
+            let (input_valid, fee) = crate::transaction::check_tx_inputs_ref(tx, &overlay, height)?;
+            if matches!(input_valid, ValidationResult::Valid) && fee < 0 {
+                return invalid_block_result(
+                    utxo_set,
+                    tx_ids,
+                    format!("Negative fee {fee} for valid transaction at index {i}"),
+                );
+            }
+            if !matches!(input_valid, ValidationResult::Valid) {
+                return invalid_block_result(
+                    utxo_set,
+                    tx_ids,
+                    format!("Invalid transaction inputs at index {i}"),
+                );
+            }
+            if !tx.is_coinbase() && !skip_signatures {
+                let input_utxos: Vec<Option<&UTXO>> = tx
+                    .inputs()
+                    .map(|input| overlay.get(&input.prevout()))
+                    .collect();
+                prevout_values_reusable.clear();
+                let mut prevout_script_pubkeys: Vec<&[u8]> = Vec::with_capacity(input_utxos.len());
+                for opt_utxo in &input_utxos {
+                    prevout_values_reusable.push(opt_utxo.map(|utxo| utxo.value).unwrap_or(0));
+                    if let Some(utxo) = opt_utxo {
+                        prevout_script_pubkeys.push(utxo.script_pubkey.as_ref());
+                    }
+                }
+                let median_time_past = time_context
+                    .map(|ctx| ctx.median_time_past)
+                    .filter(|&mtp| mtp > 0);
+                for (j, input) in tx.inputs().enumerate() {
+                    if let Some(utxo) = input_utxos.get(j).and_then(|opt| *opt) {
+                        let witness_for_script = tx.witness_stack(j).and_then(|w| {
+                            if crate::witness::witness_stack_is_null_ref(w) {
+                                None
+                            } else {
+                                Some(w)
+                            }
+                        });
+                        if !crate::script::verify_script_with_context_full_ref(
+                            input.script_sig(),
+                            &utxo.script_pubkey,
+                            witness_for_script,
+                            block_script_verify_flags,
+                            tx,
+                            j,
+                            &prevout_values_reusable,
+                            &prevout_script_pubkeys,
+                            Some(height),
+                            median_time_past,
+                            network,
+                            crate::script::SigVersion::Base,
+                            None,
+                        )
+                        .or_else(crate::script_err_as_false)?
+                        {
                             return invalid_block_result(
                                 utxo_set,
                                 tx_ids,
-                                format!("Invalid Schnorr signature in transaction {i}"),
+                                format!("Invalid script at transaction {i}, input {j}"),
                             );
                         }
                     }
                 }
             }
-
-            // CRITICAL: Apply this transaction to overlay so next transaction can see its outputs
-            // This MUST happen AFTER script verification (which needs the spent UTXOs)
-            // Use apply_transaction_to_overlay_no_undo during validation
-            // Undo entries are created later when applying to real UTXO set
-            // Clear reusable buffers to release refs into overlay before mutating it
-            prevout_script_pubkeys_reusable.clear();
-            input_utxos_reusable.clear();
             let tx_id = tx_ids[i];
-            apply_transaction_to_overlay_no_undo_cached(&mut overlay, tx, tx_id, height, None);
-
-            // Use checked arithmetic to prevent fee overflow
+            crate::utxo_overlay::apply_transaction_to_overlay_no_undo_cached_ref(
+                &mut overlay,
+                tx,
+                tx_id,
+                height,
+                None,
+            );
             if fee < 0 {
                 return invalid_block_result(
                     utxo_set,
@@ -3809,14 +3858,14 @@ pub(crate) fn connect_block_inner<'a>(
         _fn_start.elapsed().as_secs_f64() * 1000.0
     );
     // 3. Validate coinbase transaction
-    if let Some(coinbase) = block.transactions.first() {
-        if !is_coinbase(coinbase) {
+    if let Some(coinbase) = block.tx(0) {
+        if !coinbase.is_coinbase() {
             return invalid_block_result(utxo_set, tx_ids, "First transaction must be coinbase");
         }
 
         // Validate coinbase scriptSig length (Orange Paper Section 5.1, rule 5)
         // If tx is coinbase: 2 ≤ |ins[0].scriptSig| ≤ 100
-        let script_sig_len = coinbase_script_sig_len(coinbase);
+        let script_sig_len = coinbase.input(0).map(|i| i.script_sig().len()).unwrap_or(0);
 
         if !(2..=100).contains(&script_sig_len) {
             return invalid_block_result(
@@ -3835,7 +3884,7 @@ pub(crate) fn connect_block_inner<'a>(
             ));
         }
 
-        if !crate::economic::check_coinbase_subsidy(coinbase, subsidy, total_fees) {
+        if !crate::economic::check_coinbase_subsidy_ref(coinbase, subsidy, total_fees) {
             return invalid_block_result(
                 utxo_set,
                 tx_ids,
@@ -3846,16 +3895,13 @@ pub(crate) fn connect_block_inner<'a>(
         // Witness bytes are only valid with a matching coinbase commitment after SegWit
         // activation. A commitment output still requires one 32-byte reserved value when
         // every other stack is empty. Assume-valid does not skip this check.
-        let any_witness = witnesses
-            .iter()
-            .any(|tx_w| tx_w.iter().any(|stack| !stack.is_empty()));
+        let any_witness = block.txs().any(|tx| tx.has_non_empty_witness());
         if any_witness && !segwit_active {
             return invalid_block_result(utxo_set, tx_ids, "unexpected witness data");
         }
         if segwit_active {
             let has_commitment =
-                crate::segwit::last_witness_commitment_in_coinbase_outputs(&coinbase.outputs)
-                    .is_some();
+                crate::segwit::last_witness_commitment_in_coinbase_outputs_ref(coinbase).is_some();
             if any_witness || has_commitment {
                 if !has_commitment {
                     return invalid_block_result(
@@ -3864,13 +3910,9 @@ pub(crate) fn connect_block_inner<'a>(
                         "Invalid witness commitment in coinbase transaction",
                     );
                 }
-                let witness_merkle_root = crate::segwit::compute_witness_merkle_root_from_nested(
-                    block,
-                    witnesses,
-                    Some(tx_ids),
-                )?;
-                let coinbase_witnesses = witnesses.first().map(Vec::as_slice).unwrap_or(&[]);
-                if !validate_witness_commitment(coinbase, &witness_merkle_root, coinbase_witnesses)?
+                let witness_merkle_root =
+                    crate::segwit::compute_witness_merkle_root_ref(block, Some(tx_ids))?;
+                if !crate::segwit::validate_witness_commitment_ref(coinbase, &witness_merkle_root)?
                 {
                     return invalid_block_result(
                         utxo_set,
@@ -3884,7 +3926,20 @@ pub(crate) fn connect_block_inner<'a>(
         if let Some(challenge) =
             crate::signet::signet_challenge(context.network, context.signet_challenge.as_deref())
         {
-            if !crate::signet::check_signet_block_solution(block, challenge.as_ref(), height)? {
+            let signet_ok = match block {
+                blvm_primitives::BlockRef::Owned { block: b, .. } => {
+                    crate::signet::check_signet_block_solution(b, challenge.as_ref(), height)?
+                }
+                blvm_primitives::BlockRef::Flat(flat) => {
+                    let (owned_block, _) = flat.to_owned_block_and_witnesses();
+                    crate::signet::check_signet_block_solution(
+                        &owned_block,
+                        challenge.as_ref(),
+                        height,
+                    )?
+                }
+            };
+            if !signet_ok {
                 return invalid_block_result(utxo_set, tx_ids, "Invalid signet block solution");
             }
         }
@@ -3961,7 +4016,7 @@ pub(crate) fn connect_block_inner<'a>(
                 && !crate::block::skip_script_exec_cache()
                 && segwit_active
             {
-                script_cache::insert_script_exec_cache_for_block(block, witnesses, height, context);
+                script_cache::insert_script_exec_cache_for_block_ref(block, height, context);
             }
             return Ok((
                 ValidationResult::Valid,
@@ -3984,7 +4039,6 @@ pub(crate) fn connect_block_inner<'a>(
     );
     let (result, new_utxo_set, undo_log) = connect_block_inner_with_tx_ids(
         block,
-        witnesses,
         utxo_set,
         height,
         time_context,
@@ -4008,7 +4062,7 @@ pub(crate) fn connect_block_inner<'a>(
         && !crate::block::skip_script_exec_cache()
         && segwit_active
     {
-        script_cache::insert_script_exec_cache_for_block(block, witnesses, height, context);
+        script_cache::insert_script_exec_cache_for_block_ref(block, height, context);
     }
     #[cfg(feature = "profile")]
     profile_log!(
@@ -4019,8 +4073,7 @@ pub(crate) fn connect_block_inner<'a>(
     Ok((result, new_utxo_set, tx_ids_cow, undo_log, None))
 }
 fn connect_block_inner_with_tx_ids(
-    block: &Block,
-    witnesses: &[Vec<Witness>],
+    block: blvm_primitives::BlockRef<'_>,
     mut utxo_set: UtxoSet,
     height: Natural,
     time_context: Option<crate::types::TimeContext>,
@@ -4040,12 +4093,12 @@ fn connect_block_inner_with_tx_ids(
     use crate::reorganization::BlockUndoLog;
     let mut undo_log = BlockUndoLog::new();
 
-    if tx_ids.len() != block.transactions.len() {
+    if tx_ids.len() != block.tx_count() {
         return Err(ConsensusError::BlockValidation(
             format!(
                 "Transaction ID count {} must match transaction count {}",
                 tx_ids.len(),
-                block.transactions.len()
+                block.tx_count()
             )
             .into(),
         ));
@@ -4057,7 +4110,7 @@ fn connect_block_inner_with_tx_ids(
     {
         // Normal path: Apply transactions sequentially to build undo log
         let mut bip30_none_slot: Option<&mut crate::bip_validation::Bip30Index> = None;
-        for (i, tx) in block.transactions.iter().enumerate() {
+        for (i, tx) in block.txs().enumerate() {
             let bip30_apply_ref = if maintain_bip30_index {
                 &mut bip30_index
             } else {
@@ -4066,7 +4119,7 @@ fn connect_block_inner_with_tx_ids(
             if i == 0
                 && crate::bip_validation::is_bip30_repeat_block(
                     height,
-                    &super::header::block_header_hash(&block.header),
+                    &super::header::block_header_hash(block.header()),
                 )
             {
                 let removed = apply::take_outputs_for_txid(
@@ -4081,7 +4134,7 @@ fn connect_block_inner_with_tx_ids(
                 }
             }
             let initial_utxo_size = utxo_set.len();
-            let (new_utxo_set, tx_undo_entries) = apply::apply_transaction_with_id(
+            let (new_utxo_set, tx_undo_entries) = apply::apply_transaction_with_id_ref(
                 tx,
                 tx_ids[i],
                 utxo_set,
@@ -4091,7 +4144,7 @@ fn connect_block_inner_with_tx_ids(
             )?;
 
             debug_assert!(
-                tx_undo_entries.len() <= tx.inputs.len() + tx.outputs.len(),
+                tx_undo_entries.len() <= tx.input_count() + tx.output_count(),
                 "Undo entry count {} must be reasonable for transaction {}",
                 tx_undo_entries.len(),
                 i
@@ -4102,7 +4155,7 @@ fn connect_block_inner_with_tx_ids(
             }
             utxo_set = new_utxo_set;
 
-            if is_coinbase(tx) {
+            if tx.is_coinbase() {
                 if utxo_set.len() < initial_utxo_size {
                     return Err(ConsensusError::BlockValidation(
                         format!(
@@ -4115,53 +4168,43 @@ fn connect_block_inner_with_tx_ids(
                 }
             } else {
                 // Non-coinbase: UTXO set size should change by (outputs - inputs)
-                let expected_change = tx.outputs.len() as i64 - tx.inputs.len() as i64;
+                let expected_change = tx.output_count() as i64 - tx.input_count() as i64;
                 let actual_change = utxo_set.len() as i64 - initial_utxo_size as i64;
                 if actual_change != expected_change {
-                    // Workaround: apply_transaction_with_id sometimes fails to add outputs (e.g. when
-                    // output outpoints already exist from duplicate txids in pre-BIP30 blocks).
-                    // Force-insert all outputs to ensure correct state.
                     let tx_id = tx_ids[i];
                     let missing = expected_change - actual_change;
                     if missing > 0 {
-                        for (j, output) in tx.outputs.iter().enumerate() {
+                        for (j, output) in tx.outputs().enumerate() {
                             let op = OutPoint {
                                 hash: tx_id,
                                 index: j as u32,
                             };
                             let utxo = UTXO {
-                                value: output.value,
-                                script_pubkey: output.script_pubkey.as_slice().into(),
+                                value: output.value(),
+                                script_pubkey: output.script_pubkey().into(),
                                 height,
                                 is_coinbase: false,
                             };
                             utxo_set.insert(op, std::sync::Arc::new(utxo));
                         }
                         let new_actual = utxo_set.len() as i64 - initial_utxo_size as i64;
-                        // Lower: we spent N inputs so we can't shrink by more than N.
-                        // Outputs may pre-exist from duplicate txids (pre-BIP30 blocks).
-                        let lower = -(tx.inputs.len() as i64);
+                        let lower = -(tx.input_count() as i64);
                         if new_actual < lower {
                             return Err(ConsensusError::BlockValidation(
                             format!(
                                 "UTXO set size change {} outside allowed range (outputs: {}, inputs: {}, tx_idx: {})",
-                                new_actual, tx.outputs.len(), tx.inputs.len(), i
+                                new_actual, tx.output_count(), tx.input_count(), i
                             ).into()
                         ));
                         }
-                        // Allow variance when within [lower, expected] - outputs are present (insert
-                        // above ensures correct data). Count mismatch can occur when output outpoints
-                        // pre-existed from duplicate txids in early blocks.
-                    } else if actual_change < -(tx.inputs.len() as i64) {
+                    } else if actual_change < -(tx.input_count() as i64) {
                         return Err(ConsensusError::BlockValidation(
                         format!(
                             "UTXO set size change {} outside allowed range (outputs: {}, inputs: {}, tx_idx: {})",
-                            actual_change, tx.outputs.len(), tx.inputs.len(), i
+                            actual_change, tx.output_count(), tx.input_count(), i
                         ).into()
                     ));
                     }
-                    // Allow variance when actual_change is within [expected-inputs, expected] for early
-                    // blocks where output outpoints may pre-exist (pre-BIP30 duplicate txid edge cases)
                 }
             }
         }
@@ -4272,7 +4315,10 @@ mod sighash_batch_ibd_tests {
     }
 
     fn assert_batch_matches_reference(tx: &Transaction, prevouts: &[&[u8]]) {
-        let batch = try_batch_precompute_sighashes_ibd(tx, prevouts);
+        let batch = try_batch_precompute_sighashes_ibd(
+            blvm_primitives::TxRef::from_owned(tx, None),
+            prevouts,
+        );
         assert_eq!(batch.len(), tx.inputs.len());
         let spk = p2pkh_spk_bytes();
         for i in 0..tx.inputs.len() {
@@ -4312,7 +4358,10 @@ mod sighash_batch_ibd_tests {
         append_fake_pubkey(&mut v);
         let tx = sample_tx_two_p2pkh(v.clone(), v);
         let spk = p2pkh_spk_bytes();
-        let batch = try_batch_precompute_sighashes_ibd(&tx, &[spk.as_slice(), spk.as_slice()]);
+        let batch = try_batch_precompute_sighashes_ibd(
+            blvm_primitives::TxRef::from_owned(&tx, None),
+            &[spk.as_slice(), spk.as_slice()],
+        );
         assert!(
             batch.iter().all(|h| h.is_none()),
             "ANYONECANPAY slots must stay None"
@@ -4341,7 +4390,10 @@ mod sighash_batch_ibd_tests {
         append_fake_pubkey(&mut acp);
         let tx = sample_tx_two_p2pkh(script_sig_compact(), acp);
         let spk = p2pkh_spk_bytes();
-        let batch = try_batch_precompute_sighashes_ibd(&tx, &[spk.as_slice(), spk.as_slice()]);
+        let batch = try_batch_precompute_sighashes_ibd(
+            blvm_primitives::TxRef::from_owned(&tx, None),
+            &[spk.as_slice(), spk.as_slice()],
+        );
         assert!(batch[0].is_some(), "plain ALL input precomputed");
         assert!(batch[1].is_none(), "ANYONECANPAY left to worker");
         let (sig, _) =

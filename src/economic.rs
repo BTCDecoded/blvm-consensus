@@ -116,6 +116,35 @@ pub fn check_coinbase_subsidy(
     coinbase_output <= MAX_MONEY && coinbase_output <= max_coinbase
 }
 
+/// Zero-copy [`check_coinbase_subsidy`] operating on [`blvm_primitives::TxRef`].
+pub(crate) fn check_coinbase_subsidy_ref(
+    coinbase: blvm_primitives::TxRef<'_>,
+    subsidy: Integer,
+    total_fees: Integer,
+) -> bool {
+    if total_fees < 0 || subsidy < 0 {
+        return false;
+    }
+    let mut coinbase_output = 0i64;
+    for output in coinbase.outputs() {
+        let v = output.value();
+        if !(0..=MAX_MONEY).contains(&v) {
+            return false;
+        }
+        match coinbase_output.checked_add(v) {
+            Some(sum) => coinbase_output = sum,
+            None => return false,
+        }
+    }
+    if coinbase_output < 0 {
+        return false;
+    }
+    let Some(max_coinbase) = total_fees.checked_add(subsidy) else {
+        return false;
+    };
+    coinbase_output <= MAX_MONEY && coinbase_output <= max_coinbase
+}
+
 /// VerifyUtxoSupply: 𝒰𝒮 × ℕ → {true, false}
 ///
 /// Theorem 8.1: the sum of values in the set is at most `TotalSupply(h)`.

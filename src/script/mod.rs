@@ -37,6 +37,7 @@ use crate::crypto::OptimizedSha256;
 use crate::error::{ConsensusError, Result, ScriptErrorCode};
 use crate::opcodes::*;
 use crate::types::*;
+use blvm_primitives::{TxRef, WitnessStackRef};
 #[cfg(feature = "spec-lock")]
 use blvm_spec_lock::spec_locked;
 use digest::Digest;
@@ -1100,16 +1101,47 @@ pub fn try_verify_p2pk_fast_path(
         &crate::transaction_hash::SighashMidstateCache,
     >,
 ) -> Option<Result<bool>> {
+    try_verify_p2pk_fast_path_ref(
+        script_sig.as_slice(),
+        script_pubkey,
+        flags,
+        TxRef::from_owned(tx, None),
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        block_height,
+        network,
+        #[cfg(feature = "production")]
+        sighash_cache,
+    )
+}
+
+#[cfg(feature = "production")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_verify_p2pk_fast_path_ref(
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    flags: u32,
+    tx: TxRef<'_>,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    block_height: Option<u64>,
+    network: crate::types::Network,
+    #[cfg(feature = "production")] sighash_cache: Option<
+        &crate::transaction_hash::SighashMidstateCache,
+    >,
+) -> Option<Result<bool>> {
     let pubkey_bytes = canonical_p2pk_pubkey(script_pubkey)?;
 
-    let signature_bytes = parse_p2pk_script_sig(script_sig.as_ref())?;
+    let signature_bytes = parse_p2pk_script_sig(script_sig)?;
     if signature_bytes.is_empty() {
         return Some(Ok(false));
     }
 
     // The only push is the key (`0x21` or `0x41`). A DER signature push starts
     // with its length and `0x30`, so FindAndDelete cannot match this template.
-    use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input};
+    use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input_ref};
     let sighash_byte = signature_bytes[signature_bytes.len() - 1];
     let sighash_type = SighashType::from_byte(sighash_byte);
     let deleted_storage;
@@ -1121,7 +1153,7 @@ pub fn try_verify_p2pk_fast_path(
         });
         deleted_storage.as_ref()
     };
-    let sighash = match calculate_transaction_sighash_single_input(
+    let sighash = match calculate_transaction_sighash_single_input_ref(
         tx,
         input_index,
         script_code,
@@ -1170,6 +1202,43 @@ pub fn try_verify_p2pkh_fast_path(
     >,
     #[cfg(feature = "production")] precomputed_p2pkh_hash: Option<[u8; 20]>,
 ) -> Option<Result<bool>> {
+    try_verify_p2pkh_fast_path_ref(
+        script_sig.as_slice(),
+        script_pubkey,
+        flags,
+        TxRef::from_owned(tx, None),
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        block_height,
+        network,
+        #[cfg(feature = "production")]
+        precomputed_sighash_all,
+        #[cfg(feature = "production")]
+        sighash_cache,
+        #[cfg(feature = "production")]
+        precomputed_p2pkh_hash,
+    )
+}
+
+#[cfg(feature = "production")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_verify_p2pkh_fast_path_ref(
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    flags: u32,
+    tx: TxRef<'_>,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    block_height: Option<u64>,
+    network: crate::types::Network,
+    #[cfg(feature = "production")] precomputed_sighash_all: Option<[u8; 32]>,
+    #[cfg(feature = "production")] sighash_cache: Option<
+        &crate::transaction_hash::SighashMidstateCache,
+    >,
+    #[cfg(feature = "production")] precomputed_p2pkh_hash: Option<[u8; 20]>,
+) -> Option<Result<bool>> {
     #[cfg(all(feature = "production", feature = "profile"))]
     let _t_entry = std::time::Instant::now();
     // P2PKH scriptPubKey: 25 bytes = OP_DUP OP_HASH160 PUSH_20_BYTES <20 bytes> OP_EQUALVERIFY OP_CHECKSIG
@@ -1190,7 +1259,7 @@ pub fn try_verify_p2pkh_fast_path(
     crate::script_profile::add_p2pkh_fast_path_entry_ns(_t_entry.elapsed().as_nanos() as u64);
     #[cfg(all(feature = "production", feature = "profile"))]
     let _t_parse = std::time::Instant::now();
-    let (signature_bytes, pubkey_bytes) = parse_p2pkh_script_sig(script_sig.as_ref())?;
+    let (signature_bytes, pubkey_bytes) = parse_p2pkh_script_sig(script_sig)?;
     #[cfg(all(feature = "production", feature = "profile"))]
     crate::script_profile::add_p2pkh_parse_ns(_t_parse.elapsed().as_nanos() as u64);
 
@@ -1240,7 +1309,7 @@ pub fn try_verify_p2pkh_fast_path(
             if let Some(precomp) = precomputed_sighash_all {
                 precomp
             } else {
-                crate::transaction_hash::compute_legacy_sighash_nocache(
+                crate::transaction_hash::compute_legacy_sighash_nocache_ref(
                     tx,
                     input_index,
                     script_code,
@@ -1250,7 +1319,7 @@ pub fn try_verify_p2pkh_fast_path(
         }
         #[cfg(not(feature = "production"))]
         {
-            match calculate_transaction_sighash_single_input(
+            match crate::transaction_hash::calculate_transaction_sighash_single_input_ref(
                 tx,
                 input_index,
                 script_code,
@@ -1349,11 +1418,43 @@ pub fn verify_p2pkh_inline(
         usize,
     )>,
 ) -> Result<bool> {
+    verify_p2pkh_inline_ref(
+        script_sig,
+        script_pubkey,
+        flags,
+        TxRef::from_owned(tx, None),
+        input_index,
+        height,
+        network,
+        precomputed_sighash_all,
+        precomputed_p2pkh_hash,
+        #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+        ecdsa_collect,
+    )
+}
+
+#[cfg(feature = "production")]
+#[inline]
+pub(crate) fn verify_p2pkh_inline_ref(
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    flags: u32,
+    tx: TxRef<'_>,
+    input_index: usize,
+    height: u64,
+    network: crate::types::Network,
+    precomputed_sighash_all: Option<[u8; 32]>,
+    precomputed_p2pkh_hash: Option<[u8; 20]>,
+    #[cfg(all(feature = "production", feature = "blvm-secp256k1"))] ecdsa_collect: Option<(
+        &crate::ecdsa_batch::EcdsaSignatureCollector,
+        usize,
+    )>,
+) -> Result<bool> {
     let (signature_bytes, pubkey_bytes) = match parse_p2pkh_script_sig(script_sig) {
         Some(pair) => pair,
         None => return Ok(false),
     };
-    verify_p2pkh_inline_parsed(
+    verify_p2pkh_inline_parsed_ref(
         signature_bytes,
         pubkey_bytes,
         script_pubkey,
@@ -1379,6 +1480,40 @@ pub fn verify_p2pkh_inline_parsed(
     script_pubkey: &[u8],
     flags: u32,
     tx: &Transaction,
+    input_index: usize,
+    height: u64,
+    network: crate::types::Network,
+    precomputed_sighash_all: Option<[u8; 32]>,
+    precomputed_p2pkh_hash: Option<[u8; 20]>,
+    #[cfg(all(feature = "production", feature = "blvm-secp256k1"))] ecdsa_collect: Option<(
+        &crate::ecdsa_batch::EcdsaSignatureCollector,
+        usize,
+    )>,
+) -> Result<bool> {
+    verify_p2pkh_inline_parsed_ref(
+        signature_bytes,
+        pubkey_bytes,
+        script_pubkey,
+        flags,
+        TxRef::from_owned(tx, None),
+        input_index,
+        height,
+        network,
+        precomputed_sighash_all,
+        precomputed_p2pkh_hash,
+        #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+        ecdsa_collect,
+    )
+}
+
+#[cfg(feature = "production")]
+#[inline]
+pub(crate) fn verify_p2pkh_inline_parsed_ref(
+    signature_bytes: &[u8],
+    pubkey_bytes: &[u8],
+    script_pubkey: &[u8],
+    flags: u32,
+    tx: TxRef<'_>,
     input_index: usize,
     height: u64,
     network: crate::types::Network,
@@ -1423,7 +1558,7 @@ pub fn verify_p2pkh_inline_parsed(
         precomp
     } else {
         // Incremental hasher (REVERT calculate-path: S10 189.4 vs nocache 195.6).
-        crate::transaction_hash::compute_legacy_sighash_nocache(
+        crate::transaction_hash::compute_legacy_sighash_nocache_ref(
             tx,
             input_index,
             script_pubkey,
@@ -1510,6 +1645,34 @@ pub fn verify_p2pk_inline(
         usize,
     )>,
 ) -> Result<bool> {
+    verify_p2pk_inline_ref(
+        script_sig,
+        script_pubkey,
+        flags,
+        TxRef::from_owned(tx, None),
+        input_index,
+        height,
+        network,
+        #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+        ecdsa_collect,
+    )
+}
+
+#[cfg(feature = "production")]
+#[inline]
+pub(crate) fn verify_p2pk_inline_ref(
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    flags: u32,
+    tx: TxRef<'_>,
+    input_index: usize,
+    height: u64,
+    network: crate::types::Network,
+    #[cfg(all(feature = "production", feature = "blvm-secp256k1"))] ecdsa_collect: Option<(
+        &crate::ecdsa_batch::EcdsaSignatureCollector,
+        usize,
+    )>,
+) -> Result<bool> {
     let Some(pubkey_bytes) = canonical_p2pk_pubkey(script_pubkey) else {
         return Ok(false);
     };
@@ -1526,7 +1689,7 @@ pub fn verify_p2pk_inline(
     // Key push is not a DER signature push, so FindAndDelete is the identity.
     let script_code: &[u8] = script_pubkey;
 
-    let sighash = crate::transaction_hash::compute_legacy_sighash_nocache(
+    let sighash = crate::transaction_hash::compute_legacy_sighash_nocache_ref(
         tx,
         input_index,
         script_code,
@@ -1592,10 +1755,10 @@ fn failed_multisig_nullfail(flags: u32, success: bool, any_nonempty_signature: b
 /// Returns Some(Ok(true/false)) if we handled it, None to fall through to interpreter.
 #[allow(clippy::too_many_arguments)]
 fn try_verify_p2sh_multisig_fast_path(
-    script_sig: &ByteString,
+    script_sig: &[u8],
     script_pubkey: &[u8],
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -1620,7 +1783,7 @@ fn try_verify_p2sh_multisig_fast_path(
     {
         return None;
     }
-    let pushes = parse_borrowed_pushes(script_sig.as_ref())?;
+    let pushes = parse_borrowed_pushes(script_sig)?;
     if pushes.len() < 2 {
         return None;
     }
@@ -1645,7 +1808,7 @@ fn try_verify_p2sh_multisig_fast_path(
 
     let cleaned = multisig_script_code(redeem, &signatures);
 
-    use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input};
+    use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input_ref};
 
     // IBD deferral: cartesian oracle → SoA/GPU; Core match + NULLFAIL at block end.
     #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
@@ -1671,7 +1834,7 @@ fn try_verify_p2sh_multisig_fast_path(
                     *h
                 } else {
                     let sighash_type = SighashType::from_byte(sighash_byte);
-                    let h = match calculate_transaction_sighash_single_input(
+                    let h = match calculate_transaction_sighash_single_input_ref(
                         tx,
                         input_index,
                         &cleaned,
@@ -1739,7 +1902,7 @@ fn try_verify_p2sh_multisig_fast_path(
         let signature_bytes = &signatures[sig_index];
         let sighash_byte = signature_bytes[signature_bytes.len() - 1];
         let sighash_type = SighashType::from_byte(sighash_byte);
-        let sighash = match calculate_transaction_sighash_single_input(
+        let sighash = match calculate_transaction_sighash_single_input_ref(
             tx,
             input_index,
             &cleaned,
@@ -1805,10 +1968,10 @@ fn try_verify_p2sh_multisig_fast_path(
 #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_verify_p2sh_multisig_ibd(
-    script_sig: &ByteString,
+    script_sig: &[u8],
     script_pubkey: &[u8],
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -1836,10 +1999,10 @@ pub(crate) fn try_verify_p2sh_multisig_ibd(
 /// scriptSig is bottom-to-top. The top `m` pushes are the signatures.
 #[allow(clippy::too_many_arguments)]
 fn try_verify_bare_multisig_fast_path(
-    script_sig: &ByteString,
+    script_sig: &[u8],
     script_pubkey: &[u8],
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -1850,7 +2013,7 @@ fn try_verify_bare_multisig_fast_path(
     >,
 ) -> Option<Result<bool>> {
     let (m, _n, pubkeys) = parse_redeem_multisig(script_pubkey)?;
-    let pushes = parse_borrowed_pushes(script_sig.as_ref())?;
+    let pushes = parse_borrowed_pushes(script_sig)?;
     let Some((dummy, signatures)) = checkmultisig_window(&pushes, m, false) else {
         return Some(Ok(false));
     };
@@ -1862,7 +2025,7 @@ fn try_verify_bare_multisig_fast_path(
 
     let cleaned = multisig_script_code(script_pubkey, &signatures);
 
-    use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input};
+    use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input_ref};
 
     let mut sig_index = 0;
     let mut valid_sigs = 0u8;
@@ -1877,7 +2040,7 @@ fn try_verify_bare_multisig_fast_path(
         let signature_bytes = &signatures[sig_index];
         let sighash_byte = signature_bytes[signature_bytes.len() - 1];
         let sighash_type = SighashType::from_byte(sighash_byte);
-        let sighash = match calculate_transaction_sighash_single_input(
+        let sighash = match calculate_transaction_sighash_single_input_ref(
             tx,
             input_index,
             &cleaned,
@@ -1947,7 +2110,7 @@ fn verify_p2sh_p2pkh_redeem(
     pubkey_bytes: &[u8],
     redeem: &[u8],
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     block_height: Option<u64>,
@@ -1965,7 +2128,9 @@ fn verify_p2sh_p2pkh_redeem(
     let sighash = if let Some(precomp) = precomputed_sighash_all {
         precomp
     } else {
-        use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input};
+        use crate::transaction_hash::{
+            SighashType, calculate_transaction_sighash_single_input_ref,
+        };
         let sighash_byte = signature_bytes[signature_bytes.len() - 1];
         let sighash_type = SighashType::from_byte(sighash_byte);
         let deleted_storage;
@@ -1976,7 +2141,7 @@ fn verify_p2sh_p2pkh_redeem(
                 with_push_pattern(signature_bytes, |pattern| find_and_delete(redeem, pattern));
             deleted_storage.as_ref()
         };
-        calculate_transaction_sighash_single_input(
+        calculate_transaction_sighash_single_input_ref(
             tx,
             input_index,
             script_code,
@@ -1987,7 +2152,9 @@ fn verify_p2sh_p2pkh_redeem(
     };
     #[cfg(not(feature = "production"))]
     let sighash = {
-        use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input};
+        use crate::transaction_hash::{
+            SighashType, calculate_transaction_sighash_single_input_ref,
+        };
         let sighash_byte = signature_bytes[signature_bytes.len() - 1];
         let sighash_type = SighashType::from_byte(sighash_byte);
         let deleted_storage;
@@ -1998,7 +2165,7 @@ fn verify_p2sh_p2pkh_redeem(
                 with_push_pattern(signature_bytes, |pattern| find_and_delete(redeem, pattern));
             deleted_storage.as_ref()
         };
-        calculate_transaction_sighash_single_input(
+        calculate_transaction_sighash_single_input_ref(
             tx,
             input_index,
             script_code,
@@ -2068,7 +2235,7 @@ fn verify_p2sh_p2pk_redeem(
     pubkey_bytes: &[u8],
     redeem: &[u8],
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     block_height: Option<u64>,
@@ -2077,7 +2244,7 @@ fn verify_p2sh_p2pk_redeem(
         &crate::transaction_hash::SighashMidstateCache,
     >,
 ) -> Result<bool> {
-    use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input};
+    use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input_ref};
     let sighash_byte = signature_bytes[signature_bytes.len() - 1];
     let sighash_type = SighashType::from_byte(sighash_byte);
     // Redeem is the 35- or 67-byte pay-to-pubkey template. Its only push is the
@@ -2090,7 +2257,7 @@ fn verify_p2sh_p2pk_redeem(
             with_push_pattern(signature_bytes, |pattern| find_and_delete(redeem, pattern));
         deleted_storage.as_ref()
     };
-    let sighash = calculate_transaction_sighash_single_input(
+    let sighash = calculate_transaction_sighash_single_input_ref(
         tx,
         input_index,
         script_code,
@@ -2120,10 +2287,10 @@ fn verify_p2sh_p2pk_redeem(
 #[cfg(feature = "production")]
 #[allow(clippy::too_many_arguments)]
 fn try_verify_p2sh_fast_path(
-    script_sig: &ByteString,
+    script_sig: &[u8],
     script_pubkey: &[u8],
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -2154,9 +2321,7 @@ fn try_verify_p2sh_fast_path(
 
     // P2SH-P2PKH is three data pushes. Borrow them. The owned parse below is for
     // numeric pushes and redeems that still run the interpreter.
-    if let Some((signature_bytes, pubkey_bytes, redeem)) =
-        parse_p2sh_p2pkh_pushes(script_sig.as_ref())
-    {
+    if let Some((signature_bytes, pubkey_bytes, redeem)) = parse_p2sh_p2pkh_pushes(script_sig) {
         let redeem_sha = OptimizedSha256::new().hash(redeem);
         let redeem_hash = Ripemd160::digest(redeem_sha);
         if &redeem_hash[..] != expected_hash {
@@ -2188,9 +2353,7 @@ fn try_verify_p2sh_fast_path(
     }
 
     // P2SH-P2PK is a signature push plus a 35-byte or 67-byte redeem.
-    if let Some((signature_bytes, pubkey_bytes, redeem)) =
-        parse_p2sh_p2pk_pushes(script_sig.as_ref())
-    {
+    if let Some((signature_bytes, pubkey_bytes, redeem)) = parse_p2sh_p2pk_pushes(script_sig) {
         let redeem_sha = OptimizedSha256::new().hash(redeem);
         let redeem_hash = Ripemd160::digest(redeem_sha);
         if &redeem_hash[..] != expected_hash {
@@ -2213,7 +2376,7 @@ fn try_verify_p2sh_fast_path(
 
     // The redeem is the last push and is only used as script bytes. The items
     // under it are copied because the interpreter pops them.
-    let pushes = parse_borrowed_pushes(script_sig.as_ref())?;
+    let pushes = parse_borrowed_pushes(script_sig)?;
     if pushes.is_empty() {
         return None;
     }
@@ -2435,8 +2598,47 @@ pub fn verify_p2wpkh_inline(
         usize,
     )>,
 ) -> Result<bool> {
-    let signature_bytes = &witness[0];
-    let pubkey_bytes = &witness[1];
+    verify_p2wpkh_inline_ref(
+        WitnessStackRef::Owned(witness.as_slice()),
+        script_pubkey,
+        flags,
+        TxRef::from_owned(tx, None),
+        input_index,
+        prevout_value,
+        height,
+        network,
+        precomputed_bip143,
+        precomputed_sighash_all,
+        #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+        ecdsa_collect,
+    )
+}
+
+#[cfg(feature = "production")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn verify_p2wpkh_inline_ref(
+    witness: WitnessStackRef<'_>,
+    script_pubkey: &[u8],
+    flags: u32,
+    tx: TxRef<'_>,
+    input_index: usize,
+    prevout_value: i64,
+    height: u64,
+    network: crate::types::Network,
+    precomputed_bip143: Option<&crate::transaction_hash::Bip143PrecomputedHashes>,
+    precomputed_sighash_all: Option<[u8; 32]>,
+    #[cfg(all(feature = "production", feature = "blvm-secp256k1"))] ecdsa_collect: Option<(
+        &crate::ecdsa_batch::EcdsaSignatureCollector,
+        usize,
+    )>,
+) -> Result<bool> {
+    let Some(signature_bytes) = witness.get(0) else {
+        return Ok(false);
+    };
+    let Some(pubkey_bytes) = witness.get(1) else {
+        return Ok(false);
+    };
     if (pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65) || signature_bytes.is_empty() {
         return Ok(false);
     }
@@ -2454,7 +2656,7 @@ pub fn verify_p2wpkh_inline(
         if let Some(precomp) = precomputed_sighash_all {
             precomp
         } else {
-            crate::transaction_hash::calculate_bip143_sighash(
+            crate::transaction_hash::calculate_bip143_sighash_ref(
                 tx,
                 input_index,
                 &p2pkh_script_code,
@@ -2464,7 +2666,7 @@ pub fn verify_p2wpkh_inline(
             )?
         }
     } else {
-        crate::transaction_hash::calculate_bip143_sighash(
+        crate::transaction_hash::calculate_bip143_sighash_ref(
             tx,
             input_index,
             &p2pkh_script_code,
@@ -2517,6 +2719,41 @@ pub fn verify_p2wpkh_in_p2sh_inline(
         usize,
     )>,
 ) -> Result<bool> {
+    verify_p2wpkh_in_p2sh_inline_ref(
+        script_sig,
+        WitnessStackRef::Owned(witness.as_slice()),
+        script_pubkey,
+        flags,
+        TxRef::from_owned(tx, None),
+        input_index,
+        prevout_value,
+        height,
+        network,
+        precomputed_bip143,
+        #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+        ecdsa_collect,
+    )
+}
+
+#[cfg(feature = "production")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn verify_p2wpkh_in_p2sh_inline_ref(
+    script_sig: &[u8],
+    witness: WitnessStackRef<'_>,
+    script_pubkey: &[u8],
+    flags: u32,
+    tx: TxRef<'_>,
+    input_index: usize,
+    prevout_value: i64,
+    height: u64,
+    network: crate::types::Network,
+    precomputed_bip143: Option<&crate::transaction_hash::Bip143PrecomputedHashes>,
+    #[cfg(all(feature = "production", feature = "blvm-secp256k1"))] ecdsa_collect: Option<(
+        &crate::ecdsa_batch::EcdsaSignatureCollector,
+        usize,
+    )>,
+) -> Result<bool> {
     let expected_hash = &script_pubkey[2..22];
     let Some(redeem) = single_data_push(script_sig) else {
         return Ok(false);
@@ -2536,8 +2773,12 @@ pub fn verify_p2wpkh_in_p2sh_inline(
     if witness.len() != 2 {
         return Ok(false);
     }
-    let signature_bytes = &witness[0];
-    let pubkey_bytes = &witness[1];
+    let Some(signature_bytes) = witness.get(0) else {
+        return Ok(false);
+    };
+    let Some(pubkey_bytes) = witness.get(1) else {
+        return Ok(false);
+    };
     if (pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65) || signature_bytes.is_empty() {
         return Ok(false);
     }
@@ -2550,7 +2791,7 @@ pub fn verify_p2wpkh_in_p2sh_inline(
 
     let p2pkh_script_code = bip143_p2wpkh_script_code(expected_pubkey_hash);
     let sighash_byte = signature_bytes[signature_bytes.len() - 1];
-    let sighash = crate::transaction_hash::calculate_bip143_sighash(
+    let sighash = crate::transaction_hash::calculate_bip143_sighash_ref(
         tx,
         input_index,
         &p2pkh_script_code,
@@ -2576,11 +2817,11 @@ pub fn verify_p2wpkh_in_p2sh_inline(
 #[cfg(feature = "production")]
 #[allow(clippy::too_many_arguments)]
 fn try_verify_p2wpkh_fast_path(
-    script_sig: &ByteString,
+    script_sig: &[u8],
     script_pubkey: &[u8],
-    witness: &crate::witness::Witness,
+    witness: WitnessStackRef<'_>,
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -2610,7 +2851,7 @@ fn try_verify_p2wpkh_fast_path(
     }
     let height = block_height.unwrap_or(0);
     let prevout_value = prevout_values.get(input_index).copied().unwrap_or(0);
-    Some(verify_p2wpkh_inline(
+    Some(verify_p2wpkh_inline_ref(
         witness,
         script_pubkey,
         flags,
@@ -2630,11 +2871,11 @@ fn try_verify_p2wpkh_fast_path(
 #[cfg(feature = "production")]
 #[allow(clippy::too_many_arguments)]
 fn try_verify_p2wpkh_in_p2sh_fast_path(
-    script_sig: &ByteString,
+    script_sig: &[u8],
     script_pubkey: &[u8],
-    witness: &crate::witness::Witness,
+    witness: WitnessStackRef<'_>,
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -2666,17 +2907,17 @@ fn try_verify_p2wpkh_in_p2sh_fast_path(
     if witness.len() != 2 {
         return None;
     }
-    let redeem = single_data_push(script_sig.as_ref())?;
+    let redeem = single_data_push(script_sig)?;
     if redeem.len() != 22 || redeem[0] != OP_0 || redeem[1] != PUSH_20_BYTES {
         return None;
     }
-    if !redeem_push_is_canonical(script_sig.as_ref(), redeem) {
+    if !redeem_push_is_canonical(script_sig, redeem) {
         return Some(Ok(false));
     }
     let height = block_height.unwrap_or(0);
     let prevout_value = prevout_values.get(input_index).copied().unwrap_or(0);
-    Some(verify_p2wpkh_in_p2sh_inline(
-        script_sig.as_ref(),
+    Some(verify_p2wpkh_in_p2sh_inline_ref(
+        script_sig,
         witness,
         script_pubkey,
         flags,
@@ -2746,11 +2987,11 @@ fn try_collect_witness_ecdsa(
 #[cfg(feature = "production")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_verify_p2wsh_in_p2sh_fast_path(
-    script_sig: &ByteString,
+    script_sig: &[u8],
     script_pubkey: &[u8],
-    witness: &crate::witness::Witness,
+    witness: WitnessStackRef<'_>,
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -2780,11 +3021,11 @@ pub(crate) fn try_verify_p2wsh_in_p2sh_fast_path(
     {
         return None;
     }
-    let redeem = single_data_push(script_sig.as_ref())?;
+    let redeem = single_data_push(script_sig)?;
     if redeem.len() != 34 || redeem[0] != OP_0 || redeem[1] != PUSH_32_BYTES {
         return None;
     }
-    if !redeem_push_is_canonical(script_sig.as_ref(), redeem) {
+    if !redeem_push_is_canonical(script_sig, redeem) {
         return Some(Ok(false));
     }
     let expected_hash = &script_pubkey[2..22];
@@ -2822,9 +3063,9 @@ pub(crate) fn try_verify_p2wsh_in_p2sh_fast_path(
 pub(crate) fn try_verify_p2wsh_fast_path(
     script_sig: &[u8],
     script_pubkey: &[u8],
-    witness: &crate::witness::Witness,
+    witness: WitnessStackRef<'_>,
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -2861,7 +3102,7 @@ pub(crate) fn try_verify_p2wsh_fast_path(
         }
     }
     // Borrow the witness script. A hash mismatch rejects before any stack copy.
-    let witness_script: &[u8] = witness.last().expect("witness not empty").as_ref();
+    let witness_script: &[u8] = witness.last().expect("witness not empty");
     let program_hash = &script_pubkey[2..34];
     let witness_script_hash = OptimizedSha256::new().hash(witness_script);
     if &witness_script_hash[..] != program_hash {
@@ -2883,8 +3124,8 @@ pub(crate) fn try_verify_p2wsh_fast_path(
         && witness_script[24] == OP_CHECKSIG
         && witness.len() == 3
     {
-        let signature_bytes: &[u8] = witness[0].as_ref();
-        let pubkey_bytes: &[u8] = witness[1].as_ref();
+        let signature_bytes: &[u8] = witness.get(0).expect("len == 3");
+        let pubkey_bytes: &[u8] = witness.get(1).expect("len == 3");
         if (pubkey_bytes.len() == 33 || pubkey_bytes.len() == 65) && !signature_bytes.is_empty() {
             let expected_pubkey_hash = &witness_script[3..23];
             let pubkey_sha256 = OptimizedSha256::new().hash(pubkey_bytes);
@@ -2892,7 +3133,7 @@ pub(crate) fn try_verify_p2wsh_fast_path(
             if &pubkey_hash[..] == expected_pubkey_hash {
                 let sighash_byte = signature_bytes[signature_bytes.len() - 1];
                 let amount = prevout_values.get(input_index).copied().unwrap_or(0);
-                match crate::transaction_hash::calculate_bip143_sighash(
+                match crate::transaction_hash::calculate_bip143_sighash_ref(
                     tx,
                     input_index,
                     witness_script,
@@ -2940,11 +3181,11 @@ pub(crate) fn try_verify_p2wsh_fast_path(
     // P2WSH-with-P2PK fast-path: witness_script = push(pubkey) OP_CHECKSIG, stack = [sig]. BIP143 inline verify.
     if witness_sigversion == SigVersion::WitnessV0 && witness.len() == 2 {
         if let Some(pubkey_bytes) = canonical_p2pk_pubkey(witness_script) {
-            let signature_bytes: &[u8] = witness[0].as_ref();
+            let signature_bytes: &[u8] = witness.get(0).expect("len == 2");
             if !signature_bytes.is_empty() {
                 let sighash_byte = signature_bytes[signature_bytes.len() - 1];
                 let amount = prevout_values.get(input_index).copied().unwrap_or(0);
-                match crate::transaction_hash::calculate_bip143_sighash(
+                match crate::transaction_hash::calculate_bip143_sighash_ref(
                     tx,
                     input_index,
                     witness_script,
@@ -2994,7 +3235,15 @@ pub(crate) fn try_verify_p2wsh_fast_path(
     // Those items are borrowed from the witness. The interpreter copy is below.
     if witness_sigversion == SigVersion::WitnessV0 {
         if let Some((m, _n, pubkeys)) = parse_redeem_multisig(witness_script) {
-            let items = &witness[..witness.len() - 1];
+            let item_count = witness.len() - 1;
+            if item_count != (m as usize) + 1 {
+                return Some(Ok(false));
+            }
+            let mut items_buf: [&[u8]; 21] = [&[]; 21];
+            for (slot, elem) in items_buf[..item_count].iter_mut().zip(witness.iter()) {
+                *slot = elem;
+            }
+            let items = &items_buf[..item_count];
             let Some((dummy, signatures)) = checkmultisig_window(items, m, true) else {
                 return Some(Ok(false));
             };
@@ -3032,7 +3281,7 @@ pub(crate) fn try_verify_p2wsh_fast_path(
                     {
                         *h
                     } else {
-                        let h = match crate::transaction_hash::calculate_bip143_sighash(
+                        let h = match crate::transaction_hash::calculate_bip143_sighash_ref(
                             tx,
                             input_index,
                             script_code,
@@ -3108,7 +3357,7 @@ pub(crate) fn try_verify_p2wsh_fast_path(
                     }));
                 }
                 let sighash_byte = signature_bytes[signature_bytes.len() - 1];
-                match crate::transaction_hash::calculate_bip143_sighash(
+                match crate::transaction_hash::calculate_bip143_sighash_ref(
                     tx,
                     input_index,
                     script_code,
@@ -3159,7 +3408,7 @@ pub(crate) fn try_verify_p2wsh_fast_path(
     let mut stack: Vec<StackElement> = witness
         .iter()
         .take(witness.len() - 1)
-        .map(|w| to_stack_element(w))
+        .map(to_stack_element)
         .collect();
     let result = eval_script_with_context_full_inner(
         witness_script,
@@ -3196,11 +3445,11 @@ pub(crate) fn taproot_script_flags(flags: u32) -> bool {
 #[cfg(feature = "production")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_verify_p2tr_scriptpath_p2pk_fast_path(
-    script_sig: &ByteString,
+    script_sig: &[u8],
     script_pubkey: &[u8],
-    witness: &crate::witness::Witness,
+    witness: WitnessStackRef<'_>,
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -3222,33 +3471,33 @@ pub(crate) fn try_verify_p2tr_scriptpath_p2pk_fast_path(
     if witness.len() < 3 {
         return None;
     }
-    let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex(witness);
+    let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex_ref(witness);
     // Cheap shape checks BEFORE control-block SHA-256 + secp256k1 key tweak so Ordinals
     // and non-P2PK Tapscripts do not pay duplicate crypto on fast-path miss.
     if witness_body.len() != 3 {
         return None;
     }
-    let control_block = &witness_body[2];
+    let control_block = witness_body.get(2)?;
     if control_block.is_empty()
         || (control_block[0] & 0xfe) != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
     {
         return None;
     }
-    let tapscript = &witness_body[1];
+    let tapscript = witness_body.get(1)?;
     if tapscript.len() != 34 || tapscript[0] != PUSH_32_BYTES || tapscript[33] != OP_CHECKSIG {
         return None;
     }
     let (sig_bytes, sighash_type) =
-        crate::bip348::try_parse_taproot_schnorr_witness_sig(witness_body[0].as_ref())?;
+        crate::bip348::try_parse_taproot_schnorr_witness_sig(witness_body.get(0)?)?;
     let mut output_key = [0u8; 32];
     output_key.copy_from_slice(&script_pubkey[2..34]);
-    let leaf_hash =
-        match crate::taproot::verify_taproot_script_path_borrowed(&witness_body, &output_key) {
-            Ok(Some(h)) => h,
-            Ok(None) | Err(_) => return None,
-        };
+    let leaf_hash = match crate::taproot::verify_taproot_script_path_ref(witness_body, &output_key)
+    {
+        Ok(Some(h)) => h,
+        Ok(None) | Err(_) => return None,
+    };
     let pubkey_32 = &tapscript[1..33];
-    let sighash = crate::taproot::compute_tapscript_signature_hash_with_leaf_hash(
+    let sighash = crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_ref(
         tx,
         input_index,
         prevout_values,
@@ -3295,8 +3544,8 @@ fn parse_taproot_keypath_sig(sig_bytes: &[u8]) -> Option<([u8; 64], u8)> {
 #[allow(clippy::too_many_arguments)]
 fn verify_p2tr_keypath_witness(
     script_pubkey: &[u8],
-    witness: &crate::witness::Witness,
-    tx: &Transaction,
+    witness: WitnessStackRef<'_>,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -3306,16 +3555,18 @@ fn verify_p2tr_keypath_witness(
         try_parse_taproot_schnorr_witness_sig, verify_tapscript_schnorr_signature,
     };
 
-    let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex(witness);
+    let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex_ref(witness);
     if witness_body.len() != 1 {
         return Ok(false);
     }
-    let Some((sig_bytes, sighash_type)) = try_parse_taproot_schnorr_witness_sig(&witness_body[0])
-    else {
+    let Some(sig_elem) = witness_body.get(0) else {
+        return Ok(false);
+    };
+    let Some((sig_bytes, sighash_type)) = try_parse_taproot_schnorr_witness_sig(sig_elem) else {
         return Ok(false);
     };
     let output_key = &script_pubkey[2..34];
-    let sighash = crate::taproot::compute_taproot_signature_hash(
+    let sighash = crate::taproot::compute_taproot_signature_hash_ref(
         tx,
         input_index,
         prevout_values,
@@ -3329,11 +3580,11 @@ fn verify_p2tr_keypath_witness(
 #[cfg(feature = "production")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_verify_p2tr_keypath_fast_path(
-    script_sig: &ByteString,
+    script_sig: &[u8],
     script_pubkey: &[u8],
-    witness: &crate::witness::Witness,
+    witness: WitnessStackRef<'_>,
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -3353,15 +3604,15 @@ pub(crate) fn try_verify_p2tr_keypath_fast_path(
         return None;
     }
     // Key-path: one stack element after optional annex strip (BIP340 Schnorr check).
-    let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex(witness);
+    let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex_ref(witness);
     if witness_body.len() != 1 {
         return None;
     }
     let (sig_bytes, sighash_type) =
-        crate::bip348::try_parse_taproot_schnorr_witness_sig(&witness_body[0])?;
+        crate::bip348::try_parse_taproot_schnorr_witness_sig(witness_body.get(0)?)?;
     let output_key = &script_pubkey[2..34];
     Some(
-        crate::taproot::compute_taproot_signature_hash(
+        crate::taproot::compute_taproot_signature_hash_ref(
             tx,
             input_index,
             prevout_values,
@@ -3393,6 +3644,61 @@ pub fn verify_script_with_context_full(
     block_height: Option<u64>,
     median_time_past: Option<u64>,
     network: crate::types::Network,
+    sigversion: SigVersion,
+    #[cfg(feature = "production")] schnorr_collector: Option<
+        &crate::bip348::SchnorrSignatureCollector,
+    >,
+    precomputed_bip143: Option<&crate::transaction_hash::Bip143PrecomputedHashes>,
+    #[cfg(feature = "production")] precomputed_sighash_all: Option<[u8; 32]>,
+    #[cfg(feature = "production")] sighash_cache: Option<
+        &crate::transaction_hash::SighashMidstateCache,
+    >,
+    #[cfg(feature = "production")] precomputed_p2pkh_hash: Option<[u8; 20]>,
+    #[cfg(all(feature = "production", feature = "blvm-secp256k1"))] ecdsa_collect: Option<(
+        &crate::ecdsa_batch::EcdsaSignatureCollector,
+        usize,
+    )>,
+) -> Result<bool> {
+    verify_script_with_context_full_ref(
+        script_sig.as_slice(),
+        script_pubkey,
+        witness.map(|w| WitnessStackRef::Owned(w.as_slice())),
+        flags,
+        TxRef::from_owned(tx, None),
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        block_height,
+        median_time_past,
+        network,
+        sigversion,
+        #[cfg(feature = "production")]
+        schnorr_collector,
+        precomputed_bip143,
+        #[cfg(feature = "production")]
+        precomputed_sighash_all,
+        #[cfg(feature = "production")]
+        sighash_cache,
+        #[cfg(feature = "production")]
+        precomputed_p2pkh_hash,
+        #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+        ecdsa_collect,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_script_with_context_full_ref(
+    script_sig: &[u8],
+    script_pubkey: &[u8],
+    witness: Option<WitnessStackRef<'_>>,
+    flags: u32,
+    tx: TxRef<'_>,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    block_height: Option<u64>,
+    median_time_past: Option<u64>,
+    network: crate::types::Network,
     _sigversion: SigVersion,
     #[cfg(feature = "production")] schnorr_collector: Option<
         &crate::bip348::SchnorrSignatureCollector,
@@ -3416,14 +3722,15 @@ pub fn verify_script_with_context_full(
     }
 
     // libbitcoin-consensus check (multi-input verify_script): prevouts length must match vin size
-    if prevout_values.len() != tx.inputs.len() || prevout_script_pubkeys.len() != tx.inputs.len() {
+    if prevout_values.len() != tx.input_count() || prevout_script_pubkeys.len() != tx.input_count()
+    {
         return Err(ConsensusError::ScriptErrorWithCode {
             code: ScriptErrorCode::TxInputInvalid,
             message: format!(
                 "Prevout slices: values={}, script_pubkeys={}, input_count={} (input_idx={})",
                 prevout_values.len(),
                 prevout_script_pubkeys.len(),
-                tx.inputs.len(),
+                tx.input_count(),
                 input_index,
             )
             .into(),
@@ -3466,13 +3773,13 @@ pub fn verify_script_with_context_full(
     }
 
     // libbitcoin-consensus check: input_index must be valid
-    if input_index >= tx.inputs.len() {
+    if input_index >= tx.input_count() {
         return Err(ConsensusError::ScriptErrorWithCode {
             code: ScriptErrorCode::TxInputInvalid,
             message: format!(
                 "Input index {} out of bounds (tx has {} inputs)",
                 input_index,
-                tx.inputs.len()
+                tx.input_count()
             )
             .into(),
         });
@@ -3481,7 +3788,7 @@ pub fn verify_script_with_context_full(
     // P2PK / P2PKH / P2SH fast-paths — skip interpreter for common legacy scripts
     #[cfg(feature = "production")]
     if !fast_paths_disabled() && witness.is_none() {
-        if let Some(result) = try_verify_p2pk_fast_path(
+        if let Some(result) = try_verify_p2pk_fast_path_ref(
             script_sig,
             script_pubkey,
             flags,
@@ -3497,7 +3804,7 @@ pub fn verify_script_with_context_full(
             FAST_PATH_P2PK.fetch_add(1, Ordering::Relaxed);
             return result;
         }
-        if let Some(result) = try_verify_p2pkh_fast_path(
+        if let Some(result) = try_verify_p2pkh_fast_path_ref(
             script_sig,
             script_pubkey,
             flags,
@@ -3672,7 +3979,7 @@ pub fn verify_script_with_context_full(
                 FAST_PATH_P2TR.fetch_add(1, Ordering::Relaxed);
                 return result;
             }
-            if let Some(result) = crate::script::templates::try_verify_p2tr_unexec_if_fast_path(
+            if let Some(result) = crate::script::templates::try_verify_p2tr_unexec_if_fast_path_ref(
                 script_sig,
                 script_pubkey,
                 wit,
@@ -3796,7 +4103,7 @@ pub fn verify_script_with_context_full(
         // A non-empty witness is not a P2SH-multisig spend. The check below
         // this block rejects it; this fast path must not return first.
         let witness_blocks_legacy = (flags & flags::SCRIPT_VERIFY_WITNESS) != 0
-            && witness.is_some_and(|w| !crate::witness::witness_stack_is_null(w));
+            && witness.is_some_and(|w| !crate::witness::witness_stack_is_null_ref(w));
         if run_fast_paths && !witness_blocks_legacy {
             if let Some(result) = try_verify_p2sh_multisig_fast_path(
                 script_sig,
@@ -3893,10 +4200,7 @@ pub fn verify_script_with_context_full(
     });
     // Nested v0 scriptSig must be the canonical push of the redeem script.
     if nested_witness_program
-        && !redeem_push_is_canonical(
-            script_sig.as_ref(),
-            redeem_script.as_ref().expect("nested redeem"),
-        )
+        && !redeem_push_is_canonical(script_sig, redeem_script.as_ref().expect("nested redeem"))
     {
         return Ok(false);
     }
@@ -4019,7 +4323,7 @@ pub fn verify_script_with_context_full(
                 median_time_past,
                 network,
                 SigVersion::WitnessV0,
-                Some(witness_script.as_ref()),
+                Some(witness_script),
                 None,
                 None,
                 None, // tapscript_validation_weight
@@ -4033,8 +4337,12 @@ pub fn verify_script_with_context_full(
             if witness_stack.len() != 2 {
                 return Ok(false);
             }
-            let signature_bytes = &witness_stack[0];
-            let pubkey_bytes = &witness_stack[1];
+            let Some(signature_bytes) = witness_stack.get(0) else {
+                return Ok(false);
+            };
+            let Some(pubkey_bytes) = witness_stack.get(1) else {
+                return Ok(false);
+            };
             if signature_bytes.is_empty() {
                 return Ok(false);
             }
@@ -4054,7 +4362,7 @@ pub fn verify_script_with_context_full(
             let sighash_byte = signature_bytes[signature_bytes.len() - 1];
             let amount = prevout_values.get(input_index).copied().unwrap_or(0);
             let p2pkh_script_code = bip143_p2wpkh_script_code(pubkey_hash);
-            let sighash = crate::transaction_hash::calculate_bip143_sighash(
+            let sighash = crate::transaction_hash::calculate_bip143_sighash_ref(
                 tx,
                 input_index,
                 &p2pkh_script_code,
@@ -4088,7 +4396,7 @@ pub fn verify_script_with_context_full(
             return Ok(false);
         }
         // After optional annex strip: 1 element = key-path; 2+ = script-path (BIP341).
-        let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex(witness_stack);
+        let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex_ref(witness_stack);
         if witness_body.is_empty() {
             return Ok(false);
         }
@@ -4110,13 +4418,14 @@ pub fn verify_script_with_context_full(
                 if witness_body.len() != 1 {
                     return Ok(false);
                 }
-                let Some((sig_bytes, sighash_type)) =
-                    parse_taproot_keypath_sig(witness_body[0].as_ref())
-                else {
+                let Some(sig_elem) = witness_body.get(0) else {
+                    return Ok(false);
+                };
+                let Some((sig_bytes, sighash_type)) = parse_taproot_keypath_sig(sig_elem) else {
                     return Ok(false);
                 };
                 let output_key = &script_pubkey[2..34];
-                let sighash = crate::taproot::compute_taproot_signature_hash(
+                let sighash = crate::taproot::compute_taproot_signature_hash_ref(
                     tx,
                     input_index,
                     prevout_values,
@@ -4134,7 +4443,7 @@ pub fn verify_script_with_context_full(
         }
         let mut output_key = [0u8; 32];
         output_key.copy_from_slice(&script_pubkey[2..34]);
-        match crate::taproot::parse_taproot_script_path_witness(&witness_body, &output_key)? {
+        match crate::taproot::parse_taproot_script_path_witness_ref(witness_body, &output_key)? {
             None => return Ok(false),
             Some((tapscript, stack_items, control_block)) => {
                 if control_block.leaf_version != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT {
@@ -4148,7 +4457,7 @@ pub fn verify_script_with_context_full(
                     stack.push(to_stack_element(item));
                 }
                 if !eval_script_with_context_full(
-                    &tapscript,
+                    tapscript,
                     stack,
                     flags,
                     tx,
@@ -4162,7 +4471,7 @@ pub fn verify_script_with_context_full(
                     None, // redeem_script_for_sighash
                     None, // script_sig_for_sighash
                     annex_hash.as_ref(),
-                    Some(crate::taproot::witness_stack_serialize_size(witness_stack) + 50),
+                    Some(crate::taproot::witness_stack_serialize_size_ref(witness_stack) + 50),
                     #[cfg(feature = "production")]
                     schnorr_collector,
                     None,
@@ -4186,13 +4495,13 @@ pub fn verify_script_with_context_full(
         if witness_stack.is_empty() {
             return Ok(false);
         }
-        let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex(witness_stack);
+        let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex_ref(witness_stack);
         if witness_body.len() < 2 {
             return Ok(false);
         }
         let mut merkle_root = [0u8; 32];
         merkle_root.copy_from_slice(&script_pubkey[2..34]);
-        match crate::taproot::parse_p2mr_script_path_witness(&witness_body, &merkle_root)? {
+        match crate::taproot::parse_p2mr_script_path_witness_ref(witness_body, &merkle_root)? {
             None => return Ok(false),
             Some((tapscript, stack_items, control_block)) => {
                 if control_block.leaf_version != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT {
@@ -4206,7 +4515,7 @@ pub fn verify_script_with_context_full(
                     stack.push(to_stack_element(item));
                 }
                 if !eval_script_with_context_full(
-                    &tapscript,
+                    tapscript,
                     stack,
                     flags,
                     tx,
@@ -4220,7 +4529,7 @@ pub fn verify_script_with_context_full(
                     None, // redeem_script_for_sighash
                     None, // script_sig_for_sighash
                     annex_hash.as_ref(),
-                    Some(crate::taproot::witness_stack_serialize_size(witness_stack) + 50),
+                    Some(crate::taproot::witness_stack_serialize_size_ref(witness_stack) + 50),
                     #[cfg(feature = "production")]
                     schnorr_collector,
                     None,
@@ -4365,10 +4674,10 @@ pub fn verify_script_with_context_full(
                         median_time_past,
                         network,
                         witness_sigversion,
-                        Some(witness_script.as_ref()), // BIP143 scriptCode for CHECKSIG inside P2WSH-in-P2SH
-                        None,                          // script_sig_for_sighash
-                        None,                          // taproot_annex_hash
-                        None,                          // tapscript_validation_weight
+                        Some(witness_script), // BIP143 scriptCode for CHECKSIG inside P2WSH-in-P2SH
+                        None,                 // script_sig_for_sighash
+                        None,                 // taproot_annex_hash
+                        None,                 // tapscript_validation_weight
                         #[cfg(feature = "production")]
                         schnorr_collector,
                         precomputed_bip143, // WitnessV0 uses BIP143
@@ -4393,8 +4702,12 @@ pub fn verify_script_with_context_full(
                 if witness_stack.len() != 2 {
                     return Ok(false); // Must be exactly [sig, pubkey]
                 }
-                let signature_bytes = &witness_stack[0];
-                let pubkey_bytes = &witness_stack[1];
+                let Some(signature_bytes) = witness_stack.get(0) else {
+                    return Ok(false);
+                };
+                let Some(pubkey_bytes) = witness_stack.get(1) else {
+                    return Ok(false);
+                };
 
                 if signature_bytes.is_empty() {
                     return Ok(false);
@@ -4414,7 +4727,7 @@ pub fn verify_script_with_context_full(
                 let sighash_byte = signature_bytes[signature_bytes.len() - 1];
                 let amount = prevout_values.get(input_index).copied().unwrap_or(0);
                 let p2pkh_script_code = bip143_p2wpkh_script_code(pubkey_hash);
-                let sighash = crate::transaction_hash::calculate_bip143_sighash(
+                let sighash = crate::transaction_hash::calculate_bip143_sighash_ref(
                     tx,
                     input_index,
                     &p2pkh_script_code,
@@ -4444,7 +4757,7 @@ pub fn verify_script_with_context_full(
             // A P2SH-wrapped program that is not v0 P2WPKH/P2WSH is not taproot.
             // It succeeds when the redeem push is canonical, unless the
             // discourage-upgradable flag is set. Witness bytes are ignored.
-            if !redeem_push_is_canonical(script_sig.as_ref(), redeem) {
+            if !redeem_push_is_canonical(script_sig, redeem) {
                 return Ok(false);
             }
             if flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM != 0 {
@@ -4505,7 +4818,7 @@ pub fn verify_script_with_context_full(
         is_direct_witness_program || is_taproot || is_p2mr || nested_witness_program;
     if witness_flag {
         if let Some(witness_stack) = witness {
-            if !crate::witness::witness_stack_is_null(witness_stack) && !accepts_witness {
+            if !crate::witness::witness_stack_is_null_ref(witness_stack) && !accepts_witness {
                 return Ok(false);
             }
         }
@@ -4532,7 +4845,7 @@ fn eval_script_with_context_full(
     script: &[u8],
     stack: &mut Vec<StackElement>,
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -4541,7 +4854,7 @@ fn eval_script_with_context_full(
     network: crate::types::Network,
     sigversion: SigVersion,
     redeem_script_for_sighash: Option<&[u8]>,
-    script_sig_for_sighash: Option<&ByteString>,
+    script_sig_for_sighash: Option<&[u8]>,
     taproot_annex_hash: Option<&Hash>,
     tapscript_validation_weight: Option<i64>,
     #[cfg(feature = "production")] schnorr_collector: Option<
@@ -4593,7 +4906,7 @@ fn eval_script_with_context_full_inner(
     script: &[u8],
     stack: &mut Vec<StackElement>,
     flags: u32,
-    tx: &Transaction,
+    tx: TxRef<'_>,
     input_index: usize,
     prevout_values: &[i64],
     prevout_script_pubkeys: &[&[u8]],
@@ -4602,7 +4915,7 @@ fn eval_script_with_context_full_inner(
     network: crate::types::Network,
     sigversion: SigVersion,
     redeem_script_for_sighash: Option<&[u8]>,
-    script_sig_for_sighash: Option<&ByteString>,
+    script_sig_for_sighash: Option<&[u8]>,
     taproot_annex_hash: Option<&Hash>,
     tapscript_validation_weight: Option<i64>,
     #[cfg(feature = "production")] schnorr_collector: Option<
@@ -6784,7 +7097,7 @@ mod parse_redeem_multisig_tests {
                 &tx.inputs[0].script_sig,
                 &script_pubkey,
                 flags,
-                tx,
+                TxRef::from_owned(tx, None),
                 0,
                 &values,
                 &prevouts,
@@ -6853,9 +7166,9 @@ mod parse_redeem_multisig_tests {
         let result = try_verify_p2wpkh_in_p2sh_fast_path(
             &script_sig,
             &script_pubkey,
-            &witness,
+            WitnessStackRef::Owned(witness.as_slice()),
             0x01, // P2SH
-            &tx,
+            TxRef::from_owned(&tx, None),
             0,
             &[0i64],
             &[],
@@ -7089,7 +7402,7 @@ fn eval_checksig_tapscript(
             .map(|s| (s, ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff)))
             .unwrap_or((&[] as &[u8], 0xffff_ffff));
         let sighash = if tapscript.is_empty() {
-            crate::taproot::compute_taproot_signature_hash(
+            crate::taproot::compute_taproot_signature_hash_ref(
                 ctx.tx,
                 ctx.input_index,
                 ctx.prevout_values,
@@ -7110,7 +7423,7 @@ fn eval_checksig_tapscript(
                     tapscript,
                 ),
             };
-            crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached(
+            crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
                 ctx.tx,
                 ctx.input_index,
                 ctx.prevout_values,
@@ -7235,7 +7548,7 @@ fn eval_checkshrincs(
         ),
     };
     let sighash =
-        match crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached(
+        match crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
             ctx.tx,
             ctx.input_index,
             ctx.prevout_values,
@@ -7298,7 +7611,7 @@ fn eval_checksig_ecdsa(
         let resolved_bip143 = precomputed_bip143.or_else(|| {
             ctx.bip143_hashes_cache.map(|cell| {
                 cell.get_or_init(|| {
-                    crate::transaction_hash::Bip143PrecomputedHashes::compute(
+                    crate::transaction_hash::Bip143PrecomputedHashes::compute_ref(
                         tx,
                         prevout_values,
                         prevout_script_pubkeys,
@@ -7306,7 +7619,7 @@ fn eval_checksig_ecdsa(
                 })
             })
         });
-        crate::transaction_hash::calculate_bip143_sighash(
+        crate::transaction_hash::calculate_bip143_sighash_ref(
             tx,
             input_index,
             script_code,
@@ -7315,7 +7628,9 @@ fn eval_checksig_ecdsa(
             resolved_bip143,
         )?
     } else {
-        use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input};
+        use crate::transaction_hash::{
+            SighashType, calculate_transaction_sighash_single_input_ref,
+        };
         let sighash_type = SighashType::from_byte(sighash_byte);
         let sig = signature_bytes;
         let base_script = match (
@@ -7343,7 +7658,7 @@ fn eval_checksig_ecdsa(
                 message: "signature is in the non-segwit script code".into(),
             });
         }
-        calculate_transaction_sighash_single_input(
+        calculate_transaction_sighash_single_input_ref(
             tx,
             input_index,
             cleaned.as_ref(),
@@ -7781,7 +8096,7 @@ fn execute_opcode_with_context_full(
             }
 
             use crate::transaction_hash::{
-                SighashType, calculate_transaction_sighash_single_input,
+                SighashType, calculate_transaction_sighash_single_input_ref,
             };
 
             // Batch path: when n*m >= 4, precompute sighashes once per sig and batch-verify all (pubkey, sig) pairs.
@@ -7790,7 +8105,7 @@ fn execute_opcode_with_context_full(
 
             #[cfg(feature = "production")]
             let (valid_sigs, _) = if use_batch {
-                // Phase 3: Batch sighash for multisig — use batch_compute_legacy_sighashes when Base
+                // Phase 3: Batch sighash for multisig — use batch_compute_legacy_sighashes_ref when Base
                 let sighashes: Vec<[u8; 32]> = if sigversion == SigVersion::Base {
                     let non_empty: Vec<_> = signatures.iter().filter(|s| !s.is_empty()).collect();
                     if non_empty.is_empty() {
@@ -7806,7 +8121,7 @@ fn execute_opcode_with_context_full(
                                 )
                             })
                             .collect();
-                        crate::transaction_hash::batch_compute_legacy_sighashes(
+                        crate::transaction_hash::batch_compute_legacy_sighashes_ref(
                             tx,
                             prevout_values,
                             prevout_script_pubkeys,
@@ -7819,7 +8134,7 @@ fn execute_opcode_with_context_full(
                     let resolved_bip143 = precomputed_bip143.or_else(|| {
                         ctx.bip143_hashes_cache.map(|cell| {
                             cell.get_or_init(|| {
-                                crate::transaction_hash::Bip143PrecomputedHashes::compute(
+                                crate::transaction_hash::Bip143PrecomputedHashes::compute_ref(
                                     tx,
                                     prevout_values,
                                     prevout_script_pubkeys,
@@ -7832,7 +8147,7 @@ fn execute_opcode_with_context_full(
                         .filter(|s| !s.is_empty())
                         .map(|sig_bytes| {
                             let sighash_byte = sig_bytes[sig_bytes.len() - 1];
-                            crate::transaction_hash::calculate_bip143_sighash(
+                            crate::transaction_hash::calculate_bip143_sighash_ref(
                                 tx,
                                 input_index,
                                 &cleaned_script_for_multisig,
@@ -7966,7 +8281,7 @@ fn execute_opcode_with_context_full(
                         let resolved_bip143 = precomputed_bip143.or_else(|| {
                             ctx.bip143_hashes_cache.map(|cell| {
                                 cell.get_or_init(|| {
-                                    crate::transaction_hash::Bip143PrecomputedHashes::compute(
+                                    crate::transaction_hash::Bip143PrecomputedHashes::compute_ref(
                                         tx,
                                         prevout_values,
                                         prevout_script_pubkeys,
@@ -7974,7 +8289,7 @@ fn execute_opcode_with_context_full(
                                 })
                             })
                         });
-                        crate::transaction_hash::calculate_bip143_sighash(
+                        crate::transaction_hash::calculate_bip143_sighash_ref(
                             tx,
                             input_index,
                             &cleaned_script_for_multisig,
@@ -7984,7 +8299,7 @@ fn execute_opcode_with_context_full(
                         )?
                     } else {
                         let sighash_type = SighashType::from_byte(sighash_byte);
-                        calculate_transaction_sighash_single_input(
+                        calculate_transaction_sighash_single_input_ref(
                             tx,
                             input_index,
                             &cleaned_script_for_multisig,
@@ -8059,7 +8374,7 @@ fn execute_opcode_with_context_full(
                         let resolved_bip143 = precomputed_bip143.or_else(|| {
                             ctx.bip143_hashes_cache.map(|cell| {
                                 cell.get_or_init(|| {
-                                    crate::transaction_hash::Bip143PrecomputedHashes::compute(
+                                    crate::transaction_hash::Bip143PrecomputedHashes::compute_ref(
                                         tx,
                                         prevout_values,
                                         prevout_script_pubkeys,
@@ -8067,7 +8382,7 @@ fn execute_opcode_with_context_full(
                                 })
                             })
                         });
-                        crate::transaction_hash::calculate_bip143_sighash(
+                        crate::transaction_hash::calculate_bip143_sighash_ref(
                             tx,
                             input_index,
                             &cleaned_script_for_multisig,
@@ -8077,7 +8392,7 @@ fn execute_opcode_with_context_full(
                         )?
                     } else {
                         let sighash_type = SighashType::from_byte(sighash_byte);
-                        calculate_transaction_sighash_single_input(
+                        calculate_transaction_sighash_single_input_ref(
                             tx,
                             input_index,
                             &cleaned_script_for_multisig,
@@ -8208,7 +8523,7 @@ fn execute_opcode_with_context_full(
             }
             let locktime_value = locktime_number as u32;
 
-            let tx_locktime = tx.lock_time as u32;
+            let tx_locktime = tx.lock_time() as u32;
 
             // CheckLockTime order (BIP65): locktime check via check_bip65
             if !check_bip65(tx_locktime, locktime_value) {
@@ -8216,11 +8531,10 @@ fn execute_opcode_with_context_full(
             }
 
             // Input sequence must NOT be SEQUENCE_FINAL (0xffffffff)
-            let input_seq = if input_index < tx.inputs.len() {
-                tx.inputs[input_index].sequence
-            } else {
-                0xffffffff
-            };
+            let input_seq = tx
+                .input(input_index)
+                .map(|inp| inp.sequence())
+                .unwrap_or(0xffffffff);
             if input_seq == 0xffffffff {
                 return Ok(false);
             }
@@ -8276,17 +8590,17 @@ fn execute_opcode_with_context_full(
             let sequence_value = sequence_number as u32;
 
             // Get input sequence number
-            if input_index >= tx.inputs.len() {
+            let Some(inp) = tx.input(input_index) else {
                 return Ok(false);
-            }
-            let input_sequence = tx.inputs[input_index].sequence as u32;
+            };
+            let input_sequence = inp.sequence() as u32;
 
             // Stack disable flag is a NOP on every version. A real relative lock
             // requires transaction version 2 or greater.
             if is_sequence_disabled(sequence_value) {
                 return Ok(true);
             }
-            if !crate::sequence_locks::version_enforces_relative_lock(tx.version) {
+            if !crate::sequence_locks::version_enforces_relative_lock(tx.version()) {
                 return Ok(false);
             }
             if is_sequence_disabled(input_sequence) {
@@ -8363,7 +8677,15 @@ fn execute_opcode_with_context_full(
                 let mut expected_hash = [0u8; 32];
                 expected_hash.copy_from_slice(&template_hash_bytes);
 
-                let actual_hash = calculate_template_hash(tx, input_index).map_err(|e| {
+                let owned_ctv_tx;
+                let ctv_tx: &Transaction = match tx {
+                    TxRef::Owned { tx: t, .. } => t,
+                    TxRef::Flat(ft) => {
+                        owned_ctv_tx = ft.to_owned_tx_and_witnesses().0;
+                        &owned_ctv_tx
+                    }
+                };
+                let actual_hash = calculate_template_hash(ctv_tx, input_index).map_err(|e| {
                     ConsensusError::ScriptErrorWithCode {
                         code: ScriptErrorCode::TxInvalid,
                         message: format!("CTV hash calculation failed: {e}").into(),

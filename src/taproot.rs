@@ -164,6 +164,14 @@ pub fn compute_script_merkle_root(
     proof: &[Hash],
     leaf_version: u8,
 ) -> Result<Hash> {
+    compute_script_merkle_root_slice(script.as_slice(), proof, leaf_version)
+}
+
+pub(crate) fn compute_script_merkle_root_slice(
+    script: &[u8],
+    proof: &[Hash],
+    leaf_version: u8,
+) -> Result<Hash> {
     let mut current_hash = crate::secp256k1_backend::tap_leaf_hash(leaf_version, script);
 
     for proof_hash in proof {
@@ -384,6 +392,7 @@ pub fn parse_taproot_script_path_witness(
 /// and returns `Ok(Some(tapleaf_hash))` so the caller can reuse `tapleaf_hash` directly in
 /// [`compute_tapscript_signature_hash_with_leaf_hash`].
 #[cfg(feature = "production")]
+#[allow(dead_code)]
 pub(crate) fn verify_taproot_script_path_borrowed(
     witness_body: &Witness,
     output_key: &[u8; 32],
@@ -1086,6 +1095,7 @@ pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash_and_key_version_ca
 /// (avoids hashing multi-hundred-KB Ordinal tapscripts twice per input).
 #[cfg(any(test, feature = "production"))]
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash(
     tx: &Transaction,
     input_index: usize,
@@ -1113,6 +1123,523 @@ pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash(
 /// Encode a number as a Bitcoin varint
 fn encode_varint(value: u64) -> Vec<u8> {
     crate::serialization::encode_varint(value)
+}
+
+// ============================================================================
+// Zero-copy TxRef / WitnessStackRef Taproot helpers (P7 Phase B)
+// ============================================================================
+
+/// Zero-copy view of a witness stack with an optional stripped trailing Taproot annex.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WitnessBodyRef<'a> {
+    stack: blvm_primitives::block_view::WitnessStackRef<'a>,
+    len: usize,
+}
+
+impl<'a> WitnessBodyRef<'a> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<&'a [u8]> {
+        if index >= self.len {
+            None
+        } else {
+            self.stack.get(index)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn last(&self) -> Option<&'a [u8]> {
+        if self.len == 0 {
+            None
+        } else {
+            self.stack.get(self.len - 1)
+        }
+    }
+}
+
+/// Zero-copy annex stripping for [`blvm_primitives::block_view::WitnessStackRef`].
+#[inline]
+pub(crate) fn strip_taproot_annex_ref<'a>(
+    witness: blvm_primitives::block_view::WitnessStackRef<'a>,
+) -> (WitnessBodyRef<'a>, Option<Hash>) {
+    let n = witness.len();
+    if n >= 2
+        && witness
+            .get(n - 1)
+            .and_then(|a| a.first())
+            .is_some_and(|&b| b == TAPROOT_ANNEX_TAG)
+    {
+        let annex = witness.get(n - 1).expect("n >= 2");
+        let annex_hash = compute_taproot_annex_sighash_hash(annex);
+        return (
+            WitnessBodyRef {
+                stack: witness,
+                len: n - 1,
+            },
+            Some(annex_hash),
+        );
+    }
+    (
+        WitnessBodyRef {
+            stack: witness,
+            len: n,
+        },
+        None,
+    )
+}
+
+/// Bitcoin `GetSerializeSize` of a [`blvm_primitives::block_view::WitnessStackRef`].
+#[inline]
+pub(crate) fn witness_stack_serialize_size_ref(
+    witness: blvm_primitives::block_view::WitnessStackRef<'_>,
+) -> i64 {
+    let compact_len = |n: usize| -> usize {
+        if n < 0xfd {
+            1
+        } else if n <= 0xffff {
+            3
+        } else if n <= 0xffff_ffff {
+            5
+        } else {
+            9
+        }
+    };
+    let mut n = compact_len(witness.len());
+    for item in witness.iter() {
+        n += compact_len(item.len()) + item.len();
+    }
+    n as i64
+}
+
+/// Zero-copy control-block & Merkle-root verification for Taproot script-path spends.
+#[cfg(feature = "production")]
+pub(crate) fn verify_taproot_script_path_ref(
+    witness_body: WitnessBodyRef<'_>,
+    output_key: &[u8; 32],
+) -> Result<Option<Hash>> {
+    if witness_body.len() < 2 {
+        return Ok(None);
+    }
+    let Some(control_block) = witness_body.last() else {
+        return Ok(None);
+    };
+    if control_block.len() < TAPROOT_CONTROL_BASE_SIZE
+        || control_block.len() > TAPROOT_CONTROL_MAX_SIZE
+        || (control_block.len() - TAPROOT_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0
+    {
+        return Ok(None);
+    }
+
+    let leaf_version = control_block[0] & 0xfe;
+    let parity = control_block[0] & 0x01;
+    let mut internal_pubkey = [0u8; 32];
+    internal_pubkey.copy_from_slice(&control_block[1..33]);
+
+    let tapscript = witness_body.get(witness_body.len() - 2).expect("len >= 2");
+    let leaf_hash = crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript);
+    let mut merkle_root = leaf_hash;
+    for chunk in control_block[33..].chunks_exact(32) {
+        let mut proof_hash = [0u8; 32];
+        proof_hash.copy_from_slice(chunk);
+        let (left, right) = if merkle_root < proof_hash {
+            (merkle_root, proof_hash)
+        } else {
+            (proof_hash, merkle_root)
+        };
+        merkle_root = crate::secp256k1_backend::tap_branch_hash(&left, &right);
+    }
+
+    let valid = match validate_taproot_key_aggregation(
+        &internal_pubkey,
+        &merkle_root,
+        output_key,
+        parity,
+    ) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    if !valid {
+        return Ok(None);
+    }
+    Ok(Some(leaf_hash))
+}
+
+/// Zero-copy parser for Taproot script-path witness from [`WitnessBodyRef`].
+pub(crate) fn parse_taproot_script_path_witness_ref<'a>(
+    witness: WitnessBodyRef<'a>,
+    output_key: &[u8; 32],
+) -> Result<Option<(&'a [u8], Vec<ByteString>, TaprootControlBlock)>> {
+    if witness.len() < 2 {
+        return Ok(None);
+    }
+    let Some(control_block_bytes) = witness.last() else {
+        return Ok(None);
+    };
+    if control_block_bytes.len() < TAPROOT_CONTROL_BASE_SIZE
+        || control_block_bytes.len() > TAPROOT_CONTROL_MAX_SIZE
+        || (control_block_bytes.len() - TAPROOT_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0
+    {
+        return Ok(None);
+    }
+
+    let leaf_version = control_block_bytes[0] & 0xfe;
+    let parity = control_block_bytes[0] & 0x01;
+    let mut internal_pubkey = [0u8; 32];
+    internal_pubkey.copy_from_slice(&control_block_bytes[1..33]);
+
+    let proof_bytes = &control_block_bytes[33..];
+    let proof_count = proof_bytes.len() / TAPROOT_CONTROL_NODE_SIZE;
+    let mut merkle_proof = Vec::with_capacity(proof_count);
+    for chunk in proof_bytes.chunks_exact(TAPROOT_CONTROL_NODE_SIZE) {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(chunk);
+        merkle_proof.push(h);
+    }
+
+    let tapscript = witness.get(witness.len() - 2).expect("len >= 2");
+    let merkle_root = compute_script_merkle_root_slice(tapscript, &merkle_proof, leaf_version)?;
+    if !validate_taproot_key_aggregation(&internal_pubkey, &merkle_root, output_key, parity)? {
+        return Ok(None);
+    }
+
+    let mut stack_items = Vec::with_capacity(witness.len() - 2);
+    for i in 0..(witness.len() - 2) {
+        stack_items.push(witness.get(i).expect("idx < len - 2").to_vec());
+    }
+
+    Ok(Some((
+        tapscript,
+        stack_items,
+        TaprootControlBlock {
+            leaf_version,
+            internal_pubkey,
+            merkle_proof,
+        },
+    )))
+}
+
+/// Zero-copy parser for P2MR (BIP 360) script-path witness from [`WitnessBodyRef`].
+pub(crate) fn parse_p2mr_script_path_witness_ref<'a>(
+    witness: WitnessBodyRef<'a>,
+    merkle_root: &[u8; 32],
+) -> Result<Option<(&'a [u8], Vec<ByteString>, P2mrControlBlock)>> {
+    use crate::constants::{P2MR_CONTROL_BASE_SIZE, P2MR_CONTROL_MAX_SIZE};
+
+    if witness.len() < 2 {
+        return Ok(None);
+    }
+    let Some(control_block) = witness.last() else {
+        return Ok(None);
+    };
+    if control_block.len() < P2MR_CONTROL_BASE_SIZE
+        || control_block.len() > P2MR_CONTROL_MAX_SIZE
+        || (control_block.len() - P2MR_CONTROL_BASE_SIZE) % TAPROOT_CONTROL_NODE_SIZE != 0
+    {
+        return Ok(None);
+    }
+    if (control_block[0] & 0x01) != 1 {
+        return Ok(None);
+    }
+
+    let leaf_version = control_block[0] & 0xfe;
+    let proof_bytes = &control_block[P2MR_CONTROL_BASE_SIZE..];
+    let proof_count = proof_bytes.len() / TAPROOT_CONTROL_NODE_SIZE;
+    let mut merkle_proof = Vec::with_capacity(proof_count);
+    for chunk in proof_bytes.chunks_exact(TAPROOT_CONTROL_NODE_SIZE) {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(chunk);
+        merkle_proof.push(h);
+    }
+
+    let script = witness.get(witness.len() - 2).expect("len >= 2");
+    let computed_root = compute_script_merkle_root_slice(script, &merkle_proof, leaf_version)?;
+    if computed_root != *merkle_root {
+        return Ok(None);
+    }
+
+    let mut stack_items = Vec::with_capacity(witness.len() - 2);
+    for i in 0..(witness.len() - 2) {
+        stack_items.push(witness.get(i).expect("idx < len - 2").to_vec());
+    }
+    Ok(Some((
+        script,
+        stack_items,
+        P2mrControlBlock {
+            leaf_version,
+            merkle_proof,
+        },
+    )))
+}
+
+impl Bip341PrecomputedHashes {
+    /// Zero-copy BIP341 precomputed hashes from [`blvm_primitives::block_view::TxRef`].
+    pub fn compute_ref(
+        tx: blvm_primitives::block_view::TxRef<'_>,
+        prevout_values: &[i64],
+        prevout_script_pubkeys: &[&[u8]],
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let mut h_prevouts = Sha256::new();
+        let mut h_amounts = Sha256::new();
+        let mut h_scriptpubkeys = Sha256::new();
+        let mut h_sequences = Sha256::new();
+        let mut varint_buf = [0u8; 9];
+
+        for (i, input) in tx.inputs().enumerate() {
+            h_prevouts.update(input.prevout_hash());
+            h_prevouts.update(input.prevout_index().to_le_bytes());
+            h_amounts.update((prevout_values[i] as u64).to_le_bytes());
+            let spk = prevout_script_pubkeys[i];
+            let vlen = write_varint(spk.len() as u64, &mut varint_buf);
+            h_scriptpubkeys.update(&varint_buf[..vlen]);
+            h_scriptpubkeys.update(spk);
+            h_sequences.update((input.sequence() as u32).to_le_bytes());
+        }
+
+        let mut h_outputs = Sha256::new();
+        for output in tx.outputs() {
+            h_outputs.update((output.value() as u64).to_le_bytes());
+            let spk = output.script_pubkey();
+            let vlen = write_varint(spk.len() as u64, &mut varint_buf);
+            h_outputs.update(&varint_buf[..vlen]);
+            h_outputs.update(spk);
+        }
+
+        Self {
+            sha_prevouts: h_prevouts.finalize().into(),
+            sha_amounts: h_amounts.finalize().into(),
+            sha_scriptpubkeys: h_scriptpubkeys.finalize().into(),
+            sha_sequences: h_sequences.finalize().into(),
+            sha_outputs: h_outputs.finalize().into(),
+        }
+    }
+}
+
+fn bip341_precompute_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+) -> Bip341PrecomputedHashes {
+    if let Some(active) = BIP341_ACTIVE_TX.with(|cell| cell.borrow().clone()) {
+        return active;
+    }
+    Bip341PrecomputedHashes::compute_ref(tx, prevout_values, prevout_script_pubkeys)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_bip341_sigmsg_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    sighash_type: u8,
+    spend_type: u8,
+    annex_hash: Option<&Hash>,
+    capacity: usize,
+    anyone_label: &str,
+    bip341_hashes_cache: Option<&std::cell::OnceCell<Bip341PrecomputedHashes>>,
+) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+
+    let input_type = sighash_type & 0x80;
+    let output_type = if sighash_type == 0x00 {
+        0x01
+    } else {
+        sighash_type & 0x03
+    };
+
+    let hashes: Option<std::borrow::Cow<'_, Bip341PrecomputedHashes>> =
+        if input_type != 0x80 || output_type == 0x01 {
+            if let Some(cell) = bip341_hashes_cache {
+                Some(std::borrow::Cow::Borrowed(cell.get_or_init(|| {
+                    bip341_precompute_ref(tx, prevout_values, prevout_script_pubkeys)
+                })))
+            } else {
+                Some(std::borrow::Cow::Owned(bip341_precompute_ref(
+                    tx,
+                    prevout_values,
+                    prevout_script_pubkeys,
+                )))
+            }
+        } else {
+            None
+        };
+    let mut sigmsg = Vec::with_capacity(capacity);
+
+    sigmsg.push(0x00u8);
+    sigmsg.push(sighash_type);
+    sigmsg.extend_from_slice(&(tx.version() as u32).to_le_bytes());
+    sigmsg.extend_from_slice(&(tx.lock_time() as u32).to_le_bytes());
+
+    if input_type != 0x80 {
+        let hashes = hashes.as_ref().expect("precomputed when not ANYONECANPAY");
+        sigmsg.extend_from_slice(&hashes.sha_prevouts);
+        sigmsg.extend_from_slice(&hashes.sha_amounts);
+        sigmsg.extend_from_slice(&hashes.sha_scriptpubkeys);
+        sigmsg.extend_from_slice(&hashes.sha_sequences);
+    }
+    if output_type == 0x01 {
+        let hashes = hashes.as_ref().expect("precomputed when SIGHASH_ALL");
+        sigmsg.extend_from_slice(&hashes.sha_outputs);
+    }
+
+    sigmsg.push(spend_type);
+
+    if input_type == 0x80 {
+        let input = tx.input(input_index).ok_or_else(|| {
+            crate::error::ConsensusError::InvalidSignature("input_index out of range".into())
+        })?;
+        sigmsg.extend_from_slice(input.prevout_hash());
+        sigmsg.extend_from_slice(&input.prevout_index().to_le_bytes());
+        let amount = *prevout_values.get(input_index).ok_or_else(|| {
+            crate::error::ConsensusError::InvalidSignature(
+                format!("prevout_values index out of range for {anyone_label}").into(),
+            )
+        })? as u64;
+        sigmsg.extend_from_slice(&amount.to_le_bytes());
+        let spk = *prevout_script_pubkeys.get(input_index).ok_or_else(|| {
+            crate::error::ConsensusError::InvalidSignature(
+                format!("prevout_script_pubkeys index out of range for {anyone_label}").into(),
+            )
+        })?;
+        sigmsg.extend_from_slice(&encode_varint(spk.len() as u64));
+        sigmsg.extend_from_slice(spk);
+        sigmsg.extend_from_slice(&(input.sequence() as u32).to_le_bytes());
+    } else {
+        sigmsg.extend_from_slice(&(input_index as u32).to_le_bytes());
+    }
+
+    if let Some(h) = annex_hash {
+        sigmsg.extend_from_slice(h);
+    }
+
+    if output_type == 0x03 {
+        let Some(output) = tx.output(input_index) else {
+            return Err(crate::error::ConsensusError::InvalidSignature(
+                "SIGHASH_SINGLE has no corresponding output".into(),
+            ));
+        };
+        let spk = output.script_pubkey();
+        let mut out_data = Vec::new();
+        out_data.extend_from_slice(&(output.value() as u64).to_le_bytes());
+        out_data.extend_from_slice(&encode_varint(spk.len() as u64));
+        out_data.extend_from_slice(spk);
+        sigmsg.extend_from_slice(&Sha256::digest(&out_data));
+    }
+
+    Ok(sigmsg)
+}
+
+/// Zero-copy BIP341 key-path sighash for [`blvm_primitives::block_view::TxRef`].
+pub fn compute_taproot_signature_hash_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    sighash_type: u8,
+    annex_hash: Option<&Hash>,
+) -> Result<Hash> {
+    if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
+        return Err(crate::error::ConsensusError::InvalidSignature(
+            "Invalid Taproot sighash type".into(),
+        ));
+    }
+    if prevout_values.len() < tx.input_count() || prevout_script_pubkeys.len() < tx.input_count() {
+        return Err(crate::error::ConsensusError::InvalidSignature(
+            "prevout_values/prevout_script_pubkeys shorter than tx.inputs — cannot compute sighash"
+                .into(),
+        ));
+    }
+    let spend_type = if annex_hash.is_some() { 0x01u8 } else { 0x00u8 };
+    let sigmsg = append_bip341_sigmsg_ref(
+        tx,
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        sighash_type,
+        spend_type,
+        annex_hash,
+        180,
+        "ANYONECANPAY",
+        None,
+    )?;
+    Ok(crate::secp256k1_backend::tap_sighash_hash(&sigmsg))
+}
+
+/// Zero-copy BIP342 tapscript sighash with explicit key_version and optional BIP341 cache.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    tapleaf_hash: &Hash,
+    codesep_pos: u32,
+    sighash_type: u8,
+    annex_hash: Option<&Hash>,
+    key_version: u8,
+    bip341_hashes_cache: Option<&std::cell::OnceCell<Bip341PrecomputedHashes>>,
+) -> Result<Hash> {
+    if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
+        return Err(crate::error::ConsensusError::InvalidSignature(
+            "Invalid Tapscript sighash type".into(),
+        ));
+    }
+    let spend_type = if annex_hash.is_some() { 0x03u8 } else { 0x02u8 };
+    let mut sigmsg = append_bip341_sigmsg_ref(
+        tx,
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        sighash_type,
+        spend_type,
+        annex_hash,
+        250,
+        "script-path ANYONECANPAY",
+        bip341_hashes_cache,
+    )?;
+    sigmsg.extend_from_slice(tapleaf_hash);
+    sigmsg.push(key_version);
+    sigmsg.extend_from_slice(&codesep_pos.to_le_bytes());
+
+    Ok(crate::secp256k1_backend::tap_sighash_hash(&sigmsg))
+}
+
+/// Zero-copy BIP342 tapscript sighash with precomputed leaf hash (`key_version = 0x00`).
+#[cfg(any(test, feature = "production"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash_ref(
+    tx: blvm_primitives::block_view::TxRef<'_>,
+    input_index: usize,
+    prevout_values: &[i64],
+    prevout_script_pubkeys: &[&[u8]],
+    tapleaf_hash: &Hash,
+    codesep_pos: u32,
+    sighash_type: u8,
+    annex_hash: Option<&Hash>,
+) -> Result<Hash> {
+    compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
+        tx,
+        input_index,
+        prevout_values,
+        prevout_script_pubkeys,
+        tapleaf_hash,
+        codesep_pos,
+        sighash_type,
+        annex_hash,
+        0x00u8,
+        None,
+    )
 }
 
 #[cfg(test)]
