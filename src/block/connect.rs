@@ -3161,11 +3161,12 @@ pub(crate) fn connect_block_inner_ref<'a>(
     }
 
     if let Some(lookup) = context.difficulty_ancestor.as_ref() {
-        match crate::pow::next_required_bits(
+        match crate::pow::custom_signet_next_required_bits(
             network,
             height,
             block.header().timestamp,
             lookup.as_ref(),
+            crate::pow::signet_target_spacing(network, context.signet_challenge.as_deref()),
         ) {
             Ok(None) => {}
             Ok(Some(required)) if block.header().bits == required => {}
@@ -3459,8 +3460,32 @@ pub(crate) fn connect_block_inner_ref<'a>(
     // Pre-compute block script verify flags (Orange Paper §5.2.6): one mask for all txs.
     // block_hash is already computed above (hoisted to eliminate duplicate at assume_valid_height).
     // Assume-valid skips script execution. Signature-operation accounting still uses this mask.
-    let block_script_verify_flags =
+    #[cfg_attr(not(feature = "p2mr-delving"), allow(unused_mut))]
+    let mut block_script_verify_flags =
         get_block_script_verify_flags_core(&block_hash, height, context, context.network);
+
+    #[cfg(feature = "p2mr-delving")]
+    let (p2mr_delving_active, tripwire_tripped, tripwire_marker) = {
+        let active =
+            (block_script_verify_flags & crate::script::flags::SCRIPT_VERIFY_P2MR_DELVING) != 0;
+        let marker = crate::p2mr_delving::tripwire_marker_outpoint();
+        let tripped = if active {
+            #[cfg(feature = "production")]
+            let base: &dyn crate::utxo_overlay::UtxoLookup = match ibd_utxo_lookup {
+                Some(lookup) => lookup,
+                None => &utxo_set,
+            };
+            #[cfg(not(feature = "production"))]
+            let base: &dyn crate::utxo_overlay::UtxoLookup = &utxo_set;
+            base.get(&marker).is_some()
+        } else {
+            false
+        };
+        if tripped {
+            block_script_verify_flags |= crate::script::flags::SCRIPT_VERIFY_P2MR_ECC_DISABLED;
+        }
+        (active, tripped, marker)
+    };
 
     // Cache fork activation at block level — avoids per-tx table lookup
     let segwit_active = context.is_fork_active(ForkId::SegWit, height);
@@ -3969,9 +3994,62 @@ pub(crate) fn connect_block_inner_ref<'a>(
         return genesis_utxo_unchanged(utxo_set, tx_ids_cow);
     }
 
+    // Delving P2MR Tripwire: spending an output with the NUMS P-521 Tripwire script
+    // inserts an unspendable marker coin so leaf `0xc4` is disabled in all later blocks.
+    #[cfg(feature = "p2mr-delving")]
+    let trips_tripwire = if p2mr_delving_active && !tripwire_tripped {
+        let tw_script =
+            crate::p2mr_delving::tripwire_script(&crate::p2mr_delving::P2MR_TRIPWIRE_NUMS_KEY);
+        #[cfg(feature = "production")]
+        let base: &dyn crate::utxo_overlay::UtxoLookup = match ibd_utxo_lookup {
+            Some(lookup) => lookup,
+            None => &utxo_set,
+        };
+        #[cfg(not(feature = "production"))]
+        let base: &dyn crate::utxo_overlay::UtxoLookup = &utxo_set;
+        let mut tripped_here = false;
+        'tw_scan: for (tx_idx, tx) in block.txs().enumerate().skip(1) {
+            for input in tx.inputs() {
+                let prev = input.prevout();
+                if let Some(u) = base.get(&prev) {
+                    if u.script_pubkey.as_ref() == tw_script.as_slice() {
+                        tripped_here = true;
+                        break 'tw_scan;
+                    }
+                } else {
+                    // Check outputs created by earlier transactions in the same block.
+                    for (prev_idx, prev_id) in tx_ids.iter().enumerate().take(tx_idx) {
+                        if *prev_id == prev.hash {
+                            if let Some(prev_tx) = block.tx(prev_idx) {
+                                if let Some(out) = prev_tx.output(prev.index as usize) {
+                                    if out.script_pubkey() == tw_script.as_slice() {
+                                        tripped_here = true;
+                                        break 'tw_scan;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        tripped_here
+    } else {
+        false
+    };
+
     #[cfg(feature = "production")]
     if crate::config::use_overlay_delta() {
-        if let Some((additions_arc, deletions)) = overlay_for_delta {
+        #[cfg_attr(not(feature = "p2mr-delving"), allow(unused_mut))]
+        if let Some((mut additions_arc, deletions)) = overlay_for_delta {
+            #[cfg(feature = "p2mr-delving")]
+            if trips_tripwire {
+                additions_arc.insert(
+                    tripwire_marker,
+                    std::sync::Arc::new(crate::p2mr_delving::tripwire_marker_utxo(height)),
+                );
+            }
             let mut undo_log = crate::reorganization::BlockUndoLog::new();
             let bip30_for_merge = if maintain_bip30_index {
                 bip30_index
@@ -4037,7 +4115,8 @@ pub(crate) fn connect_block_inner_ref<'a>(
         height,
         _fn_start.elapsed().as_secs_f64() * 1000.0
     );
-    let (result, new_utxo_set, undo_log) = connect_block_inner_with_tx_ids(
+    #[cfg_attr(not(feature = "p2mr-delving"), allow(unused_mut))]
+    let (result, mut new_utxo_set, mut undo_log) = connect_block_inner_with_tx_ids(
         block,
         utxo_set,
         height,
@@ -4049,6 +4128,18 @@ pub(crate) fn connect_block_inner_ref<'a>(
         maintain_bip30_index,
         collect_undo,
     )?;
+    #[cfg(feature = "p2mr-delving")]
+    if trips_tripwire && matches!(result, ValidationResult::Valid) {
+        let marker_utxo = std::sync::Arc::new(crate::p2mr_delving::tripwire_marker_utxo(height));
+        new_utxo_set.insert(tripwire_marker, std::sync::Arc::clone(&marker_utxo));
+        if collect_undo {
+            undo_log.push(crate::reorganization::UndoEntry {
+                outpoint: tripwire_marker,
+                previous_utxo: None,
+                new_utxo: Some(marker_utxo),
+            });
+        }
+    }
     #[cfg(feature = "profile")]
     profile_log!(
         "[TIMING] Block {}: post_apply={:.2}ms",

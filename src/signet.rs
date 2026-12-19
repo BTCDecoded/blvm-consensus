@@ -22,6 +22,29 @@ const SIGNET_HEADER: [u8; 4] = [0xec, 0xc7, 0xda, 0xa2];
 const BLOCK_SCRIPT_VERIFY_FLAGS: u32 =
     SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_NULLDUMMY;
 
+/// SHRINCSnet signet challenge. R1 `52785a92` `SHRINCSNET_SIGNET_CHALLENGE`.
+pub const SHRINCSNET_CHALLENGE: [u8; 37] = [
+    0x51, 0x21, 0x03, 0xe3, 0x15, 0x63, 0x19, 0x84, 0xf5, 0xd5, 0xcb, 0xe7, 0xe9, 0x5f, 0xe0, 0xcf,
+    0x05, 0xe9, 0x80, 0x7e, 0x90, 0xa9, 0x51, 0xc6, 0x3f, 0xa4, 0xc0, 0x19, 0x35, 0xe5, 0x92, 0x86,
+    0xfb, 0x61, 0x25, 0x51, 0xae,
+];
+
+/// R1 `-signetblocktime` for that challenge. The retarget period stays two weeks.
+pub const SHRINCSNET_POW_SPACING: u64 = 150;
+
+/// Target spacing for a signet challenge.
+///
+/// `None` keeps the network default (600 seconds, 2,016-block retarget). SHRINCSnet
+/// is 150 seconds, so the same two-week timespan is 8,064 blocks. Any other
+/// network ignores the challenge and returns `None`.
+pub fn signet_target_spacing(network: Network, challenge: Option<&[u8]>) -> Option<u64> {
+    if network == Network::Signet && challenge == Some(SHRINCSNET_CHALLENGE.as_slice()) {
+        Some(SHRINCSNET_POW_SPACING)
+    } else {
+        None
+    }
+}
+
 /// Default signet challenge script bytes (signet default challenge).
 pub fn default_signet_challenge() -> &'static [u8] {
     const CHALLENGE: [u8; 71] = [

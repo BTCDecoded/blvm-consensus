@@ -479,6 +479,14 @@ impl BlockValidationContext {
         self.activation = self.activation.with_hashcover_activation(height);
         self
     }
+
+    /// Override the Delving Bitcoin P2MR (`0xc2`/`0xc4`/Tripwire) activation height on this context.
+    #[cfg(feature = "p2mr-delving")]
+    #[inline]
+    pub fn with_p2mr_delving_activation(mut self, height: Option<u64>) -> Self {
+        self.activation = self.activation.with_p2mr_delving_activation(height);
+        self
+    }
 }
 
 /// Forwards to [`BlockValidationContext::from_connect_block_ibd_args`] with BIP54 activation override
@@ -507,6 +515,12 @@ impl IsForkActive for BlockValidationContext {
     #[inline]
     fn is_hashcover_active(&self, height: u64) -> bool {
         self.activation.is_hashcover_active(height)
+    }
+
+    #[cfg(feature = "p2mr-delving")]
+    #[inline]
+    fn is_p2mr_delving_active(&self, height: u64) -> bool {
+        self.activation.is_p2mr_delving_active(height)
     }
 }
 

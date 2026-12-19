@@ -331,8 +331,39 @@ pub enum SigVersion {
     Base,
     /// Witness v0 (P2WPKH/P2WSH)
     WitnessV0,
-    /// Taproot script path (witness v1 Tapscript)
+    /// Taproot script path (witness v1 Tapscript) and Hashcover P2MR leaf `0xc0`
     Tapscript,
+    /// Delving P2MR PQC leaf `0xc2` (`p2mr-delving` feature)
+    #[cfg(feature = "p2mr-delving")]
+    P2mrPqc,
+    /// Delving P2MR ECC leaf `0xc4` (`p2mr-delving` feature)
+    #[cfg(feature = "p2mr-delving")]
+    P2mrEcc,
+}
+
+impl SigVersion {
+    /// True for BIP-342 tapscript and tapscript-like P2MR Delving leaf versions (`0xc0`, `0xc2`, `0xc4`).
+    #[inline]
+    pub const fn is_tapscript_like(self) -> bool {
+        match self {
+            SigVersion::Tapscript => true,
+            #[cfg(feature = "p2mr-delving")]
+            SigVersion::P2mrPqc | SigVersion::P2mrEcc => true,
+            SigVersion::Base | SigVersion::WitnessV0 => false,
+        }
+    }
+
+    /// Tapleaf version byte for sighash computation (`0xc0`, `0xc2`, `0xc4`).
+    #[inline]
+    pub const fn tapleaf_version(self) -> u8 {
+        match self {
+            #[cfg(feature = "p2mr-delving")]
+            SigVersion::P2mrPqc => crate::p2mr_delving::P2MR_LEAF_PQC,
+            #[cfg(feature = "p2mr-delving")]
+            SigVersion::P2mrEcc => crate::p2mr_delving::P2MR_LEAF_ECC,
+            _ => crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
+        }
+    }
 }
 
 /// EvalScript: 𝒮𝒞 × 𝒮𝒯 × ℕ × SigVersion → {true, false}
@@ -546,7 +577,7 @@ fn pop_if_condition(
 ) -> Result<bool> {
     let condition_bytes = stack.pop().unwrap();
     let condition = cast_to_bool(&condition_bytes);
-    let enforce_minimal_if = sigversion == SigVersion::Tapscript
+    let enforce_minimal_if = sigversion.is_tapscript_like()
         || (sigversion == SigVersion::WitnessV0 && flags & flags::SCRIPT_VERIFY_MINIMALIF != 0);
     if enforce_minimal_if && !control_flow::is_minimal_if_condition(&condition_bytes) {
         return Err(ConsensusError::ScriptErrorWithCode {
@@ -667,7 +698,7 @@ fn eval_script_inner(
 
         // Count non-push opcodes toward op limit (Base/WitnessV0 only; BIP342 Tapscript has no 201-op cap).
         // nOpCount only for BASE || WITNESS_V0 (BIP342 Tapscript exempt).
-        if sigversion != SigVersion::Tapscript && !is_push_opcode(opcode) {
+        if !sigversion.is_tapscript_like() && !is_push_opcode(opcode) {
             op_count += 1;
             if op_count > MAX_SCRIPT_OPS {
                 return Err(make_operation_limit_error());
@@ -796,7 +827,7 @@ fn eval_script_inner(
                     continue;
                 }
 
-                if sigversion != SigVersion::Tapscript
+                if !sigversion.is_tapscript_like()
                     && (opcode == OP_CHECKMULTISIG || opcode == OP_CHECKMULTISIGVERIFY)
                 {
                     op_count = charge_checkmultisig_pubkeys(stack, op_count)?;
@@ -4214,12 +4245,17 @@ pub(crate) fn verify_script_with_context_full_ref(
     let witness_flag = flags & SCRIPT_VERIFY_WITNESS != 0;
     let taproot_flag = flags & SCRIPT_VERIFY_TAPROOT != 0;
     let p2mr_flag = flags & SCRIPT_VERIFY_P2MR != 0;
+    #[cfg(feature = "p2mr-delving")]
+    let p2mr_delving_flag = flags & crate::script::flags::SCRIPT_VERIFY_P2MR_DELVING != 0;
+    #[cfg(not(feature = "p2mr-delving"))]
+    let p2mr_delving_flag = false;
     let v1_32 =
         script_pubkey.len() == 34 && script_pubkey[0] == OP_1 && script_pubkey[1] == PUSH_32_BYTES;
     let v2_32 = crate::witness::is_p2mr_witness_program(script_pubkey);
     // The connect mask sets TAPROOT/P2MR from activation height. The height is not a second gate.
     let is_taproot = redeem_script.is_none() && v1_32 && witness_flag && taproot_flag;
-    let is_p2mr = redeem_script.is_none() && v2_32 && witness_flag && p2mr_flag;
+    let is_p2mr =
+        redeem_script.is_none() && v2_32 && witness_flag && (p2mr_flag || p2mr_delving_flag);
 
     // If Taproot or P2MR, scriptSig must be empty
     if (is_taproot || is_p2mr) && !script_sig.is_empty() {
@@ -4504,13 +4540,50 @@ pub(crate) fn verify_script_with_context_full_ref(
         match crate::taproot::parse_p2mr_script_path_witness_ref(witness_body, &merkle_root)? {
             None => return Ok(false),
             Some((tapscript, stack_items, control_block)) => {
-                if control_block.leaf_version != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT {
-                    use crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION;
+                use crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION;
+                let exec_sigversion = if p2mr_flag
+                    && control_block.leaf_version == crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
+                {
+                    // Hashcover (BIP 360 0.13.0): leaf 0xc0 runs BIP 342 tapscript at every depth (including m = 0).
+                    Some(SigVersion::Tapscript)
+                } else {
+                    #[cfg(feature = "p2mr-delving")]
+                    {
+                        if control_block.merkle_proof.is_empty() {
+                            // Depth-0 (single-leaf) tree for non-0xc0 (or 0xc0 before Hashcover):
+                            // reserved for soft forks (anyone-can-spend, discouraged in policy).
+                            if flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION != 0 {
+                                return Ok(false);
+                            }
+                            return Ok(true);
+                        }
+                        if p2mr_delving_flag
+                            && control_block.leaf_version == crate::p2mr_delving::P2MR_LEAF_PQC
+                        {
+                            Some(SigVersion::P2mrPqc)
+                        } else if p2mr_delving_flag
+                            && control_block.leaf_version == crate::p2mr_delving::P2MR_LEAF_ECC
+                        {
+                            if flags & crate::script::flags::SCRIPT_VERIFY_P2MR_ECC_DISABLED != 0 {
+                                return Ok(false);
+                            }
+                            Some(SigVersion::P2mrEcc)
+                        } else {
+                            None
+                        }
+                    }
+                    #[cfg(not(feature = "p2mr-delving"))]
+                    {
+                        None
+                    }
+                };
+
+                let Some(leaf_sigversion) = exec_sigversion else {
                     if flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION != 0 {
                         return Ok(false);
                     }
                     return Ok(true);
-                }
+                };
                 for item in &stack_items {
                     stack.push(to_stack_element(item));
                 }
@@ -4525,7 +4598,7 @@ pub(crate) fn verify_script_with_context_full_ref(
                     block_height,
                     median_time_past,
                     network,
-                    SigVersion::Tapscript,
+                    leaf_sigversion,
                     None, // redeem_script_for_sighash
                     None, // script_sig_for_sighash
                     annex_hash.as_ref(),
@@ -4952,18 +5025,25 @@ fn eval_script_with_context_full_inner(
     // and the element size cap is raised from 520 to MAX_SHRINCS_SCRIPT_ELEMENT_SIZE (6000).
     // Any remaining undefined OP_SUCCESSx still overrides everything.
     let mut max_element_size = MAX_SCRIPT_ELEMENT_SIZE;
-    if sigversion == SigVersion::Tapscript {
+    #[cfg(feature = "p2mr-delving")]
+    if sigversion == SigVersion::P2mrPqc {
+        max_element_size = crate::p2mr_delving::MAX_P2MR_PQC_SCRIPT_ELEMENT_SIZE;
+    }
+    if sigversion.is_tapscript_like() {
         use crate::activation::IsForkActive;
         use crate::constants::MAX_SHRINCS_SCRIPT_ELEMENT_SIZE;
         use crate::script::flags::{
             SCRIPT_VERIFY_CHECKSHRINCS, SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS,
         };
         let csfs_active = cfg!(feature = "csfs")
+            && sigversion == SigVersion::Tapscript
             && block_height.is_some_and(|height| {
                 crate::activation::ForkActivationTable::from_network(network)
                     .is_fork_active(crate::types::ForkId::Csfs, height)
             });
-        let checkshrincs_active = (flags & SCRIPT_VERIFY_CHECKSHRINCS) != 0;
+        // OP_CHECKSHRINCS* are defined only in leaf 0xc0 (Tapscript); in 0xc2/0xc4 they stay OP_SUCCESSx.
+        let checkshrincs_active =
+            sigversion == SigVersion::Tapscript && (flags & SCRIPT_VERIFY_CHECKSHRINCS) != 0;
         let mut pc = 0usize;
         while pc < script.len() {
             let opcode = script[pc];
@@ -5063,7 +5143,7 @@ fn eval_script_with_context_full_inner(
         let in_false_branch = control_stack.in_false_branch();
 
         // Count non-push opcodes toward op limit (Base/WitnessV0 only; BIP342 Tapscript has no 201-op cap).
-        if sigversion != SigVersion::Tapscript && !is_push_opcode(opcode) {
+        if !sigversion.is_tapscript_like() && !is_push_opcode(opcode) {
             op_count += 1;
             if op_count > MAX_SCRIPT_OPS {
                 return Err(make_operation_limit_error());
@@ -5188,11 +5268,11 @@ fn eval_script_with_context_full_inner(
         // OP_CHECKSIGADD (BIP 342) - Tapscript only; in Base/WitnessV0, 0xba falls through to match
         if opcode == OP_CHECKSIG
             || opcode == OP_CHECKSIGVERIFY
-            || (opcode == OP_CHECKSIGADD && sigversion == SigVersion::Tapscript)
+            || (opcode == OP_CHECKSIGADD && sigversion.is_tapscript_like())
         {
             if !in_false_branch {
                 let effective_script_code = Some(&script[code_separator_pos..]);
-                let (tapscript, codesep) = if sigversion == SigVersion::Tapscript {
+                let (tapscript, codesep) = if sigversion.is_tapscript_like() {
                     (Some(script), Some(last_codesep_opcode_pos))
                 } else {
                     (None, None)
@@ -5211,9 +5291,11 @@ fn eval_script_with_context_full_inner(
                     tapscript_for_sighash: tapscript,
                     tapscript_codesep_pos: codesep,
                     taproot_annex_hash,
-                    tapleaf_hash_cache: (sigversion == SigVersion::Tapscript)
+                    tapleaf_hash_cache: sigversion
+                        .is_tapscript_like()
                         .then_some(&tapleaf_hash_cache),
-                    bip341_hashes_cache: (sigversion == SigVersion::Tapscript)
+                    bip341_hashes_cache: sigversion
+                        .is_tapscript_like()
                         .then_some(&bip341_hashes_cache),
                     bip143_hashes_cache: (sigversion == SigVersion::WitnessV0)
                         .then_some(&bip143_hashes_cache),
@@ -5414,7 +5496,7 @@ fn eval_script_with_context_full_inner(
                 // From the last OP_CODESEPARATOR position to the end of the script.
                 // scriptCode = slice from pbegincodehash to pend
                 // Only allocate for opcodes that actually use the script code.
-                if sigversion != SigVersion::Tapscript
+                if !sigversion.is_tapscript_like()
                     && (opcode == OP_CHECKMULTISIG || opcode == OP_CHECKMULTISIGVERIFY)
                 {
                     op_count = charge_checkmultisig_pubkeys(stack, op_count)?;
@@ -5432,7 +5514,7 @@ fn eval_script_with_context_full_inner(
                     None
                 };
                 let effective_script_code = subscript_for_sighash.or(redeem_script_for_sighash);
-                let (tapscript, codesep) = if sigversion == SigVersion::Tapscript {
+                let (tapscript, codesep) = if sigversion.is_tapscript_like() {
                     (Some(script), Some(last_codesep_opcode_pos))
                 } else {
                     (None, None)
@@ -5451,9 +5533,11 @@ fn eval_script_with_context_full_inner(
                     tapscript_for_sighash: tapscript,
                     tapscript_codesep_pos: codesep,
                     taproot_annex_hash,
-                    tapleaf_hash_cache: (sigversion == SigVersion::Tapscript)
+                    tapleaf_hash_cache: sigversion
+                        .is_tapscript_like()
                         .then_some(&tapleaf_hash_cache),
-                    bip341_hashes_cache: (sigversion == SigVersion::Tapscript)
+                    bip341_hashes_cache: sigversion
+                        .is_tapscript_like()
                         .then_some(&bip341_hashes_cache),
                     bip143_hashes_cache: (sigversion == SigVersion::WitnessV0)
                         .then_some(&bip143_hashes_cache),
@@ -5492,7 +5576,7 @@ fn eval_script_with_context_full_inner(
 
     // Witness v0 and tapscript require exactly one truthy stack element.
     // OP_SUCCESS returns above this. Base scripts leave the check to VerifyScript.
-    if sigversion == SigVersion::WitnessV0 || sigversion == SigVersion::Tapscript {
+    if sigversion == SigVersion::WitnessV0 || sigversion.is_tapscript_like() {
         let clean = stack.len() == 1 && cast_to_bool(&stack[0]);
         return Ok(clean);
     }
@@ -7572,6 +7656,101 @@ fn eval_checkshrincs(
     Ok(Some(true))
 }
 
+/// Delving Bitcoin P2MR `EvalChecksigP2MR` + `CheckP2MRSignature` (`0xc2` PQC and `0xc4` ECC).
+///
+/// Mirrors R1 `52785a92` (`src/script/interpreter.cpp:414,1992`).
+#[cfg(feature = "p2mr-delving")]
+fn eval_checksig_p2mr_delving(
+    ctx: &context::ScriptContext<'_>,
+    flags: u32,
+    signature_bytes: &[u8],
+    pubkey_bytes: &[u8],
+) -> Result<Option<bool>> {
+    use crate::p2mr_delving::{
+        P2mrKeyType, classify_p2mr_key, parse_p2mr_sig, verify_sequential_combiner,
+    };
+
+    const VALIDATION_WEIGHT_PER_SIGOP: i64 = 50;
+    let success = !signature_bytes.is_empty();
+    if success {
+        if let Some(weight) = ctx.tapscript_validation_weight {
+            let left = weight.get() - VALIDATION_WEIGHT_PER_SIGOP;
+            weight.set(left);
+            if left < 0 {
+                return Ok(None);
+            }
+        }
+    }
+    if pubkey_bytes.is_empty() {
+        return Ok(None);
+    }
+    match classify_p2mr_key(ctx.sigversion, pubkey_bytes) {
+        P2mrKeyType::Malformed => Ok(None),
+        P2mrKeyType::Unknown => {
+            if flags & crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE != 0 {
+                return Ok(None);
+            }
+            Ok(Some(success))
+        }
+        P2mrKeyType::Known => {
+            if !success {
+                return Ok(Some(false));
+            }
+            let Some((
+                key_version,
+                hashtype,
+                secp_pk,
+                p521_pk,
+                shrincs_pk,
+                secp_sig,
+                p521_sig,
+                shrincs_sig,
+            )) = parse_p2mr_sig(ctx.sigversion, signature_bytes, pubkey_bytes)
+            else {
+                return Ok(None);
+            };
+            let Some(tapscript) = ctx.tapscript_for_sighash else {
+                return Ok(None);
+            };
+            let codesep_pos = ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff);
+            let leaf_version = ctx.sigversion.tapleaf_version();
+            let tapleaf_hash = match ctx.tapleaf_hash_cache {
+                Some(cell) => *cell.get_or_init(|| {
+                    crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript)
+                }),
+                None => crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript),
+            };
+            let sighash = match crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
+                ctx.tx,
+                ctx.input_index,
+                ctx.prevout_values,
+                ctx.prevout_script_pubkeys,
+                &tapleaf_hash,
+                codesep_pos,
+                hashtype,
+                ctx.taproot_annex_hash,
+                key_version,
+                ctx.bip341_hashes_cache,
+            ) {
+                Ok(h) => h,
+                Err(_) => return Ok(None),
+            };
+            if !verify_sequential_combiner(
+                &sighash,
+                secp_pk,
+                p521_pk,
+                shrincs_pk,
+                secp_sig,
+                p521_sig,
+                shrincs_sig,
+            ) {
+                return Ok(None);
+            }
+            Ok(Some(true))
+        }
+    }
+}
+
 /// ECDSA CHECKSIG shared by `OP_CHECKSIG` and `OP_CHECKSIGVERIFY`.
 ///
 /// Returns whether the signature is valid. The caller applies the empty-signature
@@ -7749,6 +7928,21 @@ fn execute_opcode_with_context_full(
                         }
                     };
                 }
+                #[cfg(feature = "p2mr-delving")]
+                if matches!(sigversion, SigVersion::P2mrPqc | SigVersion::P2mrEcc) {
+                    return match eval_checksig_p2mr_delving(
+                        ctx,
+                        flags,
+                        &signature_bytes,
+                        &pubkey_bytes,
+                    )? {
+                        None => Ok(false),
+                        Some(ok) => {
+                            stack.push(to_stack_element(script_bool_bytes(ok)));
+                            Ok(true)
+                        }
+                    };
+                }
 
                 // Empty signature always fails but is valid script execution.
                 // The public key is still checked: a hybrid key, and an uncompressed
@@ -7817,6 +8011,18 @@ fn execute_opcode_with_context_full(
                         _ => Ok(false),
                     };
                 }
+                #[cfg(feature = "p2mr-delving")]
+                if matches!(sigversion, SigVersion::P2mrPqc | SigVersion::P2mrEcc) {
+                    return match eval_checksig_p2mr_delving(
+                        ctx,
+                        flags,
+                        &signature_bytes,
+                        &pubkey_bytes,
+                    )? {
+                        Some(true) => Ok(true),
+                        _ => Ok(false),
+                    };
+                }
 
                 // Empty signature always fails
                 if signature_bytes.is_empty() {
@@ -7836,9 +8042,9 @@ fn execute_opcode_with_context_full(
             }
         }
 
-        // OP_CHECKSIGADD (BIP 342) - Tapscript only. Pops pubkey, n, sig. Verifies Schnorr; if valid push n+1 else fail.
+        // OP_CHECKSIGADD (BIP 342) - Tapscript / P2MR leaves only. Pops pubkey, n, sig.
         OP_CHECKSIGADD => {
-            if sigversion != SigVersion::Tapscript {
+            if !sigversion.is_tapscript_like() {
                 return Err(ConsensusError::ScriptErrorWithCode {
                     code: ScriptErrorCode::DisabledOpcode,
                     message: "OP_CHECKSIGADD is only available in Tapscript".into(),
@@ -7864,7 +8070,21 @@ fn execute_opcode_with_context_full(
             }
             let n = script_num_decode(&n_bytes, 4)?;
 
-            match eval_checksig_tapscript(ctx, flags, &signature_bytes, &pubkey_bytes)? {
+            let checksig_res = {
+                #[cfg(feature = "p2mr-delving")]
+                {
+                    if matches!(sigversion, SigVersion::P2mrPqc | SigVersion::P2mrEcc) {
+                        eval_checksig_p2mr_delving(ctx, flags, &signature_bytes, &pubkey_bytes)?
+                    } else {
+                        eval_checksig_tapscript(ctx, flags, &signature_bytes, &pubkey_bytes)?
+                    }
+                }
+                #[cfg(not(feature = "p2mr-delving"))]
+                {
+                    eval_checksig_tapscript(ctx, flags, &signature_bytes, &pubkey_bytes)?
+                }
+            };
+            match checksig_res {
                 None => return Ok(false),
                 Some(ok) => {
                     let pushed = if ok { n + 1 } else { n };
@@ -7972,7 +8192,7 @@ fn execute_opcode_with_context_full(
 
         // OP_CHECKMULTISIG - verify m-of-n multisig (hot path)
         OP_CHECKMULTISIG => {
-            if sigversion == SigVersion::Tapscript {
+            if sigversion.is_tapscript_like() {
                 return Ok(false);
             }
             // OP_CHECKMULTISIG implementation

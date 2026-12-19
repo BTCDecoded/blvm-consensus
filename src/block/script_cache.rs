@@ -232,6 +232,10 @@ pub fn get_block_script_verify_flags_core(
         flags |= 0x80000000;
     }
     flags |= hashcover_script_flags(height, activation);
+    #[cfg(feature = "p2mr-delving")]
+    if activation.is_p2mr_delving_active(height) {
+        flags |= crate::script::flags::SCRIPT_VERIFY_P2MR_DELVING;
+    }
     flags
 }
 
