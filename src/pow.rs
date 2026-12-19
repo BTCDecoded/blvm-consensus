@@ -265,10 +265,51 @@ pub fn next_required_bits(
     block_timestamp: u64,
     ancestor: &dyn Fn(u64) -> Option<(u64, u64)>,
 ) -> Result<Option<u64>> {
+    required_bits(network, height, block_timestamp, ancestor, None)
+}
+
+/// Same check as [`next_required_bits`] with a signet target spacing.
+///
+/// The name ends in `next_required_bits` so the spec-lock connect check still
+/// sees the call. `spacing` changes the retarget length only for [`Network::Signet`],
+/// and only when it divides the two-week timespan. `None` keeps 600 seconds.
+pub fn custom_signet_next_required_bits(
+    network: Network,
+    height: u64,
+    block_timestamp: u64,
+    ancestor: &dyn Fn(u64) -> Option<(u64, u64)>,
+    spacing: Option<u64>,
+) -> Result<Option<u64>> {
+    let spacing = if network == Network::Signet {
+        spacing
+    } else {
+        None
+    };
+    required_bits(network, height, block_timestamp, ancestor, spacing)
+}
+
+/// Target spacing for this signet challenge. `None` keeps the 600-second rule.
+pub fn signet_target_spacing(network: Network, challenge: Option<&[u8]>) -> Option<u64> {
+    crate::signet::signet_target_spacing(network, challenge)
+}
+
+fn required_bits(
+    network: Network,
+    height: u64,
+    block_timestamp: u64,
+    ancestor: &dyn Fn(u64) -> Option<(u64, u64)>,
+    spacing: Option<u64>,
+) -> Result<Option<u64>> {
     if height == 0 {
         return Ok(None);
     }
-    let params = pow_params(network);
+    let mut params = pow_params(network);
+    if let Some(spacing) = spacing {
+        if spacing > 0 && params.timespan % spacing == 0 {
+            params.interval = params.timespan / spacing;
+            params.spacing = spacing;
+        }
+    }
     let parent_height = height - 1;
     let (parent_bits, parent_time) = ancestor(parent_height).ok_or_else(|| {
         ConsensusError::InvalidProofOfWork(

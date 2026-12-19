@@ -772,6 +772,69 @@ fn off_boundary_copies_parent_bits() {
 }
 
 #[test]
+fn shrincsnet_spacing_keeps_2016_off_the_retarget_boundary() {
+    use crate::signet::{SHRINCSNET_CHALLENGE, SHRINCSNET_POW_SPACING, default_signet_challenge};
+    assert_eq!(
+        signet_target_spacing(Network::Signet, Some(SHRINCSNET_CHALLENGE.as_slice())),
+        Some(SHRINCSNET_POW_SPACING)
+    );
+    assert_eq!(
+        signet_target_spacing(Network::Signet, Some(default_signet_challenge())),
+        None
+    );
+    assert_eq!(
+        signet_target_spacing(Network::Mainnet, Some(SHRINCSNET_CHALLENGE.as_slice())),
+        None
+    );
+
+    let parent = [(2015u64, 0x1e0377ae, 1_000u64)];
+    let ancestor = ancestor_from(&parent);
+    let spaced = custom_signet_next_required_bits(
+        Network::Signet,
+        2016,
+        2_000,
+        &ancestor,
+        Some(SHRINCSNET_POW_SPACING),
+    )
+    .expect("2016 is not a retarget when the period is 8064")
+    .expect("parent bits");
+    assert_eq!(spaced, 0x1e0377ae);
+    assert!(
+        next_required_bits(Network::Signet, 2016, 2_000, &ancestor).is_err(),
+        "the 600-second signet still retargets at 2016 and needs the period start"
+    );
+
+    let period_end = [(8063u64, 0x1e0377ae, 1_000u64)];
+    let at_8064 = custom_signet_next_required_bits(
+        Network::Signet,
+        8064,
+        2_000,
+        &ancestor_from(&period_end),
+        Some(SHRINCSNET_POW_SPACING),
+    );
+    assert!(
+        at_8064.is_err(),
+        "8064 is the first SHRINCSnet retarget and needs height 0"
+    );
+
+    let mainnet = [
+        (0u64, 0x1d00ffff, 1_000u64),
+        (2015u64, 0x1d00ffff, 1_000 + 2015 * 600),
+    ];
+    let lookup = ancestor_from(&mainnet);
+    let plain = next_required_bits(Network::Mainnet, 2016, 1_000 + 2016 * 600, &lookup).unwrap();
+    let ignored = custom_signet_next_required_bits(
+        Network::Mainnet,
+        2016,
+        1_000 + 2016 * 600,
+        &lookup,
+        Some(SHRINCSNET_POW_SPACING),
+    )
+    .unwrap();
+    assert_eq!(plain, ignored);
+}
+
+#[test]
 fn testnet4_retarget_uses_the_first_block_of_the_period() {
     let timespan = 2016 * 600;
     let headers = [

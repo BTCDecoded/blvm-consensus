@@ -117,6 +117,16 @@ spec-lock = ["dep:blvm-spec-lock"]
 # Enable rayon for parallelization (optional, can be enabled independently)
 rayon = ["dep:rayon"]
 
+# Post-quantum validation plan features (2026-12-18).
+# Mainnet, testnet, testnet4, regtest, and default signet consensus paths are unchanged.
+# `hashcover`: CI flag for BIP-360 P2MR + OP_CHECKSHRINCS* conformance runs (always compiled, runtime-gated).
+hashcover = []
+# `p2mr-delving`: Delving Bitcoin P2MR leaves 0xc2 (PQC), 0xc4 (ECC / P-521 Schnorr), and Tripwire (SHRINCSnet).
+p2mr-delving = []
+# `waystone` / `waystone-bare-k1-experiment`: reserved placeholders; no rules until S5 code lands.
+waystone = []
+waystone-bare-k1-experiment = []
+
 # Benchmarking utilities
 # Enables cache clearing and state reset functions for reproducible benchmarks
 benchmarking = []

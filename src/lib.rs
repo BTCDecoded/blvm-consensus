@@ -120,6 +120,10 @@ pub mod locktime;
 pub mod mempool;
 pub mod mining;
 pub mod optimizations;
+#[cfg(feature = "p2mr-delving")]
+pub mod p2mr_delving;
+#[cfg(feature = "p2mr-delving")]
+pub mod p521;
 pub mod pow;
 pub mod reorganization;
 #[cfg(all(feature = "production", feature = "rayon"))]

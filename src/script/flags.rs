@@ -78,6 +78,12 @@ pub const SCRIPT_VERIFY_P2MR: u32 = 1 << 21; // 0x200000
 /// Enable `OP_CHECKSHRINCS*` and the 6,000-byte tapscript element limit (Hashcover / bip-checkshrincs).
 pub const SCRIPT_VERIFY_CHECKSHRINCS: u32 = 1 << 22; // 0x400000
 
+/// Enable Delving Bitcoin P2MR leaves `0xc2` (PQC) and `0xc4` (ECC / P-521) (`p2mr-delving` feature).
+pub const SCRIPT_VERIFY_P2MR_DELVING: u32 = 1 << 23; // 0x800000
+
+/// Disable Delving Bitcoin P2MR ECC leaf `0xc4` after the Tripwire has been tripped (`p2mr-delving` feature).
+pub const SCRIPT_VERIFY_P2MR_ECC_DISABLED: u32 = 1 << 24; // 0x1000000
+
 /// Enable OP_CHECKTEMPLATEVERIFY when the `ctv` feature is compiled in.
 ///
 /// Bit 31. Bit 15 is `SCRIPT_VERIFY_WITNESS_PUBKEYTYPE`.

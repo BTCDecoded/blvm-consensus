@@ -504,3 +504,341 @@ fn connect_block_p2mr_shrincs_end_to_end() {
         );
     }
 }
+
+#[test]
+fn official_s1_p2mr_spending_vectors_both_profiles() {
+    use blvm_consensus::serialization::transaction::deserialize_transaction_with_witness;
+
+    #[derive(Deserialize)]
+    struct SpendingFile {
+        #[serde(rename = "scriptPathSpending")]
+        script_path_spending: Vec<SpendingGroup>,
+        #[serde(rename = "invalidSpending")]
+        invalid_spending: Vec<InvalidSpend>,
+    }
+
+    #[derive(Deserialize)]
+    struct SpendingGroup {
+        given: GroupGiven,
+        #[serde(rename = "inputSpending")]
+        input_spending: Vec<InputSpend>,
+    }
+
+    #[derive(Deserialize)]
+    struct GroupGiven {
+        #[serde(rename = "rawUnsignedTx")]
+        raw_unsigned_tx: String,
+        #[serde(rename = "utxosSpent")]
+        utxos_spent: Vec<UtxoEntry>,
+    }
+
+    #[derive(Deserialize)]
+    struct UtxoEntry {
+        #[serde(rename = "scriptPubKey")]
+        script_pubkey: String,
+        #[serde(rename = "amountSats")]
+        amount_sats: i64,
+    }
+
+    #[derive(Deserialize)]
+    struct InputSpend {
+        given: InputGiven,
+        expected: InputExpected,
+        comment: String,
+    }
+
+    #[derive(Deserialize)]
+    struct InputGiven {
+        #[serde(rename = "txinIndex")]
+        txin_index: usize,
+    }
+
+    #[derive(Deserialize)]
+    struct InputExpected {
+        witness: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct InvalidSpend {
+        id: String,
+        given: InvalidGiven,
+        comment: String,
+    }
+
+    #[derive(Deserialize)]
+    struct InvalidGiven {
+        #[serde(rename = "rawTx")]
+        raw_tx: String,
+        #[serde(rename = "utxoSpent")]
+        utxo_spent: UtxoEntry,
+    }
+
+    let raw = include_str!("test_data/hashcover/p2mr_spending.json");
+    let file: SpendingFile = serde_json::from_str(raw).expect("parse p2mr_spending.json");
+
+    let consensus_flags = SCRIPT_VERIFY_P2SH
+        | SCRIPT_VERIFY_DERSIG
+        | SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY
+        | SCRIPT_VERIFY_CHECKSEQUENCEVERIFY
+        | SCRIPT_VERIFY_WITNESS
+        | SCRIPT_VERIFY_NULLDUMMY
+        | SCRIPT_VERIFY_TAPROOT
+        | SCRIPT_VERIFY_P2MR
+        | SCRIPT_VERIFY_CHECKSHRINCS;
+
+    let discourage_flags = consensus_flags
+        | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM
+        | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION
+        | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE
+        | SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS;
+
+    let mut valid_checked = 0usize;
+    let mut unknown_leaf_checked = 0usize;
+
+    for (gi, group) in file.script_path_spending.iter().enumerate() {
+        let tx_bytes = hex::decode(&group.given.raw_unsigned_tx).expect("decode unsigned tx");
+        let tx = deserialize_transaction(&tx_bytes).expect("deserialize unsigned tx");
+        let prevout_values: Vec<i64> = group
+            .given
+            .utxos_spent
+            .iter()
+            .map(|u| u.amount_sats)
+            .collect();
+        let prevout_spk_bufs: Vec<ByteString> = group
+            .given
+            .utxos_spent
+            .iter()
+            .map(|u| hex::decode(&u.script_pubkey).expect("decode spk"))
+            .collect();
+        let prevout_spks: Vec<&[u8]> = prevout_spk_bufs.iter().map(Vec::as_slice).collect();
+
+        for inp in &group.input_spending {
+            let idx = inp.given.txin_index;
+            let witness: Vec<ByteString> = inp
+                .expected
+                .witness
+                .iter()
+                .map(|w| hex::decode(w).expect("decode witness item"))
+                .collect();
+            let cb_idx = if witness.last().is_some_and(|w| w.first() == Some(&0x50)) {
+                witness.len() - 2
+            } else {
+                witness.len() - 1
+            };
+            let leaf_version = witness[cb_idx][0] & 0xfe;
+            let is_unknown_leaf = leaf_version != 0xc0;
+
+            let eval = |flags: u32| -> bool {
+                matches!(
+                    verify_script_with_context_full(
+                        &tx.inputs[idx].script_sig,
+                        prevout_spks[idx],
+                        Some(&witness),
+                        flags,
+                        &tx,
+                        idx,
+                        &prevout_values,
+                        &prevout_spks,
+                        Some(1_000_000),
+                        None,
+                        Network::Regtest,
+                        blvm_consensus::script::SigVersion::Base,
+                        #[cfg(feature = "production")]
+                        None,
+                        None,
+                        #[cfg(feature = "production")]
+                        None,
+                        #[cfg(feature = "production")]
+                        None,
+                        #[cfg(feature = "production")]
+                        None,
+                        #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+                        None,
+                    ),
+                    Ok(true)
+                )
+            };
+
+            assert!(
+                eval(consensus_flags),
+                "S1 valid spend group {gi} txin {idx} failed under consensus flags ({})",
+                inp.comment
+            );
+            let ok_discourage = eval(discourage_flags);
+            if is_unknown_leaf {
+                assert!(
+                    !ok_discourage,
+                    "S1 unknown-leaf spend group {gi} txin {idx} must fail under discourage flags ({})",
+                    inp.comment
+                );
+                unknown_leaf_checked += 1;
+            } else {
+                assert!(
+                    ok_discourage,
+                    "S1 0xc0 spend group {gi} txin {idx} must pass under discourage flags ({})",
+                    inp.comment
+                );
+            }
+            valid_checked += 1;
+        }
+    }
+    assert_eq!(valid_checked, 12, "expected 12 valid S1 spends");
+    assert_eq!(unknown_leaf_checked, 2, "expected 2 unknown-leaf S1 spends");
+
+    assert_eq!(
+        file.invalid_spending.len(),
+        11,
+        "expected 11 invalid S1 spends"
+    );
+    for inv in &file.invalid_spending {
+        let tx_bytes = hex::decode(&inv.given.raw_tx).expect("decode invalid rawTx");
+        let (tx, witnesses, consumed) =
+            deserialize_transaction_with_witness(&tx_bytes).expect("deserialize invalid tx");
+        assert_eq!(consumed, tx_bytes.len());
+        let spk = hex::decode(&inv.given.utxo_spent.script_pubkey).expect("decode spk");
+        let prevout_values = [inv.given.utxo_spent.amount_sats];
+        let prevout_spks = [spk.as_slice()];
+        let witness = witnesses.first();
+
+        for (label, flags) in [
+            ("consensus", consensus_flags),
+            ("discourage", discourage_flags),
+        ] {
+            let ok = matches!(
+                verify_script_with_context_full(
+                    &tx.inputs[0].script_sig,
+                    &spk,
+                    witness,
+                    flags,
+                    &tx,
+                    0,
+                    &prevout_values,
+                    &prevout_spks,
+                    Some(1_000_000),
+                    None,
+                    Network::Regtest,
+                    blvm_consensus::script::SigVersion::Base,
+                    #[cfg(feature = "production")]
+                    None,
+                    None,
+                    #[cfg(feature = "production")]
+                    None,
+                    #[cfg(feature = "production")]
+                    None,
+                    #[cfg(feature = "production")]
+                    None,
+                    #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
+                    None,
+                ),
+                Ok(true)
+            );
+            assert!(
+                !ok,
+                "S1 invalid spend {} must fail under {label} flags ({})",
+                inv.id, inv.comment
+            );
+        }
+    }
+}
+
+#[test]
+fn official_s1_p2mr_construction_merkle_roots() {
+    use blvm_consensus::taproot::parse_p2mr_script_path_witness;
+
+    fn collect_leaves(node: &serde_json::Value, out: &mut Vec<(usize, Vec<u8>)>) {
+        if let Some(arr) = node.as_array() {
+            for item in arr {
+                collect_leaves(item, out);
+            }
+        } else if let Some(obj) = node.as_object() {
+            if let (Some(id), Some(script_hex)) = (
+                obj.get("id").and_then(|v| v.as_u64()),
+                obj.get("script").and_then(|v| v.as_str()),
+            ) {
+                out.push((
+                    id as usize,
+                    hex::decode(script_hex).expect("leaf script hex"),
+                ));
+            }
+        }
+    }
+
+    let mut total_leaves_verified = 0usize;
+    for (name, raw) in [
+        (
+            "p2mr_construction.json",
+            include_str!("test_data/hashcover/p2mr_construction.json"),
+        ),
+        (
+            "p2mr_pqc_construction.json",
+            include_str!("test_data/hashcover/p2mr_pqc_construction.json"),
+        ),
+    ] {
+        let doc: serde_json::Value = serde_json::from_str(raw).expect("parse construction json");
+        let vectors = doc["test_vectors"].as_array().expect("test_vectors array");
+        for v in vectors {
+            let expected = &v["expected"];
+            if expected.get("error").is_some() {
+                continue;
+            }
+            let spk =
+                hex::decode(expected["scriptPubKey"].as_str().expect("spk")).expect("spk hex");
+            assert!(
+                blvm_consensus::witness::is_p2mr_witness_program(&spk),
+                "{name}: {} must be a valid witness v2 P2MR scriptPubKey",
+                v["id"]
+            );
+            let mut merkle_root = [0u8; 32];
+            merkle_root.copy_from_slice(&spk[2..34]);
+
+            let mut leaves = Vec::new();
+            collect_leaves(&v["given"]["scriptTree"], &mut leaves);
+            let cbs = expected["scriptPathControlBlocks"]
+                .as_array()
+                .expect("scriptPathControlBlocks");
+            assert_eq!(leaves.len(), cbs.len(), "{name}: {}", v["id"]);
+
+            for (leaf_id, script) in leaves {
+                let cb = hex::decode(cbs[leaf_id].as_str().expect("cb hex")).expect("cb bytes");
+                let witness_body = vec![script, cb];
+                let parsed = parse_p2mr_script_path_witness(&witness_body, &merkle_root)
+                    .expect("parse_p2mr_script_path_witness");
+                assert!(
+                    parsed.is_some(),
+                    "{name}: {} leaf {leaf_id} failed Merkle proof verification",
+                    v["id"]
+                );
+                total_leaves_verified += 1;
+            }
+        }
+    }
+    assert!(
+        total_leaves_verified >= 15,
+        "expected >= 15 S1 construction leaves verified, got {total_leaves_verified}"
+    );
+}
+
+#[test]
+fn shrincs_depth_boundary_s2_vs_s2_0_2_0() {
+    // Documents F-001 (S2 e31cdfe 32-bit FXMSS index max 4615 vs S2-0.2.0 7bfbd44 64-bit max 4619).
+    // BLVM implements S2-0.2.0 (matching R1, R2, R3):
+    //   D = 255 - indicator, index_bytes = ceil(min(D, 64) / 8)
+    //   S = 1 + 16 + index_bytes + 2 + 512 + 16 * D
+    let expected = [
+        (255u8, 5777usize), // stateless
+        (254u8, 548usize),  // D=1, index_bytes=1
+        (247u8, 660usize),  // D=8, index_bytes=1
+        (246u8, 677usize),  // D=9, index_bytes=2
+        (223u8, 1047usize), // D=32, index_bytes=4 (last identical depth with S2 32-bit)
+        (222u8, 1064usize), // D=33, index_bytes=5 (S2 32-bit would give 1063!)
+        (191u8, 1563usize), // D=64, index_bytes=8 (S2 32-bit would give 1559!)
+        (0u8, 4619usize),   // D=255, index_bytes=8 (S2 32-bit would give 4615!)
+    ];
+    for (indicator, expected_len) in expected {
+        assert_eq!(
+            shrincs::signature_size(indicator),
+            expected_len,
+            "SHRINCS signature_size({indicator}) mismatch"
+        );
+    }
+}

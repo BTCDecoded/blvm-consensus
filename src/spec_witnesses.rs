@@ -2260,3 +2260,167 @@ pub(crate) fn _verify_f_witness_commitment_shape(
         reserved_len == 32 && stored == implied_hash(root, nonce)
     }
 }
+
+// ─── §11.6 Post-Quantum Extensions: P2MR (BIP 360) & Hashcover (SHRINCS) ─────
+
+/// Witness for **F_P2mrOutputScriptLengthInvalid** (PROTOCOL.md §11.6.1).
+///
+/// Any scriptPubKey whose length is not 34 bytes cannot be a valid BIP 360 P2MR output.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.1", "F_P2mrOutputScriptLengthInvalid")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(script_len != 34))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == false))]
+pub(crate) fn _verify_f_p2mr_output_script_length_invalid(script_len: u64) -> bool {
+    script_len == 34
+}
+
+/// Witness for **F_P2mrControlBlockSizeValid** (PROTOCOL.md §11.6.1).
+///
+/// A P2MR control block length `1 + 32*m` with `0 <= m <= 128` lies in `[1, 4097]`
+/// and satisfies `(len - 1) % 32 == 0`.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.1", "F_P2mrControlBlockSizeValid")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(len >= 1))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(len <= 4097))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires((len - 1) % 32 == 0))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == true))]
+#[allow(clippy::manual_range_contains)]
+pub(crate) fn _verify_f_p2mr_control_block_size_valid(len: u64) -> bool {
+    len >= 1 && len <= 4097 && (len - 1) % 32 == 0
+}
+
+/// Witness for **F_P2mrControlBlockDepthExceedsMax** (PROTOCOL.md §11.6.1).
+///
+/// Any P2MR control block longer than 4,097 bytes (Merkle depth >= 129) is rejected.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.1", "F_P2mrControlBlockDepthExceedsMax")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(len > 4097))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == false))]
+#[allow(clippy::manual_range_contains)]
+pub(crate) fn _verify_f_p2mr_control_block_depth_exceeds_max(len: u64) -> bool {
+    len >= 1 && len <= 4097 && (len - 1) % 32 == 0
+}
+
+/// Witness for **F_P2mrControlBlockParityZeroInvalid** (PROTOCOL.md §11.6.1).
+///
+/// A P2MR control block with parity bit 0 (`cb0 % 2 == 0`) is rejected.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.1", "F_P2mrControlBlockParityZeroInvalid")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(cb0 % 2 == 0))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == false))]
+pub(crate) fn _verify_f_p2mr_control_block_parity_zero_invalid(cb0: u64) -> bool {
+    cb0 % 2 == 1
+}
+
+/// Witness for **F_ShrincsStatelessSignatureSize** (PROTOCOL.md §11.6.2).
+///
+/// Indicator 255 (`0xff`) selects the SHRINCS stateless SLH-DSA signature of exact length 5,777 bytes.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.2", "F_ShrincsStatelessSignatureSize")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(indicator == 255))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 5777))]
+pub(crate) fn _verify_f_shrincs_stateless_signature_size(indicator: u64) -> u64 {
+    if indicator == 255 { 5777 } else { 548 }
+}
+
+/// Witness for **F_ShrincsStatefulDepthFromIndicator** (PROTOCOL.md §11.6.2).
+///
+/// For stateful indicator `0 <= indicator <= 254`, FXMSS subtree depth is `255 - indicator`.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.2", "F_ShrincsStatefulDepthFromIndicator")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(indicator <= 254))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 255 - indicator))]
+pub(crate) fn _verify_f_shrincs_stateful_depth_from_indicator(indicator: u64) -> u64 {
+    255 - indicator
+}
+
+/// Witness for **F_ShrincsStatefulLeafIndexOutOfRange** (PROTOCOL.md §11.6.2).
+///
+/// When a stateful FXMSS signature has depth `d < 64` and `leaf_index >= limit` (`limit == 2^d`),
+/// the range guard rejects the signature.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.2", "F_ShrincsStatefulLeafIndexOutOfRange")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(d < 64))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(leaf_index >= limit))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == false))]
+pub(crate) fn _verify_f_shrincs_stateful_leaf_index_out_of_range(
+    d: u64,
+    leaf_index: u64,
+    limit: u64,
+) -> bool {
+    if d < 64 { leaf_index < limit } else { true }
+}
+
+/// Witness for **F_CheckShrincsValidationWeightCost** (PROTOCOL.md §11.6.3).
+///
+/// A 48-byte SHRINCS key with stateless indicator `255` consumes 750 validation weight units
+/// (versus 75 for stateful `0..=254`, and 0 for unknown pubkey lengths).
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.3", "F_CheckShrincsValidationWeightCost")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(pubkey_len == 48))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(indicator == 255))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 750))]
+pub(crate) fn _verify_f_checkshrincs_validation_weight_cost(
+    pubkey_len: u64,
+    indicator: u64,
+) -> u64 {
+    if pubkey_len != 48 {
+        0
+    } else if indicator == 255 {
+        750
+    } else {
+        75
+    }
+}
+
+/// Witness for **F_CheckShrincsElementLimitUniform** (PROTOCOL.md §11.6.3).
+///
+/// When a Tapscript contains `OP_CHECKSHRINCS*` and `SCRIPT_VERIFY_CHECKSHRINCS` is set,
+/// the uniform element size limit is 6,000 bytes (520 bytes otherwise).
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.3", "F_CheckShrincsElementLimitUniform")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(has_checkshrincs != 0))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(flag_active != 0))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 6000))]
+pub(crate) fn _verify_f_checkshrincs_element_limit_uniform(
+    has_checkshrincs: u64,
+    flag_active: u64,
+) -> u64 {
+    if has_checkshrincs != 0 && flag_active != 0 {
+        6000
+    } else {
+        520
+    }
+}
+
+/// Witness for **F_CheckShrincsExplicitZeroHashTypeRejected** (PROTOCOL.md §11.6.3).
+///
+/// An explicit trailing hash type byte `0x00` on an `S + 1`-byte SHRINCS signature is rejected.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.3", "F_CheckShrincsExplicitZeroHashTypeRejected")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(hash_type == 0))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == false))]
+#[allow(clippy::manual_range_contains)]
+pub(crate) fn _verify_f_checkshrincs_explicit_zero_hash_type_rejected(hash_type: u64) -> bool {
+    hash_type != 0 && (hash_type <= 3 || (hash_type >= 129 && hash_type <= 131))
+}

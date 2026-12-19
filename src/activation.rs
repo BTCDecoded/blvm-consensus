@@ -25,6 +25,15 @@ pub trait IsForkActive {
     fn is_hashcover_active(&self, _height: u64) -> bool {
         false
     }
+
+    /// Returns true if Delving Bitcoin P2MR (`0xc2` PQC, `0xc4` ECC / P-521, Tripwire) is active at `height`.
+    ///
+    /// Default returns `false` (disabled unless explicitly configured).
+    #[cfg(feature = "p2mr-delving")]
+    #[inline]
+    fn is_p2mr_delving_active(&self, _height: u64) -> bool {
+        false
+    }
 }
 
 /// Precomputed activation heights for all built-in forks.
@@ -50,6 +59,9 @@ pub struct ForkActivationTable {
     pub bip54: u64,
     /// Hashcover (BIP360 P2MR + `OP_CHECKSHRINCS*`) activation height (`u64::MAX` = disabled).
     pub hashcover: u64,
+    /// Delving Bitcoin P2MR (`0xc2`/`0xc4`/Tripwire) activation height (`u64::MAX` = disabled).
+    #[cfg(feature = "p2mr-delving")]
+    pub p2mr_delving: u64,
 }
 
 impl IsForkActive for ForkActivationTable {
@@ -76,6 +88,12 @@ impl IsForkActive for ForkActivationTable {
     #[inline]
     fn is_hashcover_active(&self, height: u64) -> bool {
         self.hashcover != u64::MAX && height >= self.hashcover
+    }
+
+    #[cfg(feature = "p2mr-delving")]
+    #[inline]
+    fn is_p2mr_delving_active(&self, height: u64) -> bool {
+        self.p2mr_delving != u64::MAX && height >= self.p2mr_delving
     }
 }
 
@@ -196,6 +214,8 @@ impl ForkActivationTable {
             csfs,
             bip54,
             hashcover,
+            #[cfg(feature = "p2mr-delving")]
+            p2mr_delving: u64::MAX,
         }
     }
 
@@ -204,6 +224,15 @@ impl ForkActivationTable {
     #[inline]
     pub fn with_hashcover_activation(mut self, height: Option<u64>) -> Self {
         self.hashcover = height.unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Override the Delving Bitcoin P2MR (`0xc2`/`0xc4`/Tripwire) activation height.
+    /// `None` keeps Delving P2MR disabled (`u64::MAX`).
+    #[cfg(feature = "p2mr-delving")]
+    #[inline]
+    pub fn with_p2mr_delving_activation(mut self, height: Option<u64>) -> Self {
+        self.p2mr_delving = height.unwrap_or(u64::MAX);
         self
     }
 }

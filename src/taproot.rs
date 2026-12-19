@@ -37,6 +37,7 @@ pub const P2MR_SCRIPT_PREFIX: u8 = OP_2;
 
 /// Validate P2MR (BIP 360) output script: `OP_2 PUSH_32 <32-byte merkle root>`.
 #[inline]
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.1", "ValidateP2mrScript"))]
 pub fn validate_p2mr_script(script: &[u8]) -> bool {
     use crate::constants::P2MR_SCRIPT_LENGTH;
     script.len() == P2MR_SCRIPT_LENGTH
@@ -46,6 +47,7 @@ pub fn validate_p2mr_script(script: &[u8]) -> bool {
 
 /// Extract the 32-byte Merkle root from a P2MR output script.
 #[inline]
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.1", "ExtractP2mrMerkleRoot"))]
 pub fn extract_p2mr_merkle_root(script: &[u8]) -> Option<[u8; 32]> {
     if !validate_p2mr_script(script) {
         return None;
@@ -247,6 +249,10 @@ pub struct P2mrControlBlock {
 /// Witness layout: `[stack_items..., script, control_block]` (minimum 2 elements; no key path).
 /// Returns `Ok(Some((script, stack_items, control_block)))` when the control block framing,
 /// reserved parity bit (`control[0] & 0x01 == 1`), and Merkle root commitment all succeed.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.1", "ParseP2mrScriptPathWitness")
+)]
 pub fn parse_p2mr_script_path_witness(
     witness: &Witness,
     merkle_root: &[u8; 32],

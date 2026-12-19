@@ -6,6 +6,8 @@
 //!
 //! Verification only: no secret-key operations are implemented here.
 
+#[cfg(feature = "spec-lock")]
+use blvm_spec_lock::spec_locked;
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -610,6 +612,7 @@ fn fxmss_pubkey_from_sig(
 /// - `255`: stateless signature (`5,777` bytes)
 /// - `0..=254`: stateful signature at depth `D = 255 - indicator` (`548..=4,619` bytes)
 #[inline]
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.2", "ShrincsSignatureSize"))]
 pub const fn signature_size(indicator: u8) -> usize {
     if indicator as usize == FXMSS_HEIGHT {
         return STATELESS_SIGNATURE_SIZE;
@@ -627,6 +630,7 @@ pub const fn signature_size(indicator: u8) -> usize {
 /// Verify a SHRINCS signature (`shrincs_verify` in SHRINCS draft BIP v0.2.0).
 ///
 /// Returns `true` iff the signature is valid. Malformed inputs of any length return `false`.
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.2", "ShrincsVerify"))]
 pub fn verify(message: &[u8], sig: &[u8], ctx: &[u8], pubkey: &[u8]) -> bool {
     if pubkey.len() != PUBKEY_SIZE {
         return false;
