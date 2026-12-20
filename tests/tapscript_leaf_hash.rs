@@ -97,6 +97,7 @@ fn sign(tx: &Transaction, script_pubkey: &[u8], tapscript: &[u8], codesep_pos: u
 }
 
 /// Verify through the full interpreter (fast paths off).
+/// Script aborts reject the spend, matching block connect.
 fn verify(tx: &Transaction, script_pubkey: &[u8], witness: &Vec<Vec<u8>>) -> bool {
     disable_fast_paths(true);
     let result = verify_script_with_context_full(
@@ -119,10 +120,14 @@ fn verify(tx: &Transaction, script_pubkey: &[u8], witness: &Vec<Vec<u8>>) -> boo
         None,
         #[cfg(feature = "blvm-secp256k1")]
         None,
-    )
-    .expect("verify");
+    );
     disable_fast_paths(false);
-    result
+    match result {
+        Ok(ok) => ok,
+        Err(blvm_consensus::error::ConsensusError::ScriptErrorWithCode { .. })
+        | Err(blvm_consensus::error::ConsensusError::ScriptExecution(_)) => false,
+        Err(err) => panic!("verify: {err}"),
+    }
 }
 
 #[test]
