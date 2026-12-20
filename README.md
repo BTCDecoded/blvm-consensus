@@ -106,7 +106,7 @@ This pass proves **13** functions from the function body. Two edits of each body
 
 `validate_supply_limit` returns `total_supply(height) <= MAX_MONEY`. A body that only returns `true` is not a proof.
 
-Older counts, not this pass: **93** of **224** in [docs/VERIFICATION.md](docs/VERIFICATION.md), **34** of **34** in `blvm-spec-lock` `docs/MUTATION_COVERAGE.md`, and **275** Orange Paper sentences in `blvm-spec-lock` `docs/sentence-inventory.tsv`. Of those sentences, the subsidy theorem (6.1.2) is proved in Rust and in Lean, 15 are Lean only, and 259 are not proved. One of those 259 is `spec_disputed` (theorem 6.2.3 real series) and is not a Lean proof. Lean does not check the Rust.  
+Older written mutation list, not this pass: **93** of **224** in [docs/VERIFICATION.md](docs/VERIFICATION.md). The tool's own mutation list is **43** of **43** in `blvm-spec-lock` `docs/MUTATION_COVERAGE.md`. The sentence inventory is **277** Orange Paper sentences in `blvm-spec-lock` `docs/sentence-inventory.tsv`. Of those sentences, the subsidy theorem (6.1.2) is proved in Rust and in Lean, 16 are Lean only, and 259 are not proved. One further sentence is `spec_disputed` (theorem 6.2.3 real series) and is not a Lean proof. Lean does not check the Rust.  
 
 ## BIP Implementation Status
 
@@ -198,7 +198,7 @@ cargo spec-lock verify --crate-path .
 
 ## Spec linkage
 
-Annotated functions carry `#[spec_locked]` and name an Orange Paper section. The consensus verify job runs Z3 on those annotations. Lean checks the Orange Paper model in a separate spec-lock workflow and does not check the Rust. The subsidy theorem (6.1.2) is checked both ways. This pass proves 13 functions from the function body. The older lists are 93 of 224 and 34 of 34, in [docs/VERIFICATION.md](docs/VERIFICATION.md). Witnesses in `spec_witnesses.rs` are not the production functions. `connect_block_inner` has no `#[spec_locked]` attribute.
+Annotated functions carry `#[spec_locked]` and name an Orange Paper section. The consensus verify job runs Z3 on those annotations. Lean checks the Orange Paper model in a separate spec-lock workflow and does not check the Rust. The subsidy theorem (6.1.2) is checked both ways. This pass proves 13 functions from the function body. The older written list is 93 of 224, in [docs/VERIFICATION.md](docs/VERIFICATION.md). The tool's own mutation list is 43 of 43. Witnesses in `spec_witnesses.rs` are not the production functions. `connect_block_inner` has no `#[spec_locked]` attribute.
 
 **Chain of trust**:
 ```
