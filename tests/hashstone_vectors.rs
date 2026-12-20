@@ -11,6 +11,7 @@ use blvm_consensus::activation::{ForkActivationTable, IsForkActive};
 use blvm_consensus::block::{
     get_block_script_verify_flags_core, hashcover_script_flags, hashstone_script_flags,
 };
+use blvm_consensus::error::{ConsensusError, ScriptErrorCode};
 use blvm_consensus::p521;
 use blvm_consensus::script::flags::*;
 use blvm_consensus::script::verify_script_with_context_full;
@@ -158,7 +159,11 @@ fn decode_prevout(hex_str: &str) -> (i64, ByteString) {
     (value, bytes[start..end].to_vec())
 }
 
-fn run_pq_asset(asset: &PqScriptAsset, input: &WitnessInput, extra_flags: u32) -> bool {
+fn run_pq_asset_result(
+    asset: &PqScriptAsset,
+    input: &WitnessInput,
+    extra_flags: u32,
+) -> blvm_consensus::error::Result<bool> {
     let tx_bytes = hex::decode(&asset.tx).expect("decode tx hex");
     let mut tx: Transaction = deserialize_transaction(&tx_bytes).expect("deserialize tx");
 
@@ -179,7 +184,7 @@ fn run_pq_asset(asset: &PqScriptAsset, input: &WitnessInput, extra_flags: u32) -
 
     let flags = parse_core_script_flags(&asset.flags) | extra_flags;
 
-    let result = verify_script_with_context_full(
+    verify_script_with_context_full(
         &script_sig,
         script_pubkey,
         Some(&witness),
@@ -203,9 +208,18 @@ fn run_pq_asset(asset: &PqScriptAsset, input: &WitnessInput, extra_flags: u32) -
         None,
         #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
         None,
-    );
+    )
+}
 
-    matches!(result, Ok(true))
+fn run_pq_asset(asset: &PqScriptAsset, input: &WitnessInput, extra_flags: u32) -> bool {
+    matches!(run_pq_asset_result(asset, input, extra_flags), Ok(true))
+}
+
+fn script_error_code(result: &blvm_consensus::error::Result<bool>) -> Option<ScriptErrorCode> {
+    match result {
+        Err(ConsensusError::ScriptErrorWithCode { code, .. }) => Some(*code),
+        _ => None,
+    }
 }
 
 #[test]
@@ -239,6 +253,78 @@ fn official_pq_script_assets_all_153() {
             );
         }
     }
+}
+
+#[test]
+fn pq_script_asset_aborts_return_script_error_codes() {
+    let raw = include_str!("test_data/hashstone/pq_script_assets.json");
+    let assets: Vec<PqScriptAsset> =
+        serde_json::from_str(raw).expect("parse hashstone pq_script_assets.json");
+    let by_comment = |comment: &str| {
+        assets
+            .iter()
+            .find(|asset| asset.comment == comment)
+            .unwrap_or_else(|| panic!("missing vector {comment}"))
+    };
+
+    let invalid_sig = by_comment("p2mr/secp: secp256k1 key, invalid signature");
+    let invalid_sig_result = run_pq_asset_result(
+        invalid_sig,
+        invalid_sig.failure.as_ref().expect("failure witness"),
+        0,
+    );
+    assert_eq!(
+        script_error_code(&invalid_sig_result),
+        Some(ScriptErrorCode::ChecksigVerify),
+        "invalid tapscript CHECKSIG must report ChecksigVerify, got {invalid_sig_result:?}"
+    );
+
+    let empty_sig = by_comment("p2mr/secp: secp256k1 key, empty signature leaves false");
+    let empty_sig_result = run_pq_asset_result(
+        empty_sig,
+        empty_sig.failure.as_ref().expect("failure witness"),
+        0,
+    );
+    assert!(
+        matches!(empty_sig_result, Ok(false)),
+        "empty CHECKSIG signature is EVAL_FALSE, got {empty_sig_result:?}"
+    );
+
+    let bad_control = by_comment("p2mr/secp: lowest bit of the control byte unset");
+    let bad_control_result = run_pq_asset_result(
+        bad_control,
+        bad_control.failure.as_ref().expect("failure witness"),
+        0,
+    );
+    assert_eq!(
+        script_error_code(&bad_control_result),
+        Some(ScriptErrorCode::WitnessProgramMismatch),
+        "bad P2MR control block must report WitnessProgramMismatch, got {bad_control_result:?}"
+    );
+
+    let short_witness = by_comment("p2mr/short: one element");
+    let short_witness_result = run_pq_asset_result(
+        short_witness,
+        short_witness.failure.as_ref().expect("failure witness"),
+        0,
+    );
+    assert_eq!(
+        script_error_code(&short_witness_result),
+        Some(ScriptErrorCode::WitnessProgramMismatch),
+        "short P2MR witness must report WitnessProgramMismatch, got {short_witness_result:?}"
+    );
+
+    let p521_invalid = by_comment("p521/tapscript: invalid non-empty signature fails the script");
+    let p521_invalid_result = run_pq_asset_result(
+        p521_invalid,
+        p521_invalid.failure.as_ref().expect("failure witness"),
+        0,
+    );
+    assert_eq!(
+        script_error_code(&p521_invalid_result),
+        Some(ScriptErrorCode::ChecksigVerify),
+        "invalid P-521 signature must report ChecksigVerify, got {p521_invalid_result:?}"
+    );
 }
 
 #[test]

@@ -97,6 +97,14 @@ fn make_stack_overflow_error() -> ConsensusError {
     }
 }
 
+#[cold]
+fn script_fail(code: ScriptErrorCode, message: &'static str) -> ConsensusError {
+    ConsensusError::ScriptErrorWithCode {
+        code,
+        message: message.into(),
+    }
+}
+
 #[inline]
 fn bip143_p2wpkh_script_code(pubkey_hash: &[u8]) -> [u8; 25] {
     let mut hash = [0u8; 20];
@@ -4494,7 +4502,12 @@ pub(crate) fn verify_script_with_context_full_ref(
         let mut output_key = [0u8; 32];
         output_key.copy_from_slice(&script_pubkey[2..34]);
         match crate::taproot::parse_taproot_script_path_witness_ref(witness_body, &output_key)? {
-            None => return Ok(false),
+            None => {
+                return Err(script_fail(
+                    ScriptErrorCode::WitnessProgramMismatch,
+                    "Invalid Taproot control block",
+                ));
+            }
             Some((tapscript, stack_items, control_block)) => {
                 let leaf_sigversion = if control_block.leaf_version
                     == crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
@@ -4549,19 +4562,33 @@ pub(crate) fn verify_script_with_context_full_ref(
     // [stack_items..., script, control_block], control[0] & 0x01 == 1, len = 1 + 32*m (0..=128).
     if is_p2mr {
         let Some(witness_stack) = witness else {
-            return Ok(false);
+            return Err(script_fail(
+                ScriptErrorCode::WitnessProgramEmptyWitness,
+                "Witness program was passed an empty witness",
+            ));
         };
         if witness_stack.is_empty() {
-            return Ok(false);
+            return Err(script_fail(
+                ScriptErrorCode::WitnessProgramEmptyWitness,
+                "Witness program was passed an empty witness",
+            ));
         }
         let (witness_body, annex_hash) = crate::taproot::strip_taproot_annex_ref(witness_stack);
         if witness_body.len() < 2 {
-            return Ok(false);
+            return Err(script_fail(
+                ScriptErrorCode::WitnessProgramMismatch,
+                "Invalid P2MR control block size",
+            ));
         }
         let mut merkle_root = [0u8; 32];
         merkle_root.copy_from_slice(&script_pubkey[2..34]);
         match crate::taproot::parse_p2mr_script_path_witness_ref(witness_body, &merkle_root)? {
-            None => return Ok(false),
+            None => {
+                return Err(script_fail(
+                    ScriptErrorCode::WitnessProgramMismatch,
+                    "Witness program hash mismatch",
+                ));
+            }
             Some((tapscript, stack_items, control_block)) => {
                 use crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION;
                 let csmux_flag = (flags & crate::script::flags::SCRIPT_VERIFY_CSMUX) != 0;
@@ -4950,14 +4977,18 @@ pub(crate) fn verify_script_with_context_full_ref(
     // This is only a consensus rule for witness scripts (handled above in witness paths).
     // For legacy scripts in block validation, only the top stack element is checked
     // to be truthy (non-empty and non-zero). CLEANSTACK for legacy is mempool policy only.
-    let final_result = if (flags & flags::SCRIPT_VERIFY_CLEANSTACK) != 0 {
-        // CLEANSTACK: exactly one element, must be truthy
-        stack.len() == 1 && cast_to_bool(&stack[0])
-    } else {
-        // Legacy: stack non-empty, top element is truthy
-        !stack.is_empty() && cast_to_bool(stack.last().expect("Stack is not empty"))
-    };
-    Ok(final_result)
+    if (flags & flags::SCRIPT_VERIFY_CLEANSTACK) != 0 {
+        // CLEANSTACK: exactly one element. A false top is EVAL_FALSE, not CLEANSTACK.
+        if stack.len() != 1 {
+            return Err(script_fail(
+                ScriptErrorCode::CleanStack,
+                "Stack size must be exactly one after execution",
+            ));
+        }
+        return Ok(cast_to_bool(&stack[0]));
+    }
+    // Legacy: stack non-empty, top element is truthy
+    Ok(!stack.is_empty() && cast_to_bool(stack.last().expect("Stack is not empty")))
 }
 
 /// EvalScript with full context including block height, median time-past, and network
@@ -7546,19 +7577,28 @@ fn eval_checksig_tapscript(
             let left = weight.get() - cost;
             weight.set(left);
             if left < 0 {
-                return Ok(None);
+                return Err(script_fail(
+                    ScriptErrorCode::SigCount,
+                    "Too much signature validation relative to witness weight",
+                ));
             }
         }
     }
     if pubkey_bytes.is_empty() {
-        return Ok(None);
+        return Err(script_fail(
+            ScriptErrorCode::PubkeyType,
+            "Empty public key in tapscript",
+        ));
     }
     if pubkey_bytes.len() == 32 {
         if !success {
             return Ok(Some(false));
         }
         let Some((sig_bytes, sighash_byte)) = parse_taproot_keypath_sig(signature_bytes) else {
-            return Ok(None);
+            return Err(script_fail(
+                ScriptErrorCode::ChecksigVerify,
+                "Invalid Schnorr signature",
+            ));
         };
         let (tapscript, codesep_pos) = ctx
             .tapscript_for_sighash
@@ -7617,7 +7657,10 @@ fn eval_checksig_tapscript(
             crate::secp256k1_backend::verify_schnorr(&sig_bytes, &sighash, &pk).unwrap_or(false)
         };
         if !is_valid {
-            return Ok(None);
+            return Err(script_fail(
+                ScriptErrorCode::ChecksigVerify,
+                "Invalid Schnorr signature",
+            ));
         }
         return Ok(Some(true));
     }
@@ -7626,10 +7669,16 @@ fn eval_checksig_tapscript(
             return Ok(Some(false));
         }
         let Some((sig_bytes, sighash_byte)) = parse_p521_tapscript_sig(signature_bytes) else {
-            return Ok(None);
+            return Err(script_fail(
+                ScriptErrorCode::ChecksigVerify,
+                "Invalid P-521 signature size or hash type",
+            ));
         };
         let Some(tapscript) = ctx.tapscript_for_sighash else {
-            return Ok(None);
+            return Err(script_fail(
+                ScriptErrorCode::ChecksigVerify,
+                "P-521 CHECKSIG missing tapscript context",
+            ));
         };
         let codesep_pos = ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff);
         let tapleaf_hash = match ctx.tapleaf_hash_cache {
@@ -7657,15 +7706,26 @@ fn eval_checksig_tapscript(
             ctx.bip341_hashes_cache,
         ) {
             Ok(h) => h,
-            Err(_) => return Ok(None),
+            Err(_) => {
+                return Err(script_fail(
+                    ScriptErrorCode::SigHashType,
+                    "Invalid P-521 signature hash type",
+                ));
+            }
         };
         if !crate::p521::verify_packed66_schnorr(&sighash, sig_bytes, pubkey_bytes) {
-            return Ok(None);
+            return Err(script_fail(
+                ScriptErrorCode::ChecksigVerify,
+                "Invalid P-521 signature",
+            ));
         }
         return Ok(Some(true));
     }
     if flags & crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE != 0 {
-        return Ok(None);
+        return Err(script_fail(
+            ScriptErrorCode::PubkeyType,
+            "Discouraged upgradable public key type",
+        ));
     }
     Ok(Some(success))
 }
@@ -7688,13 +7748,19 @@ fn eval_checkshrincs(
     };
 
     if pubkey_bytes.is_empty() {
-        return Ok(None);
+        return Err(script_fail(
+            ScriptErrorCode::PubkeyType,
+            "Empty public key in tapscript",
+        ));
     }
 
     // Unknown non-empty pubkey types: upgradable, zero validation weight charged.
     if pubkey_bytes.len() != SHRINCS_PUBKEY_SIZE {
         if flags & crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE != 0 {
-            return Ok(None);
+            return Err(script_fail(
+                ScriptErrorCode::PubkeyType,
+                "Discouraged upgradable public key type",
+            ));
         }
         return Ok(Some(!signature_bytes.is_empty()));
     }
@@ -7716,7 +7782,10 @@ fn eval_checkshrincs(
         let left = weight.get() - weight_cost;
         weight.set(left);
         if left < 0 {
-            return Ok(None);
+            return Err(script_fail(
+                ScriptErrorCode::SigCount,
+                "Too much signature validation relative to witness weight",
+            ));
         }
     }
 
@@ -7728,15 +7797,24 @@ fn eval_checkshrincs(
         let ht = signature_bytes[expected_len];
         // Explicit SIGHASH_DEFAULT (0x00) is invalid.
         if ht == crate::taproot::SIGHASH_DEFAULT || !crate::taproot::is_valid_taproot_sighash(ht) {
-            return Ok(None);
+            return Err(script_fail(
+                ScriptErrorCode::SigHashType,
+                "Invalid SHRINCS signature hash type",
+            ));
         }
         (&signature_bytes[..expected_len], ht)
     } else {
-        return Ok(None);
+        return Err(script_fail(
+            ScriptErrorCode::ChecksigVerify,
+            "Invalid SHRINCS signature size",
+        ));
     };
 
     let Some(tapscript) = ctx.tapscript_for_sighash else {
-        return Ok(None);
+        return Err(script_fail(
+            ScriptErrorCode::ChecksigVerify,
+            "CHECKSHRINCS missing tapscript context",
+        ));
     };
     let codesep_pos = ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff);
 
@@ -7767,13 +7845,21 @@ fn eval_checkshrincs(
             ctx.bip341_hashes_cache,
         ) {
             Ok(h) => h,
-            Err(_) => return Ok(None),
+            Err(_) => {
+                return Err(script_fail(
+                    ScriptErrorCode::SigHashType,
+                    "Invalid SHRINCS signature hash type",
+                ));
+            }
         };
 
     let mut pk = [0u8; SHRINCS_PUBKEY_SIZE];
     pk.copy_from_slice(pubkey_bytes);
     if !crate::shrincs::verify_cached(&sighash, raw_sig, crate::shrincs::TAPSCRIPT_CONTEXT, &pk) {
-        return Ok(None);
+        return Err(script_fail(
+            ScriptErrorCode::ChecksigVerify,
+            "Invalid SHRINCS signature",
+        ));
     }
     Ok(Some(true))
 }
@@ -7796,7 +7882,10 @@ fn eval_checksig_csmux(
     use crate::csmux::{COST_SCHNORR, FLAG_SCHNORR, FLAG_SHRINCS};
 
     if pubkey_bytes.is_empty() {
-        return Ok(None);
+        return Err(script_fail(
+            ScriptErrorCode::PubkeyType,
+            "Empty public key in CHECKSIGMUX",
+        ));
     }
     if signature_bytes.is_empty() {
         return Ok(Some(false));
@@ -7814,11 +7903,17 @@ fn eval_checksig_csmux(
 
     let Some((sig_data, sighash_byte)) = crate::csmux::split_csmux_signature(signature_bytes)
     else {
-        return Ok(None);
+        return Err(script_fail(
+            ScriptErrorCode::SigHashType,
+            "Invalid CHECKSIGMUX signature or hash type",
+        ));
     };
 
     let Some(tapscript) = ctx.tapscript_for_sighash else {
-        return Ok(None);
+        return Err(script_fail(
+            ScriptErrorCode::ChecksigVerify,
+            "CHECKSIGMUX missing tapscript context",
+        ));
     };
     let codesep_pos = ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff);
     let leaf_version = ctx.sigversion.tapleaf_version();
@@ -7841,7 +7936,12 @@ fn eval_checksig_csmux(
         ctx.bip341_hashes_cache,
     ) {
         Ok(h) => h,
-        Err(_) => return Ok(None),
+        Err(_) => {
+            return Err(script_fail(
+                ScriptErrorCode::SigHashType,
+                "Invalid CHECKSIGMUX signature hash type",
+            ));
+        }
     };
 
     let verified = if schnorr {
@@ -7874,11 +7974,17 @@ fn eval_checksig_csmux(
         let left = weight.get() - cost;
         weight.set(left);
         if left < 0 {
-            return Ok(None);
+            return Err(script_fail(
+                ScriptErrorCode::SigCount,
+                "Too much signature validation relative to witness weight",
+            ));
         }
     }
     if !verified {
-        return Ok(None);
+        return Err(script_fail(
+            ScriptErrorCode::ChecksigVerify,
+            "Invalid CHECKSIGMUX signature",
+        ));
     }
     Ok(Some(true))
 }
@@ -8143,7 +8249,10 @@ fn execute_opcode_with_context_full(
 
                 if sigversion == SigVersion::Checksigmux {
                     return match eval_checksig_csmux(ctx, flags, &signature_bytes, &pubkey_bytes)? {
-                        None => Ok(false),
+                        None => Err(script_fail(
+                            ScriptErrorCode::ChecksigVerify,
+                            "CHECKSIGMUX failed",
+                        )),
                         Some(ok) => {
                             stack.push(to_stack_element(script_bool_bytes(ok)));
                             Ok(true)
@@ -8157,7 +8266,10 @@ fn execute_opcode_with_context_full(
                         &signature_bytes,
                         &pubkey_bytes,
                     )? {
-                        None => Ok(false),
+                        None => Err(script_fail(
+                            ScriptErrorCode::ChecksigVerify,
+                            "Tapscript CHECKSIG failed",
+                        )),
                         Some(ok) => {
                             stack.push(to_stack_element(script_bool_bytes(ok)));
                             Ok(true)
@@ -8172,7 +8284,10 @@ fn execute_opcode_with_context_full(
                         &signature_bytes,
                         &pubkey_bytes,
                     )? {
-                        None => Ok(false),
+                        None => Err(script_fail(
+                            ScriptErrorCode::ChecksigVerify,
+                            "P2MR CHECKSIG failed",
+                        )),
                         Some(ok) => {
                             stack.push(to_stack_element(script_bool_bytes(ok)));
                             Ok(true)
@@ -8247,7 +8362,10 @@ fn execute_opcode_with_context_full(
                 if sigversion == SigVersion::Checksigmux {
                     return match eval_checksig_csmux(ctx, flags, &signature_bytes, &pubkey_bytes)? {
                         Some(true) => Ok(true),
-                        _ => Ok(false),
+                        _ => Err(script_fail(
+                            ScriptErrorCode::ChecksigVerify,
+                            "CHECKSIGMUXVERIFY failed",
+                        )),
                     };
                 }
                 if sigversion == SigVersion::Tapscript {
@@ -8258,7 +8376,10 @@ fn execute_opcode_with_context_full(
                         &pubkey_bytes,
                     )? {
                         Some(true) => Ok(true),
-                        _ => Ok(false),
+                        _ => Err(script_fail(
+                            ScriptErrorCode::ChecksigVerify,
+                            "Tapscript CHECKSIGVERIFY failed",
+                        )),
                     };
                 }
                 #[cfg(feature = "p2mr-delving")]
@@ -8270,7 +8391,10 @@ fn execute_opcode_with_context_full(
                         &pubkey_bytes,
                     )? {
                         Some(true) => Ok(true),
-                        _ => Ok(false),
+                        _ => Err(script_fail(
+                            ScriptErrorCode::ChecksigVerify,
+                            "P2MR CHECKSIGVERIFY failed",
+                        )),
                     };
                 }
 
@@ -8337,7 +8461,12 @@ fn execute_opcode_with_context_full(
                 }
             };
             match checksig_res {
-                None => return Ok(false),
+                None => {
+                    return Err(script_fail(
+                        ScriptErrorCode::ChecksigVerify,
+                        "CHECKSIGADD failed",
+                    ));
+                }
                 Some(ok) => {
                     let pushed = if ok { n + 1 } else { n };
                     stack.push(to_stack_element(&script_num_encode(pushed)));
@@ -8367,7 +8496,12 @@ fn execute_opcode_with_context_full(
             let pubkey_bytes = stack.pop().unwrap();
             let signature_bytes = stack.pop().unwrap();
             match eval_checkshrincs(ctx, flags, &signature_bytes, &pubkey_bytes)? {
-                None => return Ok(false),
+                None => {
+                    return Err(script_fail(
+                        ScriptErrorCode::ChecksigVerify,
+                        "CHECKSHRINCS failed",
+                    ));
+                }
                 Some(ok) => {
                     stack.push(to_stack_element(script_bool_bytes(ok)));
                     return Ok(true);
@@ -8397,7 +8531,12 @@ fn execute_opcode_with_context_full(
             let signature_bytes = stack.pop().unwrap();
             match eval_checkshrincs(ctx, flags, &signature_bytes, &pubkey_bytes)? {
                 Some(true) => return Ok(true),
-                _ => return Ok(false),
+                _ => {
+                    return Err(script_fail(
+                        ScriptErrorCode::ChecksigVerify,
+                        "CHECKSHRINCSVERIFY failed",
+                    ));
+                }
             }
         }
 
@@ -8433,7 +8572,12 @@ fn execute_opcode_with_context_full(
             }
             let n = script_num_decode(&n_bytes, 4)?;
             match eval_checkshrincs(ctx, flags, &signature_bytes, &pubkey_bytes)? {
-                None => return Ok(false),
+                None => {
+                    return Err(script_fail(
+                        ScriptErrorCode::ChecksigVerify,
+                        "CHECKSHRINCSADD failed",
+                    ));
+                }
                 Some(ok) => {
                     let pushed = if ok { n + 1 } else { n };
                     stack.push(to_stack_element(&script_num_encode(pushed)));
