@@ -546,6 +546,7 @@ struct ProductionTxIn<'a, 'b> {
     )>,
     segwit_active: bool,
     skip_signatures: bool,
+    intra_filter: Option<&'b crate::utxo_overlay::IntraBlockSpendFilter>,
     time_context: Option<crate::types::TimeContext>,
     total_fees: i64,
     total_sigop_cost: u64,
@@ -573,6 +574,7 @@ fn validate_production_transactions<'a, 'b>(
         mut overlay_for_delta,
         segwit_active,
         skip_signatures,
+        intra_filter,
         time_context,
         mut total_fees,
         mut total_sigop_cost,
@@ -617,31 +619,24 @@ fn validate_production_transactions<'a, 'b>(
         // This allows transactions to spend outputs from earlier transactions in the same block
         // UtxoOverlay is O(1) creation vs O(n) clone of the full UTXO set
         // Pre-allocate overlay with capacity (computed above)
+        let overlay_add_cap = match intra_filter {
+            Some(f) => f.len(),
+            None => estimated_outputs.max(100),
+        };
         let mut overlay: UtxoOverlay<'_, dyn crate::utxo_overlay::UtxoLookup> =
             if let Some(lookup) = ibd_utxo_lookup {
-                UtxoOverlay::with_capacity(
-                    lookup,
-                    estimated_outputs.max(100),
-                    estimated_inputs.max(100),
-                )
+                UtxoOverlay::with_capacity(lookup, overlay_add_cap, estimated_inputs.max(100))
             } else {
                 UtxoOverlay::with_capacity(
                     &utxo_set as &dyn crate::utxo_overlay::UtxoLookup,
-                    estimated_outputs.max(100),
+                    overlay_add_cap,
                     estimated_inputs.max(100),
                 )
             };
-        // IBD: reuse pre-built output Arc map (I2). Safe on AV=0 after nested-P2WSH
-        // fast-path gate (497110); set was previously blamed during bisect.
-        let local_ibd_output_cache;
-        let ibd_output_cache_ref = if ibd_mode {
-            if let Some(ref arc) = context.ibd_block_outputs {
-                Some(arc.as_ref())
-            } else {
-                local_ibd_output_cache =
-                    crate::utxo_overlay::build_block_output_utxo_cache_ref(block, tx_ids, height);
-                Some(&local_ibd_output_cache)
-            }
+        // IBD: reuse caller-provided output Arc map (I2) when present. Avoid eagerly
+        // building a local map when absent, as that duplicates every output allocation.
+        let ibd_output_cache_ref = if ibd_mode && intra_filter.is_none() {
+            context.ibd_block_outputs.as_deref()
         } else {
             None
         };
@@ -1079,12 +1074,13 @@ fn validate_production_transactions<'a, 'b>(
 
                 if tx.is_coinbase() || skip_signatures {
                     let tx_id = tx_ids[i];
-                    crate::utxo_overlay::apply_transaction_to_overlay_no_undo_cached_ref(
+                    crate::utxo_overlay::apply_transaction_to_overlay_filtered_ref(
                         &mut overlay,
                         tx,
                         tx_id,
                         height,
                         ibd_output_cache_ref,
+                        intra_filter,
                     );
                     queue_results[loop_idx] = Some(Ok((ValidationResult::Valid, fee, true)));
                     continue;
@@ -1174,12 +1170,13 @@ fn validate_production_transactions<'a, 'b>(
                         }
                         ecdsa_index_base += n;
                         let tx_id = tx_ids[i];
-                        crate::utxo_overlay::apply_transaction_to_overlay_no_undo_cached_ref(
+                        crate::utxo_overlay::apply_transaction_to_overlay_filtered_ref(
                             &mut overlay,
                             tx,
                             tx_id,
                             height,
                             ibd_output_cache_ref,
+                            intra_filter,
                         );
                         continue;
                     }
@@ -1245,12 +1242,13 @@ fn validate_production_transactions<'a, 'b>(
                 ecdsa_index_base += tx.input_count();
 
                 let tx_id = tx_ids[i];
-                crate::utxo_overlay::apply_transaction_to_overlay_no_undo_cached_ref(
+                crate::utxo_overlay::apply_transaction_to_overlay_filtered_ref(
                     &mut overlay,
                     tx,
                     tx_id,
                     height,
                     ibd_output_cache_ref,
+                    intra_filter,
                 );
             }
 
@@ -3082,6 +3080,7 @@ pub(crate) fn connect_block_inner<'a>(
         precomputed_tx_ids,
         ibd_mode,
         collect_undo,
+        true,
         best_header_chainwork,
         ibd_utxo_lookup,
         assume_valid_pin_connected,
@@ -3092,7 +3091,8 @@ pub(crate) fn connect_block_inner<'a>(
 /// Unified zero-copy block connection operating on [`blvm_primitives::BlockRef`].
 ///
 /// Both owned `&Block` (via [`connect_block_inner`]) and zero-copy `&Arc<FlatBlock>`
-/// (via [`super::connect_block_ibd_flat_with_undo`]) execute the exact same consensus logic.
+/// (via [`super::connect_block_ibd_flat_with_undo`] and [`super::connect_block_ibd_flat`])
+/// execute the exact same consensus logic.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn connect_block_inner_ref<'a>(
     block: blvm_primitives::BlockRef<'_>,
@@ -3104,6 +3104,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
     precomputed_tx_ids: Option<&'a [Hash]>,
     ibd_mode: bool,
     collect_undo: bool,
+    #[cfg_attr(not(feature = "production"), allow(unused_variables))] collect_delta: bool,
     best_header_chainwork: Option<crate::pow::U256>,
     ibd_utxo_lookup: Option<&dyn crate::utxo_overlay::UtxoLookup>,
     assume_valid_pin_connected: bool,
@@ -3524,6 +3525,18 @@ pub(crate) fn connect_block_inner_ref<'a>(
         rustc_hash::FxHashSet<crate::utxo_overlay::UtxoDeletionKey>,
     )> = None;
 
+    // The duplicate-coinbase index stays live. Production networks never deactivate
+    // the fork; the two historical blocks are exempt inside check_bip30.
+    let maintain_bip30_index = context.is_fork_active(ForkId::Bip30, height);
+    #[cfg(feature = "production")]
+    let intra_filter = if ibd_mode && !collect_undo && !collect_delta {
+        Some(crate::utxo_overlay::IntraBlockSpendFilter::from_block(
+            block, tx_ids,
+        ))
+    } else {
+        None
+    };
+
     #[cfg(feature = "production")]
     {
         match validate_production_transactions(ProductionTxIn {
@@ -3541,6 +3554,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
             overlay_for_delta,
             segwit_active,
             skip_signatures,
+            intra_filter: intra_filter.as_ref(),
             time_context,
             total_fees,
             total_sigop_cost,
@@ -3985,10 +3999,6 @@ pub(crate) fn connect_block_inner_ref<'a>(
         );
     }
 
-    // The duplicate-coinbase index stays live. Production networks never deactivate
-    // the fork; the two historical blocks are exempt inside check_bip30.
-    let maintain_bip30_index = context.is_fork_active(ForkId::Bip30, height);
-
     // The genesis coinbase is not an output. Later spends of it are missing inputs.
     if is_genesis_block(block, network) {
         return genesis_utxo_unchanged(utxo_set, tx_ids_cow);
@@ -4051,7 +4061,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
                 );
             }
             let mut undo_log = crate::reorganization::BlockUndoLog::new();
-            let bip30_for_merge = if maintain_bip30_index {
+            let mut bip30_for_merge = if maintain_bip30_index {
                 bip30_index
             } else {
                 None
@@ -4063,10 +4073,36 @@ pub(crate) fn connect_block_inner_ref<'a>(
                     &additions_arc,
                     &deletions,
                     &mut utxo_set,
-                    bip30_for_merge,
+                    bip30_for_merge.as_deref_mut(),
                     None,
                     true,
                 );
+                if let (Some(filter), Some(idx)) = (&intra_filter, bip30_for_merge.as_deref_mut()) {
+                    for (ti, tx) in block.txs().enumerate() {
+                        if ti >= tx_ids.len() {
+                            break;
+                        }
+                        let tx_id = tx_ids[ti];
+                        let unspent_skipped = if !filter.needs_tx(&tx_id) {
+                            tx.output_count()
+                        } else {
+                            let mut count = 0usize;
+                            for oi in 0..tx.output_count() {
+                                let op = OutPoint {
+                                    hash: tx_id,
+                                    index: oi as u32,
+                                };
+                                if !filter.needs_outpoint(&op) {
+                                    count += 1;
+                                }
+                            }
+                            count
+                        };
+                        if unspent_skipped > 0 {
+                            *idx.entry(tx_id).or_insert(0) += unspent_skipped;
+                        }
+                    }
+                }
                 if collect_undo {
                     // The scratch set does not hold the spent coins. Read them from the
                     // view the block was validated against. A miss is an error: an empty
@@ -4096,15 +4132,20 @@ pub(crate) fn connect_block_inner_ref<'a>(
             {
                 script_cache::insert_script_exec_cache_for_block_ref(block, height, context);
             }
+            let delta_out = if collect_delta {
+                Some(UtxoDelta {
+                    additions: additions_arc,
+                    deletions,
+                })
+            } else {
+                None
+            };
             return Ok((
                 ValidationResult::Valid,
                 utxo_set,
                 tx_ids_cow,
                 undo_log,
-                Some(UtxoDelta {
-                    additions: additions_arc,
-                    deletions,
-                }),
+                delta_out,
             ));
         }
     }

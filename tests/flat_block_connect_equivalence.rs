@@ -7,7 +7,8 @@
 use blvm_consensus::bip_validation::encode_bip34_coinbase_script;
 use blvm_consensus::block::calculate_tx_id;
 use blvm_consensus::block::{
-    BlockValidationContext, connect_block_ibd_flat_with_undo, connect_block_ibd_with_undo,
+    BlockValidationContext, connect_block_ibd_flat, connect_block_ibd_flat_with_undo,
+    connect_block_ibd_with_undo,
 };
 use blvm_consensus::mining::calculate_merkle_root_from_tx_ids;
 use blvm_consensus::segwit::{compute_witness_merkle_root_from_nested, witness_commitment_script};
@@ -111,17 +112,40 @@ fn assert_owned_and_flat_identical(
         false,
         false,
     );
+    let flat_no_undo_res = connect_block_ibd_flat(
+        &flat,
+        utxo_set.clone(),
+        height,
+        context,
+        None,
+        None,
+        None,
+        Some(utxo_set),
+        false,
+        false,
+    );
 
     match (owned_res, flat_res) {
         (
             Ok((o_verdict, _o_set, o_txids, o_delta, o_undo)),
             Ok((f_verdict, _f_set, f_txids, f_delta, f_undo)),
         ) => {
+            let (n_verdict, _n_set, n_txids) = flat_no_undo_res
+                .expect("connect_block_ibd_flat errored where flat_with_undo succeeded");
             assert_eq!(o_verdict, f_verdict, "verdict mismatch at height {height}");
+            assert_eq!(
+                o_verdict, n_verdict,
+                "no-undo verdict mismatch at height {height}"
+            );
             assert_eq!(
                 o_txids.as_ref(),
                 f_txids.as_ref(),
                 "tx_ids mismatch at height {height}"
+            );
+            assert_eq!(
+                o_txids.as_ref(),
+                n_txids.as_ref(),
+                "no-undo tx_ids mismatch at height {height}"
             );
             assert_eq!(
                 o_undo.entries.len(),
@@ -146,10 +170,17 @@ fn assert_owned_and_flat_identical(
             (o_verdict, o_delta)
         }
         (Err(oe), Err(fe)) => {
+            let ne = flat_no_undo_res
+                .expect_err("connect_block_ibd_flat succeeded where flat_with_undo errored");
             assert_eq!(
                 std::mem::discriminant(&oe),
                 std::mem::discriminant(&fe),
                 "error variant mismatch: owned={oe:?} flat={fe:?}"
+            );
+            assert_eq!(
+                std::mem::discriminant(&oe),
+                std::mem::discriminant(&ne),
+                "no-undo error variant mismatch: owned={oe:?} no_undo={ne:?}"
             );
             (ValidationResult::Invalid(format!("{oe}")), None)
         }
@@ -453,4 +484,329 @@ fn flat_and_owned_match_on_invalid_blocks() {
         let (verdict, _) = assert_owned_and_flat_identical(&block, &wits, &utxo_set, height, &ctx);
         assert!(matches!(verdict, ValidationResult::Invalid(_)));
     }
+}
+
+#[test]
+fn flat_no_undo_matches_on_multihop_intrablock_and_double_spends() {
+    let ctx = BlockValidationContext::for_network(Network::Regtest);
+    let mut utxo_set = UtxoSet::default();
+    let seed_op = OutPoint {
+        hash: [0xc1; 32],
+        index: 0,
+    };
+    utxo_set.insert(
+        seed_op,
+        Arc::new(UTXO {
+            value: 100_000,
+            script_pubkey: vec![0x51].into(),
+            height: 1,
+            is_coinbase: false,
+        }),
+    );
+
+    let height = 210;
+    let subsidy = blvm_consensus::economic::get_block_subsidy_for_network(height, Network::Regtest);
+
+    // 1. Multi-hop intra-block spend where tx1:0 stays unspent while tx1:1 -> tx2:0 -> tx3:0.
+    {
+        let tx1 = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: seed_op,
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![
+                TransactionOutput {
+                    value: 20_000,
+                    script_pubkey: vec![0x51],
+                },
+                TransactionOutput {
+                    value: 75_000,
+                    script_pubkey: vec![0x51],
+                },
+            ]
+            .into(),
+            lock_time: 0,
+        };
+        let tx1_id = calculate_tx_id(&tx1);
+        let tx2 = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: tx1_id,
+                    index: 1,
+                },
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 70_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let tx2_id = calculate_tx_id(&tx2);
+        let tx3 = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: tx2_id,
+                    index: 0,
+                },
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 65_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let cb = make_coinbase(height, subsidy + 15_000, vec![]);
+        let wits = vec![
+            vec![Witness::new()],
+            vec![Witness::new()],
+            vec![Witness::new()],
+            vec![Witness::new()],
+        ];
+        let (block, wits) =
+            build_regtest_block([0xc2; 32], vec![cb, tx1, tx2, tx3], wits, 1_700_000_300);
+        let (verdict, _) = assert_owned_and_flat_identical(&block, &wits, &utxo_set, height, &ctx);
+        assert_eq!(verdict, ValidationResult::Valid);
+    }
+
+    // 2. Intra-block double-spend of tx1:0 by tx2 and tx3.
+    {
+        let tx1 = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: seed_op,
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 90_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let tx1_id = calculate_tx_id(&tx1);
+        let tx2 = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: tx1_id,
+                    index: 0,
+                },
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 80_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let tx3 = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: tx1_id,
+                    index: 0,
+                },
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 79_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let cb = make_coinbase(height, subsidy, vec![]);
+        let wits = vec![
+            vec![Witness::new()],
+            vec![Witness::new()],
+            vec![Witness::new()],
+            vec![Witness::new()],
+        ];
+        let (block, wits) =
+            build_regtest_block([0xc3; 32], vec![cb, tx1, tx2, tx3], wits, 1_700_000_301);
+        let (verdict, _) = assert_owned_and_flat_identical(&block, &wits, &utxo_set, height, &ctx);
+        assert!(matches!(verdict, ValidationResult::Invalid(_)));
+    }
+
+    // 3. External double-spend of seed_op by tx1 and tx2.
+    {
+        let tx1 = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: seed_op,
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 90_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let tx2 = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: seed_op,
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 89_000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let cb = make_coinbase(height, subsidy, vec![]);
+        let wits = vec![
+            vec![Witness::new()],
+            vec![Witness::new()],
+            vec![Witness::new()],
+        ];
+        let (block, wits) =
+            build_regtest_block([0xc4; 32], vec![cb, tx1, tx2], wits, 1_700_000_302);
+        let (verdict, _) = assert_owned_and_flat_identical(&block, &wits, &utxo_set, height, &ctx);
+        assert!(matches!(verdict, ValidationResult::Invalid(_)));
+    }
+}
+
+#[test]
+fn flat_no_undo_preserves_bip30_index_updates() {
+    let ctx = BlockValidationContext::for_network(Network::Regtest);
+    let mut utxo_set = UtxoSet::default();
+    let seed_op = OutPoint {
+        hash: [0xc6; 32],
+        index: 0,
+    };
+    utxo_set.insert(
+        seed_op,
+        Arc::new(UTXO {
+            value: 100_000,
+            script_pubkey: vec![0x51].into(),
+            height: 1,
+            is_coinbase: false,
+        }),
+    );
+
+    let tx1 = Transaction {
+        version: 2,
+        inputs: vec![TransactionInput {
+            prevout: seed_op,
+            script_sig: vec![],
+            sequence: 0xffff_ffff,
+        }]
+        .into(),
+        outputs: vec![
+            TransactionOutput {
+                value: 30_000,
+                script_pubkey: vec![0x51],
+            },
+            TransactionOutput {
+                value: 65_000,
+                script_pubkey: vec![0x51],
+            },
+        ]
+        .into(),
+        lock_time: 0,
+    };
+    let tx1_id = calculate_tx_id(&tx1);
+    let tx2 = Transaction {
+        version: 2,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: tx1_id,
+                index: 1,
+            },
+            script_sig: vec![],
+            sequence: 0xffff_ffff,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 60_000,
+            script_pubkey: vec![0x51],
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    let tx2_id = calculate_tx_id(&tx2);
+
+    let height = 220;
+    let subsidy = blvm_consensus::economic::get_block_subsidy_for_network(height, Network::Regtest);
+    let cb = make_coinbase(height, subsidy + 10_000, vec![]);
+    let cb_txid = calculate_tx_id(&cb);
+    let (block, wits) = build_regtest_block(
+        [0xc5; 32],
+        vec![cb, tx1, tx2],
+        vec![
+            vec![Witness::new()],
+            vec![Witness::new()],
+            vec![Witness::new()],
+        ],
+        1_700_000_310,
+    );
+    let wire = serialize_block_with_witnesses(&block, &wits, true);
+    let flat =
+        Arc::new(FlatBlock::parse(Arc::from(wire.into_boxed_slice())).expect("FlatBlock::parse"));
+
+    let mut idx_undo = blvm_consensus::bip_validation::Bip30Index::default();
+    idx_undo.insert(seed_op.hash, 1);
+    let mut idx_no_undo = idx_undo.clone();
+
+    let (v1, _, _, _, _) = connect_block_ibd_flat_with_undo(
+        &flat,
+        utxo_set.clone(),
+        height,
+        &ctx,
+        Some(&mut idx_undo),
+        None,
+        None,
+        Some(&utxo_set),
+        false,
+        false,
+    )
+    .expect("with_undo ok");
+    let (v2, _, _) = connect_block_ibd_flat(
+        &flat,
+        utxo_set.clone(),
+        height,
+        &ctx,
+        Some(&mut idx_no_undo),
+        None,
+        None,
+        Some(&utxo_set),
+        false,
+        false,
+    )
+    .expect("no_undo ok");
+
+    assert_eq!(v1, ValidationResult::Valid);
+    assert_eq!(v2, ValidationResult::Valid);
+    assert_eq!(idx_undo, idx_no_undo, "full Bip30Index must match exactly");
+    assert_eq!(idx_no_undo.get(&cb_txid), Some(&1));
+    assert_eq!(idx_no_undo.get(&tx1_id), Some(&1));
+    assert_eq!(idx_no_undo.get(&tx2_id), Some(&1));
+    assert!(!idx_no_undo.contains_key(&seed_op.hash));
 }

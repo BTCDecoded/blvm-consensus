@@ -343,12 +343,52 @@ pub fn connect_block_ibd_flat_with_undo<'a>(
         precomputed_tx_ids,
         true,
         true,
+        true,
         best_header_chainwork,
         ibd_utxo_lookup,
         assume_valid_pin_connected,
         assume_valid_buried,
     )?;
     Ok((result, new_utxo_set, tx_ids, utxo_delta, undo_log))
+}
+
+/// Zero-copy IBD block validation accepting an [`Arc<FlatBlock>`](blvm_primitives::FlatBlock)
+/// without materializing `BlockUndoLog` or `UtxoDelta`.
+///
+/// Executes the exact same consensus validation rules as [`connect_block_ibd_flat_with_undo`]
+/// while skipping `undo_log_from_overlay`, `UtxoDelta` return, and non-intra-block
+/// `UtxoOverlay::additions` allocations (updating `bip30_index` directly from unspent
+/// output counts when active). Intended for historical IBD heights below the reorg undo horizon.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_block_ibd_flat<'a>(
+    flat_block: &std::sync::Arc<blvm_primitives::FlatBlock>,
+    utxo_set: UtxoSet,
+    height: Natural,
+    context: &BlockValidationContext,
+    bip30_index: Option<&mut crate::bip_validation::Bip30Index>,
+    precomputed_tx_ids: Option<&'a [Hash]>,
+    best_header_chainwork: Option<crate::pow::U256>,
+    ibd_utxo_lookup: Option<&dyn crate::utxo_overlay::UtxoLookup>,
+    assume_valid_pin_connected: bool,
+    assume_valid_buried: bool,
+) -> Result<(ValidationResult, UtxoSet, std::borrow::Cow<'a, [Hash]>)> {
+    let (result, new_utxo_set, tx_ids, _undo_log, _utxo_delta) = connect::connect_block_inner_ref(
+        blvm_primitives::BlockRef::from_flat(flat_block.as_ref()),
+        connect::ConnectBlockArcSource::Flat(std::sync::Arc::clone(flat_block)),
+        utxo_set,
+        height,
+        context,
+        bip30_index,
+        precomputed_tx_ids,
+        true,
+        false,
+        false,
+        best_header_chainwork,
+        ibd_utxo_lookup,
+        assume_valid_pin_connected,
+        assume_valid_buried,
+    )?;
+    Ok((result, new_utxo_set, tx_ids))
 }
 
 /// Helper to construct a `TimeContext` from recent headers and network time.

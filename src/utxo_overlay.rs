@@ -591,40 +591,130 @@ pub(crate) fn apply_transaction_to_overlay_ref<B: UtxoLookup + ?Sized>(
     undo_entries
 }
 
-/// Zero-copy [`build_block_output_utxo_cache`] operating on [`blvm_primitives::BlockRef`].
-pub(crate) fn build_block_output_utxo_cache_ref(
-    block: blvm_primitives::BlockRef<'_>,
-    tx_ids: &[crate::types::Hash],
-    height: crate::types::Natural,
-) -> FxHashMap<OutPoint, std::sync::Arc<UTXO>> {
-    let cap: usize = block.txs().map(|tx| tx.output_count()).sum();
-    let mut cache = FxHashMap::with_capacity_and_hasher(cap.max(1), Default::default());
-    for (ti, tx) in block.txs().enumerate() {
-        if ti >= tx_ids.len() {
-            break;
+/// Filter identifying outputs created within a block that are spent by another
+/// transaction in the same block.
+///
+/// Used on the IBD no-undo / no-delta fast path (`connect_block_ibd_flat`) so
+/// `UtxoOverlay::additions` only materializes the small subset of outputs that
+/// intra-block spends can actually look up, while every input is still marked
+/// spent for double-spend detection and `Bip30Index` is updated directly from
+/// the skipped output counts.
+#[cfg(feature = "production")]
+pub(crate) struct IntraBlockSpendFilter {
+    txids: FxHashSet<crate::types::Hash>,
+    outpoints: FxHashSet<OutPoint>,
+}
+
+#[cfg(feature = "production")]
+impl IntraBlockSpendFilter {
+    pub(crate) fn from_block(
+        block: blvm_primitives::BlockRef<'_>,
+        tx_ids: &[crate::types::Hash],
+    ) -> Self {
+        let mut block_txids = FxHashSet::with_capacity_and_hasher(tx_ids.len(), Default::default());
+        block_txids.extend(tx_ids.iter().copied());
+
+        let mut txids = FxHashSet::default();
+        let mut outpoints = FxHashSet::default();
+        for tx in block.txs() {
+            if tx.is_coinbase() {
+                continue;
+            }
+            for input in tx.inputs() {
+                let prevout = input.prevout();
+                if block_txids.contains(&prevout.hash) {
+                    txids.insert(prevout.hash);
+                    outpoints.insert(prevout);
+                }
+            }
         }
-        let tx_id = tx_ids[ti];
-        let is_cb = tx.is_coinbase();
-        for (oi, output) in tx.outputs().enumerate() {
-            let op = OutPoint {
+        Self { txids, outpoints }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.outpoints.len()
+    }
+
+    #[inline]
+    pub(crate) fn needs_tx(&self, tx_id: &crate::types::Hash) -> bool {
+        !self.txids.is_empty() && self.txids.contains(tx_id)
+    }
+
+    #[inline]
+    pub(crate) fn needs_outpoint(&self, outpoint: &OutPoint) -> bool {
+        self.outpoints.contains(outpoint)
+    }
+}
+
+/// Zero-copy overlay apply operating on [`blvm_primitives::TxRef`] with optional
+/// intra-block output filtering (skips `Arc<UTXO>` + script allocation for outputs
+/// that are neither spent within the block nor needed for undo/delta/BIP30).
+#[cfg(feature = "production")]
+#[inline]
+pub(crate) fn apply_transaction_to_overlay_filtered_ref<B: UtxoLookup + ?Sized>(
+    overlay: &mut UtxoOverlay<'_, B>,
+    tx: blvm_primitives::TxRef<'_>,
+    tx_id: crate::types::Hash,
+    height: crate::types::Natural,
+    output_cache: Option<&FxHashMap<OutPoint, std::sync::Arc<UTXO>>>,
+    intra_filter: Option<&IntraBlockSpendFilter>,
+) {
+    let is_cb = tx.is_coinbase();
+    if !is_cb {
+        for input in tx.inputs() {
+            overlay.mark_spent(&input.prevout());
+        }
+    }
+    if let Some(filter) = intra_filter {
+        if !filter.needs_tx(&tx_id) {
+            return;
+        }
+        for (i, output) in tx.outputs().enumerate() {
+            let outpoint = OutPoint {
                 hash: tx_id,
-                index: oi as u32,
+                index: i as u32,
             };
-            cache.insert(
-                op,
-                std::sync::Arc::new(UTXO {
+            if !filter.needs_outpoint(&outpoint) {
+                continue;
+            }
+            overlay.insert(
+                outpoint,
+                UTXO {
                     value: output.value(),
                     script_pubkey: output.script_pubkey().into(),
                     height,
                     is_coinbase: is_cb,
-                }),
+                },
             );
         }
+        return;
     }
-    cache
+    for (i, output) in tx.outputs().enumerate() {
+        let outpoint = OutPoint {
+            hash: tx_id,
+            index: i as u32,
+        };
+        if let Some(cache) = output_cache {
+            if let Some(arc) = cache.get(&outpoint) {
+                overlay.insert_arc(outpoint, std::sync::Arc::clone(arc));
+                continue;
+            }
+        }
+        overlay.insert(
+            outpoint,
+            UTXO {
+                value: output.value(),
+                script_pubkey: output.script_pubkey().into(),
+                height,
+                is_coinbase: is_cb,
+            },
+        );
+    }
 }
 
 /// Zero-copy [`apply_transaction_to_overlay_no_undo_cached`] operating on [`blvm_primitives::TxRef`].
+#[cfg(not(feature = "production"))]
 #[inline]
 pub(crate) fn apply_transaction_to_overlay_no_undo_cached_ref<B: UtxoLookup + ?Sized>(
     overlay: &mut UtxoOverlay<'_, B>,
