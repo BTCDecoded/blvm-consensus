@@ -359,7 +359,6 @@ pub fn connect_block_ibd_flat_with_undo<'a>(
 /// while skipping `undo_log_from_overlay`, `UtxoDelta` return, and non-intra-block
 /// `UtxoOverlay::additions` allocations (updating `bip30_index` directly from unspent
 /// output counts when active). Intended for historical IBD heights below the reorg undo horizon.
-#[cfg_attr(feature = "spec-lock", spec_locked("5.3", "ConnectBlock"))]
 #[allow(clippy::too_many_arguments)]
 pub fn connect_block_ibd_flat<'a>(
     flat_block: &std::sync::Arc<blvm_primitives::FlatBlock>,
