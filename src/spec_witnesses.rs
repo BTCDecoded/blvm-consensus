@@ -2424,3 +2424,172 @@ pub(crate) fn _verify_f_checkshrincs_element_limit_uniform(
 pub(crate) fn _verify_f_checkshrincs_explicit_zero_hash_type_rejected(hash_type: u64) -> bool {
     hash_type != 0 && (hash_type <= 3 || (hash_type >= 129 && hash_type <= 131))
 }
+
+// ─── §11.6.5 Hashstone P-521 Tapscript Keys ───────────────────────────────────
+
+/// Witness for **F_P521Packed66PubkeySize** (PROTOCOL.md §11.6.5).
+///
+/// A Hashstone packed66 public key is exactly 66 bytes.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.5", "F_P521Packed66PubkeySize")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 66))]
+pub(crate) fn _verify_f_p521_packed66_pubkey_size() -> u64 {
+    66
+}
+
+/// Witness for **F_P521SignatureSizeWithoutHashType** (PROTOCOL.md §11.6.5).
+///
+/// A packed66 Schnorr signature without an appended hash-type byte is exactly 132 bytes.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.5", "F_P521SignatureSizeWithoutHashType")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 132))]
+pub(crate) fn _verify_f_p521_signature_size_without_hash_type() -> u64 {
+    132
+}
+
+/// Witness for **F_P521KeyVersion** (PROTOCOL.md §11.6.5).
+///
+/// Hashstone packed66 Schnorr signatures commit to BIP 342 `key_version` `0x04`.
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.5", "F_P521KeyVersion"))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 4))]
+pub(crate) fn _verify_f_p521_key_version() -> u64 {
+    4
+}
+
+/// Witness for **F_P521ValidationWeightCost** (PROTOCOL.md §11.6.5).
+///
+/// A non-empty signature against a 66-byte Hashstone key costs 201 validation weight units.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.5", "F_P521ValidationWeightCost")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(pubkey_len == 66))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(sig_empty == 0))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 201))]
+pub(crate) fn _verify_f_p521_validation_weight_cost(pubkey_len: u64, sig_empty: u64) -> u64 {
+    if pubkey_len == 66 && sig_empty == 0 {
+        201
+    } else {
+        50
+    }
+}
+
+/// Witness for **F_P521ExplicitZeroHashTypeRejected** (PROTOCOL.md §11.6.5).
+///
+/// An explicit trailing hash type byte `0x00` on a 133-byte Hashstone signature is rejected.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.5", "F_P521ExplicitZeroHashTypeRejected")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(hash_type == 0))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == false))]
+#[allow(clippy::manual_range_contains)]
+pub(crate) fn _verify_f_p521_explicit_zero_hash_type_rejected(hash_type: u64) -> bool {
+    hash_type != 0 && (hash_type <= 3 || (hash_type >= 129 && hash_type <= 131))
+}
+
+// ─── §11.6.6 PANIC and CHECKSIGMUX Leaf 0xc2 ──────────────────────────────────
+
+/// Witness for **F_CsmuxLeafVersion** (PROTOCOL.md §11.6.6).
+///
+/// CHECKSIGMUX leaf version `0xc2` is decimal 194.
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.6", "F_CsmuxLeafVersion"))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 194))]
+pub(crate) fn _verify_f_csmux_leaf_version() -> u64 {
+    194
+}
+
+/// Witness for **F_CsmuxSchnorrFlag** (PROTOCOL.md §11.6.6).
+///
+/// CHECKSIGMUX flag `0x02` is BIP340 Schnorr.
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.6", "F_CsmuxSchnorrFlag"))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 2))]
+pub(crate) fn _verify_f_csmux_schnorr_flag() -> u64 {
+    2
+}
+
+/// Witness for **F_CsmuxBip340SignatureSize** (PROTOCOL.md §11.6.6).
+///
+/// A CHECKSIGMUX BIP340 signature is exactly 65 bytes.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.6", "F_CsmuxBip340SignatureSize")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 65))]
+pub(crate) fn _verify_f_csmux_bip340_signature_size() -> u64 {
+    65
+}
+
+/// Witness for **F_CsmuxSchnorrCost** (PROTOCOL.md §11.6.6).
+///
+/// A defined flag `0x02` verification costs 50 validation-weight units.
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.6", "F_CsmuxSchnorrCost"))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 50))]
+pub(crate) fn _verify_f_csmux_schnorr_cost() -> u64 {
+    50
+}
+
+/// Witness for **F_PanicShrincsFlag** (PROTOCOL.md §11.6.6).
+///
+/// PANIC CHECKSIGMUX flag `0x03` is SHRINCS.
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.6", "F_PanicShrincsFlag"))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 3))]
+pub(crate) fn _verify_f_panic_shrincs_flag() -> u64 {
+    3
+}
+
+/// Witness for **F_PanicShrincsStatefulCost** (PROTOCOL.md §11.6.6).
+///
+/// A defined flag `0x03` verification whose `signature_data` does not start with
+/// indicator 255 costs 75 validation-weight units.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.6", "F_PanicShrincsStatefulCost")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(indicator != 255))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 75))]
+pub(crate) fn _verify_f_panic_shrincs_stateful_cost(indicator: u64) -> u64 {
+    if indicator == 255 { 750 } else { 75 }
+}
+
+/// Witness for **F_PanicShrincsStatelessCost** (PROTOCOL.md §11.6.6).
+///
+/// A defined flag `0x03` verification whose `signature_data` starts with
+/// indicator 255 costs 750 validation-weight units.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.6", "F_PanicShrincsStatelessCost")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(indicator == 255))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 750))]
+pub(crate) fn _verify_f_panic_shrincs_stateless_cost(indicator: u64) -> u64 {
+    if indicator == 255 { 750 } else { 75 }
+}
+
+/// Witness for **F_CsmuxElementLimit** (PROTOCOL.md §11.6.6).
+///
+/// When CHECKSIGMUX leaf `0xc2` is executed, the uniform maximum script element
+/// size is 6,000 bytes.
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.6", "F_CsmuxElementLimit"))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == 6000))]
+pub(crate) fn _verify_f_csmux_element_limit() -> u64 {
+    6000
+}
+
+/// Witness for **F_CsmuxDefaultSighashRejected** (PROTOCOL.md §11.6.6).
+///
+/// A CHECKSIGMUX signature whose trailing `hash_type` byte is `0x00` is rejected.
+#[cfg_attr(
+    feature = "spec-lock",
+    spec_locked("11.6.6", "F_CsmuxDefaultSighashRejected")
+)]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::requires(hash_type == 0))]
+#[cfg_attr(feature = "spec-lock", blvm_spec_lock::ensures(result == false))]
+#[allow(clippy::manual_range_contains)]
+pub(crate) fn _verify_f_csmux_default_sighash_rejected(hash_type: u64) -> bool {
+    hash_type != 0 && (hash_type <= 3 || (hash_type >= 129 && hash_type <= 131))
+}

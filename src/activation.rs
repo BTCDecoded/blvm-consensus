@@ -34,6 +34,22 @@ pub trait IsForkActive {
     fn is_p2mr_delving_active(&self, _height: u64) -> bool {
         false
     }
+
+    /// Returns true if Hashstone (Hashcover + P-521 tapscript `CHECKSIG*`) is active at `height`.
+    ///
+    /// Default returns `false` (disabled unless explicitly configured).
+    #[inline]
+    fn is_hashstone_active(&self, _height: u64) -> bool {
+        false
+    }
+
+    /// Returns true if PANIC (BIP360 + CHECKSIGMUX `0xc2` + SHRINCS flag `0x03`) is active at `height`.
+    ///
+    /// Default returns `false` (disabled unless explicitly configured).
+    #[inline]
+    fn is_panic_active(&self, _height: u64) -> bool {
+        false
+    }
 }
 
 /// Precomputed activation heights for all built-in forks.
@@ -62,6 +78,10 @@ pub struct ForkActivationTable {
     /// Delving Bitcoin P2MR (`0xc2`/`0xc4`/Tripwire) activation height (`u64::MAX` = disabled).
     #[cfg(feature = "p2mr-delving")]
     pub p2mr_delving: u64,
+    /// Hashstone (Hashcover + P-521 tapscript) activation height (`u64::MAX` = disabled).
+    pub hashstone: u64,
+    /// PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height (`u64::MAX` = disabled).
+    pub panic: u64,
 }
 
 impl IsForkActive for ForkActivationTable {
@@ -87,13 +107,23 @@ impl IsForkActive for ForkActivationTable {
 
     #[inline]
     fn is_hashcover_active(&self, height: u64) -> bool {
-        self.hashcover != u64::MAX && height >= self.hashcover
+        (self.hashcover != u64::MAX && height >= self.hashcover) || self.is_hashstone_active(height)
     }
 
     #[cfg(feature = "p2mr-delving")]
     #[inline]
     fn is_p2mr_delving_active(&self, height: u64) -> bool {
         self.p2mr_delving != u64::MAX && height >= self.p2mr_delving
+    }
+
+    #[inline]
+    fn is_hashstone_active(&self, height: u64) -> bool {
+        self.hashstone != u64::MAX && height >= self.hashstone
+    }
+
+    #[inline]
+    fn is_panic_active(&self, height: u64) -> bool {
+        self.panic != u64::MAX && height >= self.panic
     }
 }
 
@@ -216,6 +246,8 @@ impl ForkActivationTable {
             hashcover,
             #[cfg(feature = "p2mr-delving")]
             p2mr_delving: u64::MAX,
+            hashstone: u64::MAX,
+            panic: u64::MAX,
         }
     }
 
@@ -235,6 +267,42 @@ impl ForkActivationTable {
         self.p2mr_delving = height.unwrap_or(u64::MAX);
         self
     }
+
+    /// Override the Hashstone (Hashcover + P-521 tapscript) activation height.
+    /// `None` keeps Hashstone disabled (`u64::MAX`). Hashstone also enables Hashcover rules.
+    #[inline]
+    pub fn with_hashstone_activation(mut self, height: Option<u64>) -> Self {
+        self.hashstone = height.unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Override the PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height.
+    /// `None` keeps PANIC disabled (`u64::MAX`). PANIC enables P2MR and CHECKSIGMUX.
+    /// It does not enable `OP_CHECKSHRINCS*`.
+    #[inline]
+    pub fn with_panic_activation(mut self, height: Option<u64>) -> Self {
+        self.panic = height.unwrap_or(u64::MAX);
+        self
+    }
+}
+
+/// Default Hashstone activation height for `network`.
+///
+/// Hashstone stays disabled on every network until an operator sets a height.
+/// The bip-p521-tapscript draft activates P-521 at genesis on regtest; BLVM keeps
+/// the same fail-closed default as the node Hashcover path.
+#[inline]
+pub fn default_hashstone_activation(_network: Network) -> Option<u64> {
+    None
+}
+
+/// Default PANIC activation height for `network`.
+///
+/// PANIC stays disabled on every network, including default regtest, until an
+/// operator sets a height. Do not follow the S9 draft's "regtest always active" line.
+#[inline]
+pub fn default_panic_activation(_network: Network) -> Option<u64> {
+    None
 }
 
 /// Default Hashcover (BIP360 P2MR + `OP_CHECKSHRINCS*`) activation height for `network`.

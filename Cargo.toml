@@ -35,6 +35,8 @@ blvm-secp256k1 = { version = "0.1", optional = true }
 # Note: sha2-asm doesn't support Windows, so we use target-specific dependencies below
 # sha2 is defined in target-specific sections only
 digest = "0.10"  # Digest trait for Ripemd160::digest, Sha1::digest
+# Hashstone P-521 Schnorr (bip-p521-schnorr): SHAKE256 framed transcripts.
+sha3 = "=0.10.8"
 ripemd = "=0.1.3"
 sha1 = "=0.10.6"
 # Consensus-critical: Exact version pinning for reproducibility
@@ -126,6 +128,10 @@ p2mr-delving = []
 # `waystone` / `waystone-bare-k1-experiment`: reserved placeholders; no rules until S5 code lands.
 waystone = []
 waystone-bare-k1-experiment = []
+# `hashstone`: CI flag for Hashcover + P-521 tapscript CHECKSIG (always compiled, runtime-gated).
+hashstone = []
+# `panic`: CI flag for CHECKSIGMUX leaf 0xc2 + SHRINCS flag 0x03 (always compiled, runtime-gated).
+panic = []
 
 # Benchmarking utilities
 # Enables cache clearing and state reset functions for reproducible benchmarks

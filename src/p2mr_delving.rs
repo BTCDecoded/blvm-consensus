@@ -136,7 +136,7 @@ pub fn tripwire_marker_outpoint() -> OutPoint {
 pub fn tripwire_marker_utxo(height: u64) -> UTXO {
     UTXO {
         value: 0,
-        script_pubkey: vec![0x00].into(), // OP_FALSE
+        script_pubkey: vec![crate::opcodes::OP_FALSE].into(),
         height,
         is_coinbase: false,
     }
@@ -171,7 +171,7 @@ pub fn parse_p2mr_sig<'a>(
             let key_version = if hybrid {
                 P2MR_ECC_KEY_VERSION_HYBRID_SECP256K1
             } else {
-                0x00
+                crate::taproot::TAPROOT_KEY_VERSION_SCHNORR
             };
             let base_size = (if hybrid {
                 SECP256K1_SCHNORR_SIGNATURE_SIZE
@@ -183,12 +183,12 @@ pub fn parse_p2mr_sig<'a>(
             }
             let (raw_sig, sighash_byte) = if sig.len() == base_size + 1 {
                 let ht = sig[base_size];
-                if ht == 0x00 {
+                if ht == crate::taproot::SIGHASH_DEFAULT {
                     return None;
                 }
                 (&sig[..base_size], ht)
             } else {
-                (sig, 0x00)
+                (sig, crate::taproot::SIGHASH_DEFAULT)
             };
             let secp_len = if hybrid {
                 SECP256K1_SCHNORR_SIGNATURE_SIZE
@@ -227,7 +227,7 @@ pub fn parse_p2mr_sig<'a>(
                 return None;
             }
             let sighash_byte = sig[sig.len() - 1];
-            if sighash_byte == 0x00 {
+            if sighash_byte == crate::taproot::SIGHASH_DEFAULT {
                 return None;
             }
             let raw_sig = &sig[..sig.len() - 1];

@@ -1,15 +1,23 @@
 //! Verification of Schnorr signatures over the NIST curve P-521 (`secp521r1`).
 //!
-//! Matches `shrincsnet/bitcoin-dev` (`52785a92f5cb`, `src/crypto/p521.cpp` and `doc/p2mr-pqc.md`):
-//! - Field prime `p = 2^521 - 1` (Mersenne prime), curve `y^2 = x^3 - 3x + b`, prime order `n`, cofactor 1.
+//! Two schemes share this curve arithmetic. They do not verify each other's signatures.
+//!
+//! Delving / SHRINCSnet (`shrincsnet/bitcoin-dev` `52785a92f5cb`):
 //! - Public keys are 66-byte big-endian X coordinates of points with even Y coordinate.
 //! - Signatures are 132 bytes: 66-byte big-endian `r` followed by 66-byte big-endian `s`.
 //! - Challenge: `e = int(SHA512(SHA512(tag) || SHA512(tag) || r || P || m))` with tag
 //!   `"P521Schnorr/challenge"`. Since `n > 2^512`, `e < n` without reduction.
 //! - Verification checks `R = s*G - e*P` is not infinity, has even Y, and `x(R) == r`.
 //!
+//! Hashstone tapscript (`rbitcoin-org/bips` `p521-tapscript` `e763b36e`, `bip-p521-schnorr`):
+//! - packed66 keys and nonce points, y parity in bit 7 of byte 0.
+//! - Challenge is libp521/v4 SHAKE256 over a framed transcript, tag `schnorr/challenge`.
+//! - Verification checks `s*G == R + e*P`.
+//!
 //! Verification only (public data only; not constant-time).
 
+#[cfg(feature = "spec-lock")]
+use blvm_spec_lock::spec_locked;
 use sha2::{Digest, Sha512};
 
 /// Size of a P-521 field element, coordinate, or scalar: `ceil(521 / 8)`.
@@ -18,6 +26,29 @@ pub const ELEMENT_SIZE: usize = 66;
 pub const PUBKEY_SIZE: usize = ELEMENT_SIZE;
 /// Size of a P-521 Schnorr signature (`r || s`).
 pub const SIGNATURE_SIZE: usize = 2 * ELEMENT_SIZE;
+/// BIP342 `key_version` for Hashstone packed66 Schnorr.
+pub const TAPSCRIPT_KEY_VERSION: u8 = 0x04;
+
+/// Orange Paper §11.6.5 `P521Packed66PubkeySize`.
+#[inline]
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.5", "P521Packed66PubkeySize"))]
+pub const fn packed66_pubkey_size() -> usize {
+    PUBKEY_SIZE
+}
+
+/// Orange Paper §11.6.5 `P521SignatureSize`.
+#[inline]
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.5", "P521SignatureSize"))]
+pub const fn packed66_signature_size() -> usize {
+    SIGNATURE_SIZE
+}
+
+/// Orange Paper §11.6.5 `P521KeyVersion`.
+#[inline]
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.5", "P521KeyVersion"))]
+pub const fn tapscript_key_version() -> u8 {
+    TAPSCRIPT_KEY_VERSION
+}
 
 const BITS: usize = 521;
 const LIMBS: usize = 9;
@@ -589,4 +620,151 @@ pub fn verify_schnorr(message: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
         return false;
     }
     fe_to_bytes(r_pt.x).as_slice() == r_bytes
+}
+
+fn bytes_lt(a: &[u8; ELEMENT_SIZE], b: &[u8; ELEMENT_SIZE]) -> bool {
+    a.as_slice() < b.as_slice()
+}
+
+fn sub_be(a: &[u8; ELEMENT_SIZE], b: &[u8; ELEMENT_SIZE]) -> [u8; ELEMENT_SIZE] {
+    let mut out = [0u8; ELEMENT_SIZE];
+    let mut borrow = 0i16;
+    for i in (0..ELEMENT_SIZE).rev() {
+        let diff = a[i] as i16 - b[i] as i16 - borrow;
+        if diff < 0 {
+            out[i] = (diff + 256) as u8;
+            borrow = 1;
+        } else {
+            out[i] = diff as u8;
+            borrow = 0;
+        }
+    }
+    out
+}
+
+fn reduce_mod_n(mut x: [u8; ELEMENT_SIZE]) -> [u8; ELEMENT_SIZE] {
+    while !bytes_lt(&x, &CURVE_N) {
+        x = sub_be(&x, &CURVE_N);
+    }
+    x
+}
+
+fn frame(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u64).to_be_bytes());
+    out.extend_from_slice(data);
+}
+
+fn shake256_expand(tag: &[u8], parts: &[&[u8]]) -> [u8; ELEMENT_SIZE] {
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+    let mut transcript = Vec::with_capacity(128 + parts.iter().map(|p| p.len() + 8).sum::<usize>());
+    frame(&mut transcript, b"libp521/v4");
+    frame(&mut transcript, b"SHAKE256");
+    frame(&mut transcript, tag);
+    transcript.extend_from_slice(&(ELEMENT_SIZE as u64).to_be_bytes());
+    for part in parts {
+        frame(&mut transcript, part);
+    }
+    let mut hasher = sha3::Shake256::default();
+    hasher.update(&transcript);
+    let mut reader = hasher.finalize_xof();
+    let mut out = [0u8; ELEMENT_SIZE];
+    reader.read(&mut out);
+    out
+}
+
+fn hash_to_scalar(tag: &[u8], parts: &[&[u8]]) -> [u8; ELEMENT_SIZE] {
+    reduce_mod_n(shake256_expand(tag, parts))
+}
+
+fn lift_x_with_parity(x_bytes: &[u8; ELEMENT_SIZE], odd: bool) -> Option<Affine> {
+    let x = fe_from_bytes(x_bytes)?;
+    let b = fe_from_bytes(&CURVE_B).expect("valid CURVE_B");
+    let three = add(FE_ONE, add(FE_ONE, FE_ONE));
+    let rhs = add(mul(sub(sqr(x), three), x), b);
+    let mut y = sqrt(rhs)?;
+    if is_odd(y) != odd {
+        y = negate(y);
+    }
+    if is_odd(y) != odd {
+        return None;
+    }
+    Some(Affine { x, y })
+}
+
+/// Decode a bip-p521-schnorr packed66 point. `x = 0` is a valid curve point.
+pub fn decode_packed66(enc: &[u8]) -> bool {
+    decode_packed66_point(enc).is_some()
+}
+
+fn decode_packed66_point(enc: &[u8]) -> Option<Affine> {
+    if enc.len() != ELEMENT_SIZE || enc[0] & 0x7e != 0 {
+        return None;
+    }
+    let mut x_bytes = [0u8; ELEMENT_SIZE];
+    x_bytes.copy_from_slice(enc);
+    let odd = x_bytes[0] & 0x80 != 0;
+    x_bytes[0] &= 0x01;
+    lift_x_with_parity(&x_bytes, odd)
+}
+
+fn encode_packed66(p: Affine) -> [u8; ELEMENT_SIZE] {
+    let mut out = fe_to_bytes(p.x);
+    if is_odd(p.y) {
+        out[0] |= 0x80;
+    }
+    out
+}
+
+fn mul_affine(p: Affine, k: &[u8; ELEMENT_SIZE]) -> Option<Affine> {
+    let mut acc = JAC_INF;
+    for i in (0..BITS).rev() {
+        acc = double(acc);
+        if get_bit(k, i) {
+            acc = add_affine(acc, p);
+        }
+    }
+    to_affine(acc)
+}
+
+fn generator() -> Affine {
+    Affine {
+        x: fe_from_bytes(&CURVE_GX).expect("valid GX"),
+        y: fe_from_bytes(&CURVE_GY).expect("valid GY"),
+    }
+}
+
+/// Verify a Hashstone / bip-p521-schnorr packed66 signature over `message`.
+///
+/// `pubkey` is 66 bytes, `sig` is 132 bytes (`R_packed66 || s`). Messages of any
+/// length are accepted. This is not the Delving x-only SHA-512 scheme.
+#[cfg_attr(feature = "spec-lock", spec_locked("11.6.5", "P521Verify"))]
+pub fn verify_packed66_schnorr(message: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
+    if pubkey.len() != PUBKEY_SIZE || sig.len() != SIGNATURE_SIZE {
+        return false;
+    }
+    let Some(p_pt) = decode_packed66_point(pubkey) else {
+        return false;
+    };
+    let r_bytes = &sig[..ELEMENT_SIZE];
+    let Some(r_pt) = decode_packed66_point(r_bytes) else {
+        return false;
+    };
+    let s_bytes: [u8; ELEMENT_SIZE] = sig[ELEMENT_SIZE..].try_into().expect("132-byte sig");
+    if !bytes_lt(&s_bytes, &CURVE_N) {
+        return false;
+    }
+    let e = hash_to_scalar(b"schnorr/challenge", &[r_bytes, pubkey, message]);
+    let Some(sg) = mul_affine(generator(), &s_bytes) else {
+        return false;
+    };
+    let ep = match mul_affine(p_pt, &e) {
+        Some(pt) => pt,
+        None => {
+            return encode_packed66(sg).as_slice() == r_bytes;
+        }
+    };
+    let Some(sum) = to_affine(add_affine(from_affine(r_pt), ep)) else {
+        return false;
+    };
+    encode_packed66(sg) == encode_packed66(sum)
 }

@@ -12,6 +12,38 @@ use blvm_spec_lock::spec_locked;
 /// BIP 341 default tapscript leaf version.
 pub const TAPROOT_LEAF_VERSION_TAPSCRIPT: u8 = 0xc0;
 
+/// Control-block header mask that yields the leaf version.
+pub const TAPROOT_LEAF_MASK: u8 = 0xfe;
+/// Control-block header parity bit.
+pub const TAPROOT_CONTROL_PARITY: u8 = 0x01;
+
+/// BIP341/342 sighash types. `SIGHASH_DEFAULT` is Taproot-only.
+pub const SIGHASH_DEFAULT: u8 = 0x00;
+pub const SIGHASH_ALL: u8 = 0x01;
+pub const SIGHASH_NONE: u8 = 0x02;
+pub const SIGHASH_SINGLE: u8 = 0x03;
+pub const SIGHASH_ANYONECANPAY: u8 = 0x80;
+
+/// BIP342 Schnorr `key_version`.
+pub const TAPROOT_KEY_VERSION_SCHNORR: u8 = 0x00;
+
+/// BIP341 spend type: key path, no annex.
+pub const TAPROOT_SPEND_TYPE_KEY: u8 = 0x00;
+/// BIP341 spend type: key path with annex.
+pub const TAPROOT_SPEND_TYPE_KEY_ANNEX: u8 = 0x01;
+/// BIP341 spend type: script path, no annex.
+pub const TAPROOT_SPEND_TYPE_SCRIPT: u8 = 0x02;
+/// BIP341 spend type: script path with annex.
+pub const TAPROOT_SPEND_TYPE_SCRIPT_ANNEX: u8 = 0x03;
+
+/// True for a BIP341/342 hash type, including `SIGHASH_DEFAULT`.
+#[inline]
+pub fn is_valid_taproot_sighash(sighash_type: u8) -> bool {
+    sighash_type <= SIGHASH_SINGLE
+        || (SIGHASH_ANYONECANPAY | SIGHASH_ALL..=SIGHASH_ANYONECANPAY | SIGHASH_SINGLE)
+            .contains(&sighash_type)
+}
+
 /// Leaf-version byte plus the 32-byte internal key.
 pub const TAPROOT_CONTROL_BASE_SIZE: usize = 33;
 /// One merkle node in a control block.
@@ -107,7 +139,7 @@ pub fn compute_taproot_tweak(internal_pubkey: &[u8; 32], merkle_root: &Hash) -> 
 /// Validate Taproot key aggregation, including the parity commitment from the control block.
 ///
 /// Per BIP341: verifies that `output_key.x == tweaked_internal_key.x` AND that
-/// `tweaked_internal_key.y_parity == expected_parity` (from `control_block[0] & 0x01`).
+/// `tweaked_internal_key.y_parity == expected_parity` (from `control_block[0] & TAPROOT_CONTROL_PARITY`).
 #[cfg_attr(
     feature = "spec-lock",
     spec_locked("11.2.2", "ValidateTaprootKeyAggregation")
@@ -274,11 +306,11 @@ pub fn parse_p2mr_script_path_witness(
     }
 
     // BIP 360: low bit of control_block[0] is reserved and MUST be 1.
-    if (control_block[0] & 0x01) != 1 {
+    if (control_block[0] & TAPROOT_CONTROL_PARITY) != TAPROOT_CONTROL_PARITY {
         return Ok(None);
     }
 
-    let leaf_version = control_block[0] & 0xfe;
+    let leaf_version = control_block[0] & TAPROOT_LEAF_MASK;
     let proof_bytes = &control_block[P2MR_CONTROL_BASE_SIZE..];
     let proof_count = proof_bytes.len() / TAPROOT_CONTROL_NODE_SIZE;
     let mut merkle_proof = Vec::with_capacity(proof_count);
@@ -340,10 +372,10 @@ pub fn parse_taproot_script_path_witness(
         return Ok(None);
     }
 
-    // BIP341: leaf_version = control_block[0] & 0xfe (strip parity bit).
-    // parity = control_block[0] & 0x01 (which y-coordinate the tweaked key uses).
-    let leaf_version = control_block[0] & 0xfe;
-    let parity = control_block[0] & 0x01;
+    // BIP341: leaf_version = control_block[0] & TAPROOT_LEAF_MASK (strip parity bit).
+    // parity = control_block[0] & TAPROOT_CONTROL_PARITY (which y-coordinate the tweaked key uses).
+    let leaf_version = control_block[0] & TAPROOT_LEAF_MASK;
+    let parity = control_block[0] & TAPROOT_CONTROL_PARITY;
     let mut internal_pubkey = [0u8; 32];
     internal_pubkey.copy_from_slice(&control_block[1..33]);
     let merkle_proof: Vec<Hash> = control_block[33..]
@@ -416,8 +448,8 @@ pub(crate) fn verify_taproot_script_path_borrowed(
         return Ok(None);
     }
 
-    let leaf_version = control_block[0] & 0xfe;
-    let parity = control_block[0] & 0x01;
+    let leaf_version = control_block[0] & TAPROOT_LEAF_MASK;
+    let parity = control_block[0] & TAPROOT_CONTROL_PARITY;
     let mut internal_pubkey = [0u8; 32];
     internal_pubkey.copy_from_slice(&control_block[1..33]);
 
@@ -801,15 +833,15 @@ fn append_bip341_sigmsg(
 ) -> Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
 
-    let input_type = sighash_type & 0x80;
-    let output_type = if sighash_type == 0x00 {
-        0x01
+    let input_type = sighash_type & SIGHASH_ANYONECANPAY;
+    let output_type = if sighash_type == SIGHASH_DEFAULT {
+        SIGHASH_ALL
     } else {
-        sighash_type & 0x03
+        sighash_type & SIGHASH_SINGLE
     };
 
     let hashes: Option<std::borrow::Cow<'_, Bip341PrecomputedHashes>> =
-        if input_type != 0x80 || output_type == 0x01 {
+        if input_type != SIGHASH_ANYONECANPAY || output_type == SIGHASH_ALL {
             if let Some(cell) = bip341_hashes_cache {
                 Some(std::borrow::Cow::Borrowed(cell.get_or_init(|| {
                     bip341_precompute(tx, prevout_values, prevout_script_pubkeys)
@@ -835,21 +867,21 @@ fn append_bip341_sigmsg(
     // nLockTime
     sigmsg.extend_from_slice(&(tx.lock_time as u32).to_le_bytes());
 
-    if input_type != 0x80 {
+    if input_type != SIGHASH_ANYONECANPAY {
         let hashes = hashes.as_ref().expect("precomputed when not ANYONECANPAY");
         sigmsg.extend_from_slice(&hashes.sha_prevouts);
         sigmsg.extend_from_slice(&hashes.sha_amounts);
         sigmsg.extend_from_slice(&hashes.sha_scriptpubkeys);
         sigmsg.extend_from_slice(&hashes.sha_sequences);
     }
-    if output_type == 0x01 {
+    if output_type == SIGHASH_ALL {
         let hashes = hashes.as_ref().expect("precomputed when SIGHASH_ALL");
         sigmsg.extend_from_slice(&hashes.sha_outputs);
     }
 
     sigmsg.push(spend_type);
 
-    if input_type == 0x80 {
+    if input_type == SIGHASH_ANYONECANPAY {
         let input = tx.inputs.get(input_index).ok_or_else(|| {
             crate::error::ConsensusError::InvalidSignature("input_index out of range".into())
         })?;
@@ -877,7 +909,7 @@ fn append_bip341_sigmsg(
         sigmsg.extend_from_slice(h);
     }
 
-    if output_type == 0x03 {
+    if output_type == SIGHASH_SINGLE {
         let Some(output) = tx.outputs.get(input_index) else {
             return Err(crate::error::ConsensusError::InvalidSignature(
                 "SIGHASH_SINGLE has no corresponding output".into(),
@@ -917,7 +949,7 @@ pub fn compute_taproot_signature_hash(
 ) -> Result<Hash> {
     // Reject invalid sighash types (BIP341 §Common signature message)
     // Valid: 0x00 (DEFAULT/ALL), 0x01–0x03, 0x81–0x83.
-    if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
+    if !is_valid_taproot_sighash(sighash_type) {
         return Err(crate::error::ConsensusError::InvalidSignature(
             "Invalid Taproot sighash type".into(),
         ));
@@ -934,7 +966,11 @@ pub fn compute_taproot_signature_hash(
     }
 
     // spend_type: ext_flag=0 (key path), annex_present in low bit (BIP341)
-    let spend_type = if annex_hash.is_some() { 0x01u8 } else { 0x00u8 };
+    let spend_type = if annex_hash.is_some() {
+        TAPROOT_SPEND_TYPE_KEY_ANNEX
+    } else {
+        TAPROOT_SPEND_TYPE_KEY
+    };
     let sigmsg = append_bip341_sigmsg(
         tx,
         input_index,
@@ -969,14 +1005,18 @@ pub fn compute_tapscript_signature_hash(
     sighash_type: u8,
     annex_hash: Option<&Hash>,
 ) -> Result<Hash> {
-    if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
+    if !is_valid_taproot_sighash(sighash_type) {
         return Err(crate::error::ConsensusError::InvalidSignature(
             "Invalid Tapscript sighash type".into(),
         ));
     }
 
     // spend_type: ext_flag=1 (script path); annex_present in low bit (BIP341)
-    let spend_type = if annex_hash.is_some() { 0x03u8 } else { 0x02u8 };
+    let spend_type = if annex_hash.is_some() {
+        TAPROOT_SPEND_TYPE_SCRIPT_ANNEX
+    } else {
+        TAPROOT_SPEND_TYPE_SCRIPT
+    };
     let mut sigmsg = append_bip341_sigmsg(
         tx,
         input_index,
@@ -993,7 +1033,7 @@ pub fn compute_tapscript_signature_hash(
     // BIP342 extension: tapleaf_hash || key_version(0x00) || codesep_pos
     let tapleaf_hash = crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript);
     sigmsg.extend_from_slice(&tapleaf_hash);
-    sigmsg.push(0x00u8); // key_version
+    sigmsg.push(TAPROOT_KEY_VERSION_SCHNORR); // key_version
     sigmsg.extend_from_slice(&codesep_pos.to_le_bytes());
 
     Ok(crate::secp256k1_backend::tap_sighash_hash(&sigmsg))
@@ -1072,12 +1112,16 @@ pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash_and_key_version_ca
     key_version: u8,
     bip341_hashes_cache: Option<&std::cell::OnceCell<Bip341PrecomputedHashes>>,
 ) -> Result<Hash> {
-    if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
+    if !is_valid_taproot_sighash(sighash_type) {
         return Err(crate::error::ConsensusError::InvalidSignature(
             "Invalid Tapscript sighash type".into(),
         ));
     }
-    let spend_type = if annex_hash.is_some() { 0x03u8 } else { 0x02u8 };
+    let spend_type = if annex_hash.is_some() {
+        TAPROOT_SPEND_TYPE_SCRIPT_ANNEX
+    } else {
+        TAPROOT_SPEND_TYPE_SCRIPT
+    };
     let mut sigmsg = append_bip341_sigmsg(
         tx,
         input_index,
@@ -1121,7 +1165,7 @@ pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash(
         codesep_pos,
         sighash_type,
         annex_hash,
-        0x00u8,
+        TAPROOT_KEY_VERSION_SCHNORR,
         None,
     )
 }
@@ -1245,8 +1289,8 @@ pub(crate) fn verify_taproot_script_path_ref(
         return Ok(None);
     }
 
-    let leaf_version = control_block[0] & 0xfe;
-    let parity = control_block[0] & 0x01;
+    let leaf_version = control_block[0] & TAPROOT_LEAF_MASK;
+    let parity = control_block[0] & TAPROOT_CONTROL_PARITY;
     let mut internal_pubkey = [0u8; 32];
     internal_pubkey.copy_from_slice(&control_block[1..33]);
 
@@ -1297,8 +1341,8 @@ pub(crate) fn parse_taproot_script_path_witness_ref<'a>(
         return Ok(None);
     }
 
-    let leaf_version = control_block_bytes[0] & 0xfe;
-    let parity = control_block_bytes[0] & 0x01;
+    let leaf_version = control_block_bytes[0] & TAPROOT_LEAF_MASK;
+    let parity = control_block_bytes[0] & TAPROOT_CONTROL_PARITY;
     let mut internal_pubkey = [0u8; 32];
     internal_pubkey.copy_from_slice(&control_block_bytes[1..33]);
 
@@ -1352,11 +1396,11 @@ pub(crate) fn parse_p2mr_script_path_witness_ref<'a>(
     {
         return Ok(None);
     }
-    if (control_block[0] & 0x01) != 1 {
+    if (control_block[0] & TAPROOT_CONTROL_PARITY) != TAPROOT_CONTROL_PARITY {
         return Ok(None);
     }
 
-    let leaf_version = control_block[0] & 0xfe;
+    let leaf_version = control_block[0] & TAPROOT_LEAF_MASK;
     let proof_bytes = &control_block[P2MR_CONTROL_BASE_SIZE..];
     let proof_count = proof_bytes.len() / TAPROOT_CONTROL_NODE_SIZE;
     let mut merkle_proof = Vec::with_capacity(proof_count);
@@ -1457,15 +1501,15 @@ fn append_bip341_sigmsg_ref(
 ) -> Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
 
-    let input_type = sighash_type & 0x80;
-    let output_type = if sighash_type == 0x00 {
-        0x01
+    let input_type = sighash_type & SIGHASH_ANYONECANPAY;
+    let output_type = if sighash_type == SIGHASH_DEFAULT {
+        SIGHASH_ALL
     } else {
-        sighash_type & 0x03
+        sighash_type & SIGHASH_SINGLE
     };
 
     let hashes: Option<std::borrow::Cow<'_, Bip341PrecomputedHashes>> =
-        if input_type != 0x80 || output_type == 0x01 {
+        if input_type != SIGHASH_ANYONECANPAY || output_type == SIGHASH_ALL {
             if let Some(cell) = bip341_hashes_cache {
                 Some(std::borrow::Cow::Borrowed(cell.get_or_init(|| {
                     bip341_precompute_ref(tx, prevout_values, prevout_script_pubkeys)
@@ -1487,21 +1531,21 @@ fn append_bip341_sigmsg_ref(
     sigmsg.extend_from_slice(&(tx.version() as u32).to_le_bytes());
     sigmsg.extend_from_slice(&(tx.lock_time() as u32).to_le_bytes());
 
-    if input_type != 0x80 {
+    if input_type != SIGHASH_ANYONECANPAY {
         let hashes = hashes.as_ref().expect("precomputed when not ANYONECANPAY");
         sigmsg.extend_from_slice(&hashes.sha_prevouts);
         sigmsg.extend_from_slice(&hashes.sha_amounts);
         sigmsg.extend_from_slice(&hashes.sha_scriptpubkeys);
         sigmsg.extend_from_slice(&hashes.sha_sequences);
     }
-    if output_type == 0x01 {
+    if output_type == SIGHASH_ALL {
         let hashes = hashes.as_ref().expect("precomputed when SIGHASH_ALL");
         sigmsg.extend_from_slice(&hashes.sha_outputs);
     }
 
     sigmsg.push(spend_type);
 
-    if input_type == 0x80 {
+    if input_type == SIGHASH_ANYONECANPAY {
         let input = tx.input(input_index).ok_or_else(|| {
             crate::error::ConsensusError::InvalidSignature("input_index out of range".into())
         })?;
@@ -1529,7 +1573,7 @@ fn append_bip341_sigmsg_ref(
         sigmsg.extend_from_slice(h);
     }
 
-    if output_type == 0x03 {
+    if output_type == SIGHASH_SINGLE {
         let Some(output) = tx.output(input_index) else {
             return Err(crate::error::ConsensusError::InvalidSignature(
                 "SIGHASH_SINGLE has no corresponding output".into(),
@@ -1555,7 +1599,7 @@ pub fn compute_taproot_signature_hash_ref(
     sighash_type: u8,
     annex_hash: Option<&Hash>,
 ) -> Result<Hash> {
-    if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
+    if !is_valid_taproot_sighash(sighash_type) {
         return Err(crate::error::ConsensusError::InvalidSignature(
             "Invalid Taproot sighash type".into(),
         ));
@@ -1566,7 +1610,11 @@ pub fn compute_taproot_signature_hash_ref(
                 .into(),
         ));
     }
-    let spend_type = if annex_hash.is_some() { 0x01u8 } else { 0x00u8 };
+    let spend_type = if annex_hash.is_some() {
+        TAPROOT_SPEND_TYPE_KEY_ANNEX
+    } else {
+        TAPROOT_SPEND_TYPE_KEY
+    };
     let sigmsg = append_bip341_sigmsg_ref(
         tx,
         input_index,
@@ -1596,12 +1644,16 @@ pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash_and_key_version_ca
     key_version: u8,
     bip341_hashes_cache: Option<&std::cell::OnceCell<Bip341PrecomputedHashes>>,
 ) -> Result<Hash> {
-    if !(sighash_type <= 0x03 || (0x81..=0x83).contains(&sighash_type)) {
+    if !is_valid_taproot_sighash(sighash_type) {
         return Err(crate::error::ConsensusError::InvalidSignature(
             "Invalid Tapscript sighash type".into(),
         ));
     }
-    let spend_type = if annex_hash.is_some() { 0x03u8 } else { 0x02u8 };
+    let spend_type = if annex_hash.is_some() {
+        TAPROOT_SPEND_TYPE_SCRIPT_ANNEX
+    } else {
+        TAPROOT_SPEND_TYPE_SCRIPT
+    };
     let mut sigmsg = append_bip341_sigmsg_ref(
         tx,
         input_index,
@@ -1643,7 +1695,7 @@ pub(crate) fn compute_tapscript_signature_hash_with_leaf_hash_ref(
         codesep_pos,
         sighash_type,
         annex_hash,
-        0x00u8,
+        TAPROOT_KEY_VERSION_SCHNORR,
         None,
     )
 }

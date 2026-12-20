@@ -1499,7 +1499,7 @@ fn validate_production_transactions<'a, 'b>(
                             // Must require 22-byte P2WPKH redeem: P2WSH-in-P2SH also has wit.len()==2.
                             if p2wpkh_ibd_arm_enabled()
                                 && session.activation.is_fork_active(ForkId::SegWit, height)
-                                && (flags & 0x01) != 0
+                                && (flags & crate::script::flags::SCRIPT_VERIFY_P2SH) != 0
                                 && spk_len == 23
                                 && script_pubkey[0] == OP_HASH160
                                 && script_pubkey[1] == PUSH_20_BYTES
@@ -1632,7 +1632,7 @@ fn validate_production_transactions<'a, 'b>(
 
                             // Nested P2WSH-in-P2SH — ATTR binder (was counted as fallback).
                             if session.activation.is_fork_active(ForkId::SegWit, height)
-                                && (flags & 0x01) != 0
+                                && (flags & crate::script::flags::SCRIPT_VERIFY_P2SH) != 0
                                 && spk_len == 23
                                 && script_pubkey[0] == OP_HASH160
                                 && script_pubkey[1] == PUSH_20_BYTES

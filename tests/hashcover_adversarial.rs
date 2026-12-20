@@ -15,7 +15,6 @@
 use blvm_consensus::script::flags::*;
 use blvm_consensus::script::verify_script_with_context_full;
 use blvm_consensus::shrincs::{self, PUBKEY_SIZE as SHRINCS_PUBKEY_SIZE, STATELESS_SIGNATURE_SIZE};
-use blvm_consensus::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT;
 use blvm_consensus::types::{
     ByteString, Network, OutPoint, Transaction, TransactionInput, TransactionOutput, Witness,
 };
@@ -33,30 +32,17 @@ const BASE_CONSENSUS_FLAGS: u32 = SCRIPT_VERIFY_P2SH
 
 const HASHCOVER_FLAGS: u32 = BASE_CONSENSUS_FLAGS | SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_CHECKSHRINCS;
 
-const OP_0: u8 = 0x00;
-const OP_1: u8 = 0x51;
-const OP_2: u8 = 0x52;
-const OP_IF: u8 = 0x63;
-const OP_ENDIF: u8 = 0x68;
-const OP_RETURN: u8 = 0x6a;
-const OP_TOALTSTACK: u8 = 0x6b;
-const OP_2DROP: u8 = 0x6d;
-const OP_2DUP: u8 = 0x6e;
-const OP_3DUP: u8 = 0x6f;
-const OP_2OVER: u8 = 0x70;
-const OP_IFDUP: u8 = 0x73;
-const OP_DROP: u8 = 0x75;
-const OP_DUP: u8 = 0x76;
-const OP_OVER: u8 = 0x78;
-const OP_PICK: u8 = 0x79;
-const OP_TUCK: u8 = 0x7d;
-const OP_EQUAL: u8 = 0x87;
-const OP_NOT: u8 = 0x91;
-const OP_CODESEPARATOR: u8 = 0xab;
-const OP_CHECKSHRINCS: u8 = 0xd2;
-const OP_CHECKSHRINCSVERIFY: u8 = 0xd3;
-const OP_CHECKSHRINCSADD: u8 = 0xd4;
-const OP_SUCCESS213: u8 = 0xd5;
+use blvm_consensus::opcodes::{
+    OP_0, OP_1, OP_2, OP_2DROP, OP_2DUP, OP_2OVER, OP_3DUP, OP_CHECKSHRINCS, OP_CHECKSHRINCSADD,
+    OP_CHECKSHRINCSVERIFY, OP_CODESEPARATOR, OP_DROP, OP_DUP, OP_ENDIF, OP_EQUAL, OP_IF, OP_IFDUP,
+    OP_NOT, OP_OVER, OP_PICK, OP_PUSHDATA1, OP_PUSHDATA2, OP_RETURN, OP_TOALTSTACK, OP_TUCK,
+    PUSH_1_BYTE, PUSH_20_BYTES, PUSH_32_BYTES,
+};
+use blvm_consensus::taproot::{
+    SIGHASH_DEFAULT, SIGHASH_SINGLE, TAPROOT_ANNEX_TAG, TAPROOT_CONTROL_PARITY,
+    TAPROOT_LEAF_VERSION_TAPSCRIPT,
+};
+use blvm_consensus::{OP_PUSHDATA_DIRECT_MAX, OP_SUCCESS213};
 
 fn tagged_hash(tag: &str, data: &[u8]) -> [u8; 32] {
     let tag_hash = Sha256::digest(tag.as_bytes());
@@ -84,15 +70,15 @@ fn push_data(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(n + 3);
     if n == 0 {
         out.push(OP_0);
-    } else if n < 0x4c {
+    } else if n <= OP_PUSHDATA_DIRECT_MAX as usize {
         out.push(n as u8);
         out.extend_from_slice(data);
     } else if n <= 0xff {
-        out.push(0x4c);
+        out.push(OP_PUSHDATA1);
         out.push(n as u8);
         out.extend_from_slice(data);
     } else {
-        out.push(0x4d);
+        out.push(OP_PUSHDATA2);
         out.extend_from_slice(&(n as u16).to_le_bytes());
         out.extend_from_slice(data);
     }
@@ -102,7 +88,7 @@ fn push_data(data: &[u8]) -> Vec<u8> {
 fn p2mr_spk(root: &[u8; 32]) -> Vec<u8> {
     let mut spk = Vec::with_capacity(34);
     spk.push(OP_2);
-    spk.push(32);
+    spk.push(PUSH_32_BYTES);
     spk.extend_from_slice(root);
     spk
 }
@@ -133,7 +119,7 @@ fn p2mr_leaf(leaf_ver: u8, script: &[u8], depth: usize) -> (Vec<u8>, Vec<u8>) {
     let lh = compute_tapleaf_hash(leaf_ver, script);
     let mut cur = lh;
     let mut cb = Vec::with_capacity(1 + depth * 32);
-    cb.push(leaf_ver | 1);
+    cb.push(leaf_ver | TAPROOT_CONTROL_PARITY);
     for d in 0..depth {
         let sib: [u8; 32] = Sha256::digest(format!("adv/sib/{d}").as_bytes()).into();
         cb.extend_from_slice(&sib);
@@ -231,24 +217,32 @@ fn adv_p2mr_witness_and_control_block_malformations() {
 
     // Single witness item (no script+control pair)
     assert!(!eval_p2mr(&spk, vec![cb.clone()], HASHCOVER_FLAGS));
-    assert!(!eval_p2mr(&spk, vec![vec![0x50]], HASHCOVER_FLAGS));
+    assert!(!eval_p2mr(
+        &spk,
+        vec![vec![TAPROOT_ANNEX_TAG]],
+        HASHCOVER_FLAGS
+    ));
 
     // Two items where last is annex 0x50 -> after annex strip only 1 item remains -> fail
     assert!(!eval_p2mr(
         &spk,
-        vec![script.clone(), vec![0x50]],
+        vec![script.clone(), vec![TAPROOT_ANNEX_TAG]],
         HASHCOVER_FLAGS
     ));
     assert!(!eval_p2mr(
         &spk,
-        vec![cb.clone(), vec![0x50, 0x01]],
+        vec![cb.clone(), vec![TAPROOT_ANNEX_TAG, 0x01]],
         HASHCOVER_FLAGS
     ));
 
     // Valid annex + script + control block -> pass
     assert!(eval_p2mr(
         &spk,
-        vec![script.clone(), cb.clone(), vec![0x50, 0xaa, 0xbb]],
+        vec![
+            script.clone(),
+            cb.clone(),
+            vec![TAPROOT_ANNEX_TAG, 0xaa, 0xbb]
+        ],
         HASHCOVER_FLAGS
     ));
 
@@ -265,7 +259,7 @@ fn adv_p2mr_witness_and_control_block_malformations() {
     }
 
     // Control block parity bit == 0 on every leaf version (0xc0, 0xc2, 0xc4, 0xfa)
-    for lv in [0xc0u8, 0xc2, 0xc4, 0xfa] {
+    for lv in [TAPROOT_LEAF_VERSION_TAPSCRIPT, 0xc2, 0xc4, 0xfa] {
         let (spk_lv, mut cb_lv) = p2mr_leaf(lv, &script, 1);
         cb_lv[0] = lv; // clear low bit!
         assert!(
@@ -275,13 +269,13 @@ fn adv_p2mr_witness_and_control_block_malformations() {
     }
 
     // Depth 128 valid vs depth 129 invalid
-    let (spk_128, cb_128) = p2mr_leaf(0xc0, &script, 128);
+    let (spk_128, cb_128) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &script, 128);
     assert!(eval_p2mr(
         &spk_128,
         vec![script.clone(), cb_128],
         HASHCOVER_FLAGS
     ));
-    let (spk_129, cb_129) = p2mr_leaf(0xc0, &script, 129);
+    let (spk_129, cb_129) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &script, 129);
     assert!(!eval_p2mr(
         &spk_129,
         vec![script.clone(), cb_129],
@@ -292,14 +286,14 @@ fn adv_p2mr_witness_and_control_block_malformations() {
 #[test]
 fn adv_p2mr_p2sh_and_non_32b_programs_and_unknown_leaves() {
     let script = vec![OP_1];
-    let (spk, cb) = p2mr_leaf(0xc0, &script, 0);
+    let (spk, cb) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &script, 0);
 
     // P2SH-wrapped witness v2 is NOT P2MR (native witness v2 only, !is_p2sh).
     // Witness v2 inside P2SH is an unknown witness program -> succeeds unencumbered under consensus,
     // even with an invalid P2MR witness (empty witness stack), and fails DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM!
     use ripemd::Ripemd160;
     let h160 = Ripemd160::digest(Sha256::digest(&spk));
-    let mut p2sh_spk = vec![0xa9, 20];
+    let mut p2sh_spk = vec![blvm_consensus::opcodes::OP_HASH160, PUSH_20_BYTES];
     p2sh_spk.extend_from_slice(&h160);
     p2sh_spk.push(OP_EQUAL);
     let script_sig = push_data(&spk);
@@ -364,7 +358,7 @@ fn adv_checkshrincs_activation_and_static_scan_boundaries() {
     let p2mr_only = BASE_CONSENSUS_FLAGS | SCRIPT_VERIFY_P2MR;
     for op in [OP_CHECKSHRINCS, OP_CHECKSHRINCSVERIFY, OP_CHECKSHRINCSADD] {
         let sc = vec![OP_RETURN, op]; // invalid if executed, succeeds as OP_SUCCESSx!
-        let (spk, cb) = p2mr_leaf(0xc0, &sc, 1);
+        let (spk, cb) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc, 1);
         assert!(
             eval_p2mr(&spk, vec![sc.clone(), cb.clone()], p2mr_only),
             "opcode {op:#x} must be OP_SUCCESSx before CHECKSHRINCS activation"
@@ -376,8 +370,8 @@ fn adv_checkshrincs_activation_and_static_scan_boundaries() {
     }
 
     // Data byte 0xd2 inside a push MUST NOT trigger the 6000B static scan!
-    let sc_data_d2 = vec![0x01, OP_CHECKSHRINCS, OP_2DROP, OP_1];
-    let (spk_data, cb_data) = p2mr_leaf(0xc0, &sc_data_d2, 1);
+    let sc_data_d2 = vec![PUSH_1_BYTE, OP_CHECKSHRINCS, OP_2DROP, OP_1];
+    let (spk_data, cb_data) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc_data_d2, 1);
     assert!(
         !eval_p2mr(
             &spk_data,
@@ -397,7 +391,7 @@ fn adv_checkshrincs_activation_and_static_scan_boundaries() {
 
     // Real OP_CHECKSHRINCS inside an UNEXECUTED OP_IF branch DOES trigger the 6000B static scan!
     let sc_unexec_if = vec![OP_0, OP_IF, OP_CHECKSHRINCS, OP_ENDIF, OP_DROP, OP_1];
-    let (spk_if, cb_if) = p2mr_leaf(0xc0, &sc_unexec_if, 1);
+    let (spk_if, cb_if) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc_unexec_if, 1);
     assert!(
         eval_p2mr(
             &spk_if,
@@ -417,7 +411,7 @@ fn adv_checkshrincs_activation_and_static_scan_boundaries() {
 
     // OP_CHECKSHRINCS + another OP_SUCCESSx (0xd5) => unconditional OP_SUCCESS override
     let sc_succ = vec![OP_RETURN, OP_CHECKSHRINCS, OP_SUCCESS213];
-    let (spk_succ, cb_succ) = p2mr_leaf(0xc0, &sc_succ, 1);
+    let (spk_succ, cb_succ) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc_succ, 1);
     assert!(eval_p2mr(
         &spk_succ,
         vec![vec![0xaa; 9000], sc_succ, cb_succ],
@@ -490,7 +484,7 @@ fn adv_checkshrincs_copy_opcodes_and_stack_count_1000() {
     ];
 
     for (name, sc, mut wit) in copy_cases {
-        let (spk, cb) = p2mr_leaf(0xc0, &sc, 1);
+        let (spk, cb) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc, 1);
         wit.push(sc);
         wit.push(cb);
         assert!(
@@ -506,7 +500,7 @@ fn adv_checkshrincs_copy_opcodes_and_stack_count_1000() {
         .into_iter()
         .chain(std::iter::repeat(OP_DROP).take(997))
         .collect::<Vec<u8>>();
-    let (spk_1000, cb_1000) = p2mr_leaf(0xc0, &sc_1000, 1);
+    let (spk_1000, cb_1000) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc_1000, 1);
     let mut wit_1000: Vec<ByteString> = (0..999).map(|_| vec![1u8]).collect();
     wit_1000.push(vec![]); // consumed by OP_IF; total initial stack = 1000
     wit_1000.push(sc_1000.clone());
@@ -542,7 +536,7 @@ fn adv_checkshrincs_add_underflow_and_pubkey_edges() {
         (OP_CHECKSHRINCSADD, vec![vec![1u8], vec![1u8]]),
     ] {
         let sc = vec![op];
-        let (spk, cb) = p2mr_leaf(0xc0, &sc, 1);
+        let (spk, cb) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc, 1);
         let mut wit = init;
         wit.push(sc);
         wit.push(cb);
@@ -554,7 +548,7 @@ fn adv_checkshrincs_add_underflow_and_pubkey_edges() {
 
     // OP_CHECKSHRINCSADD: i32::MAX (0x7fffffff) + 1 -> 5-byte result (0x0000008000) is valid!
     let sc_imax = [push_data(&uk), vec![OP_CHECKSHRINCSADD, OP_DROP, OP_1]].concat();
-    let (spk_im, cb_im) = p2mr_leaf(0xc0, &sc_imax, 1);
+    let (spk_im, cb_im) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc_imax, 1);
     assert!(
         eval_p2mr(
             &spk_im,
@@ -603,7 +597,7 @@ fn adv_checkshrincs_add_underflow_and_pubkey_edges() {
     for pk_len in [1usize, 32, 33, 47, 49, 65] {
         let pk = vec![0x55u8; pk_len];
         let sc_cs = [push_data(&pk), vec![OP_CHECKSHRINCS]].concat();
-        let (spk_cs, cb_cs) = p2mr_leaf(0xc0, &sc_cs, 1);
+        let (spk_cs, cb_cs) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc_cs, 1);
         assert!(eval_p2mr(
             &spk_cs,
             vec![vec![0xaa], sc_cs.clone(), cb_cs.clone()],
@@ -616,7 +610,7 @@ fn adv_checkshrincs_add_underflow_and_pubkey_edges() {
         ));
 
         let sc_empty_not = [push_data(&pk), vec![OP_CHECKSHRINCS, OP_NOT]].concat();
-        let (spk_en, cb_en) = p2mr_leaf(0xc0, &sc_empty_not, 1);
+        let (spk_en, cb_en) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc_empty_not, 1);
         assert!(eval_p2mr(
             &spk_en,
             vec![vec![], sc_empty_not, cb_en],
@@ -626,7 +620,7 @@ fn adv_checkshrincs_add_underflow_and_pubkey_edges() {
 
     // All 256 indicator bytes: S-1, S+2, explicit 0x00 hash type, and invalid hash types (0x04, 0x7f, 0x80, 0x84, 0xff) MUST fail cleanly
     let sc_48 = [push_data(&pk48), vec![OP_CHECKSHRINCS]].concat();
-    let (spk_48, cb_48) = p2mr_leaf(0xc0, &sc_48, 1);
+    let (spk_48, cb_48) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc_48, 1);
     for ind in [0u8, 1, 127, 222, 223, 253, 254, 255] {
         let expected_s = shrincs::signature_size(ind);
         // S - 1
@@ -650,7 +644,7 @@ fn adv_checkshrincs_add_underflow_and_pubkey_edges() {
         }
 
         // S + 1 with explicit 0x00 or invalid hash types
-        for bad_ht in [0x00u8, 0x04, 0x7f, 0x80, 0x84, 0xff] {
+        for bad_ht in [SIGHASH_DEFAULT, 0x04, 0x7f, 0x80, 0x84, 0xff] {
             let mut s_ht = vec![0x11u8; expected_s + 1];
             s_ht[0] = ind;
             s_ht[expected_s] = bad_ht;
@@ -669,7 +663,7 @@ fn adv_checkshrincs_add_underflow_and_pubkey_edges() {
     let tx_no_out = dummy_tx(0);
     let mut sig_single = vec![0u8; shrincs::signature_size(254) + 1];
     sig_single[0] = 254;
-    *sig_single.last_mut().unwrap() = 0x03; // SIGHASH_SINGLE
+    *sig_single.last_mut().unwrap() = SIGHASH_SINGLE;
     let wit_single = vec![sig_single, sc_48.clone(), cb_48.clone()];
     assert!(!eval_script(
         &[],
@@ -686,7 +680,7 @@ fn adv_checkshrincs_add_underflow_and_pubkey_edges() {
         vec![OP_CHECKSHRINCS],
     ]
     .concat();
-    let (spk_sep, cb_sep) = p2mr_leaf(0xc0, &sc_cs_sep, 1);
+    let (spk_sep, cb_sep) = p2mr_leaf(TAPROOT_LEAF_VERSION_TAPSCRIPT, &sc_cs_sep, 1);
     assert!(eval_p2mr(
         &spk_sep,
         vec![vec![0xaa], sc_cs_sep, cb_sep],
@@ -763,8 +757,8 @@ mod delving_adversarial {
     use blvm_consensus::block::{block_validation_context_for_connect_ibd, connect_block};
     use blvm_consensus::opcodes::OP_CHECKSIG;
     use blvm_consensus::p2mr_delving::{
-        P2MR_LEAF_ECC, P2MR_LEAF_PQC, P2MR_TRIPWIRE_NUMS_KEY, tripwire_marker_outpoint,
-        tripwire_script,
+        P2MR_LEAF_ECC, P2MR_LEAF_PQC, P2MR_PQC_KEY_HYBRID, P2MR_PQC_KEY_HYBRID_SECP256K1,
+        P2MR_PQC_KEY_SHRINCS, P2MR_TRIPWIRE_NUMS_KEY, tripwire_marker_outpoint, tripwire_script,
     };
     use blvm_consensus::p521;
     use blvm_consensus::types::{Block, BlockHeader, UTXO, UtxoSet, ValidationResult};
@@ -866,12 +860,12 @@ mod delving_adversarial {
         // Known 0xc2 pubkey types (0x01=49B, 0x03=115B, 0x07=147B) with wrong length are MALFORMED
         // and MUST REJECT even with an empty signature (matches R1 EvalChecksigP2MR).
         let malformed_c2_keys: Vec<Vec<u8>> = vec![
-            vec![0x01; 48],  // type 0x01 wrong len (needs 49)
-            vec![0x01; 50],  // type 0x01 wrong len (needs 49)
-            vec![0x03; 49],  // type 0x03 wrong len (needs 115)
-            vec![0x03; 114], // type 0x03 wrong len (needs 115)
-            vec![0x07; 115], // type 0x07 wrong len (needs 147)
-            vec![0x07; 148], // type 0x07 wrong len (needs 147)
+            vec![P2MR_PQC_KEY_SHRINCS; 48],
+            vec![P2MR_PQC_KEY_SHRINCS; 50],
+            vec![P2MR_PQC_KEY_HYBRID; 49],
+            vec![P2MR_PQC_KEY_HYBRID; 114],
+            vec![P2MR_PQC_KEY_HYBRID_SECP256K1; 115],
+            vec![P2MR_PQC_KEY_HYBRID_SECP256K1; 148],
         ];
         for bad_pk in malformed_c2_keys {
             let sc = [push_data(&bad_pk), vec![OP_CHECKSIG, OP_NOT]].concat();
@@ -992,7 +986,14 @@ mod delving_adversarial {
         commit_in[..32].copy_from_slice(&wroot);
         let wcommit: [u8; 32] = Sha256::digest(Sha256::digest(commit_in)).into();
 
-        let mut commit_spk = vec![OP_RETURN, 36, 0xaa, 0x21, 0xa9, 0xed];
+        let mut commit_spk = vec![
+            OP_RETURN,
+            blvm_consensus::opcodes::PUSH_36_BYTES,
+            0xaa,
+            0x21,
+            0xa9,
+            0xed,
+        ];
         commit_spk.extend_from_slice(&wcommit);
 
         let cb_tx = Transaction {

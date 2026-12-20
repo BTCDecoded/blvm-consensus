@@ -84,6 +84,15 @@ pub const SCRIPT_VERIFY_P2MR_DELVING: u32 = 1 << 23; // 0x800000
 /// Disable Delving Bitcoin P2MR ECC leaf `0xc4` after the Tripwire has been tripped (`p2mr-delving` feature).
 pub const SCRIPT_VERIFY_P2MR_ECC_DISABLED: u32 = 1 << 24; // 0x1000000
 
+/// Enable Hashstone P-521 packed66 keys in tapscript `OP_CHECKSIG*` (`bip-p521-tapscript`).
+pub const SCRIPT_VERIFY_P521: u32 = 1 << 25; // 0x2000000
+
+/// Enable CHECKSIGMUX leaf version `0xc2` (`bip_csmux`).
+pub const SCRIPT_VERIFY_CSMUX: u32 = 1 << 26; // 0x4000000
+
+/// Enable SHRINCS as CHECKSIGMUX flag `0x03` (`bip_panic`). Requires `SCRIPT_VERIFY_CSMUX`.
+pub const SCRIPT_VERIFY_PANIC: u32 = 1 << 27; // 0x8000000
+
 /// Enable OP_CHECKTEMPLATEVERIFY when the `ctv` feature is compiled in.
 ///
 /// Bit 31. Bit 15 is `SCRIPT_VERIFY_WITNESS_PUBKEYTYPE`.

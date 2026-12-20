@@ -23,7 +23,8 @@ pub fn genesis_block(network: Network) -> Block {
 pub use script_cache::{
     calculate_base_script_flags_for_block_network, calculate_script_flags_for_block_network,
     get_block_script_flags, get_block_script_verify_flags_core, hashcover_script_flags,
-    script_flag_exceptions_lookup, tx_has_nonempty_input_witness, tx_requires_witness_script_flags,
+    hashstone_script_flags, panic_script_flags, script_flag_exceptions_lookup,
+    tx_has_nonempty_input_witness, tx_requires_witness_script_flags,
 };
 
 use crate::activation::{ForkActivationTable, IsForkActive};
@@ -520,6 +521,20 @@ impl BlockValidationContext {
         self
     }
 
+    /// Override the Hashstone (Hashcover + P-521 tapscript) activation height on this context.
+    #[inline]
+    pub fn with_hashstone_activation(mut self, height: Option<u64>) -> Self {
+        self.activation = self.activation.with_hashstone_activation(height);
+        self
+    }
+
+    /// Override the PANIC (BIP360 + CHECKSIGMUX + SHRINCS flag `0x03`) activation height on this context.
+    #[inline]
+    pub fn with_panic_activation(mut self, height: Option<u64>) -> Self {
+        self.activation = self.activation.with_panic_activation(height);
+        self
+    }
+
     /// Override the Delving Bitcoin P2MR (`0xc2`/`0xc4`/Tripwire) activation height on this context.
     #[cfg(feature = "p2mr-delving")]
     #[inline]
@@ -555,6 +570,16 @@ impl IsForkActive for BlockValidationContext {
     #[inline]
     fn is_hashcover_active(&self, height: u64) -> bool {
         self.activation.is_hashcover_active(height)
+    }
+
+    #[inline]
+    fn is_hashstone_active(&self, height: u64) -> bool {
+        self.activation.is_hashstone_active(height)
+    }
+
+    #[inline]
+    fn is_panic_active(&self, height: u64) -> bool {
+        self.activation.is_panic_active(height)
     }
 
     #[cfg(feature = "p2mr-delving")]

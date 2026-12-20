@@ -105,6 +105,8 @@ pub const CONTEXT_SIZE_MAX: usize = 255;
 
 /// Tapscript context string bound into SHRINCS verification (`bip-checkshrincs`).
 pub const TAPSCRIPT_CONTEXT: &[u8] = b"bitcoin/tapscript";
+/// BIP342 `key_version` for `OP_CHECKSHRINCS*`.
+pub const TAPSCRIPT_KEY_VERSION: u8 = 0x03;
 
 const WOTS_CHAIN_BITS: u32 = 4;
 const WOTS_CHAIN_MAX: u32 = (1 << WOTS_CHAIN_BITS) - 1;

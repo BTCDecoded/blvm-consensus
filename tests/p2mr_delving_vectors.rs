@@ -8,6 +8,7 @@
 
 #![cfg(feature = "p2mr-delving")]
 
+use blvm_consensus::opcodes::PUSH_32_BYTES;
 use blvm_consensus::p2mr_delving::{
     P2MR_LEAF_ECC, P2MR_TRIPWIRE_NUMS_KEY, tripwire_marker_outpoint, tripwire_script,
 };
@@ -16,6 +17,7 @@ use blvm_consensus::script::flags::*;
 use blvm_consensus::script::verify_script_with_context_full;
 use blvm_consensus::serialization::transaction::deserialize_transaction_with_witness;
 use blvm_consensus::serialization::varint::decode_varint;
+use blvm_consensus::taproot::P2MR_SCRIPT_PREFIX;
 use blvm_consensus::types::{ByteString, Network};
 use serde::Deserialize;
 
@@ -297,8 +299,8 @@ fn tripwire_nums_key_and_script_sanity() {
     assert!(p521::is_valid_pubkey(&P2MR_TRIPWIRE_NUMS_KEY));
     let spk = tripwire_script(&P2MR_TRIPWIRE_NUMS_KEY);
     assert_eq!(spk.len(), 34);
-    assert_eq!(spk[0], 0x52); // OP_2
-    assert_eq!(spk[1], 0x20); // PUSH 32
+    assert_eq!(spk[0], P2MR_SCRIPT_PREFIX);
+    assert_eq!(spk[1], PUSH_32_BYTES);
     let marker = tripwire_marker_outpoint();
     assert_eq!(marker.index, 0);
 }
