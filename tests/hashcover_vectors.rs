@@ -10,12 +10,16 @@
 
 use blvm_consensus::activation::{ForkActivationTable, IsForkActive};
 use blvm_consensus::block::{get_block_script_verify_flags_core, hashcover_script_flags};
+use blvm_consensus::opcodes::{OP_1, PUSH_32_BYTES};
 use blvm_consensus::script::flags::*;
 use blvm_consensus::script::verify_script_with_context_full;
 use blvm_consensus::serialization::transaction::deserialize_transaction;
 use blvm_consensus::serialization::varint::decode_varint;
 use blvm_consensus::shrincs;
 use blvm_consensus::sigop::get_transaction_sigop_cost;
+use blvm_consensus::taproot::{
+    P2MR_SCRIPT_PREFIX, TAPROOT_ANNEX_TAG, TAPROOT_LEAF_MASK, TAPROOT_LEAF_VERSION_TAPSCRIPT,
+};
 use blvm_consensus::types::{
     ByteString, Network, OutPoint, Transaction, TransactionInput, TransactionOutput, UTXO, UtxoSet,
 };
@@ -325,7 +329,7 @@ fn hashcover_activation_gating_network_defaults() {
 
 #[test]
 fn p2mr_witness_v2_contributes_zero_sigops() {
-    let mut spk = vec![0x52, 0x20];
+    let mut spk = vec![P2MR_SCRIPT_PREFIX, PUSH_32_BYTES];
     spk.extend_from_slice(&[0xab; 32]);
 
     let prevout = OutPoint {
@@ -358,7 +362,7 @@ fn p2mr_witness_v2_contributes_zero_sigops() {
         .into(),
         lock_time: 0,
     };
-    let witnesses = vec![vec![0x51], vec![0xc1]];
+    let witnesses = vec![vec![OP_1], vec![0xc1]];
     let flags = SCRIPT_VERIFY_P2SH
         | SCRIPT_VERIFY_WITNESS
         | SCRIPT_VERIFY_TAPROOT
@@ -402,7 +406,7 @@ fn connect_block_p2mr_shrincs_end_to_end() {
             .into(),
             outputs: vec![TransactionOutput {
                 value: 50_0000_0000,
-                script_pubkey: vec![0x51],
+                script_pubkey: vec![OP_1],
             }]
             .into(),
             lock_time: 0,
@@ -620,13 +624,16 @@ fn official_s1_p2mr_spending_vectors_both_profiles() {
                 .iter()
                 .map(|w| hex::decode(w).expect("decode witness item"))
                 .collect();
-            let cb_idx = if witness.last().is_some_and(|w| w.first() == Some(&0x50)) {
+            let cb_idx = if witness
+                .last()
+                .is_some_and(|w| w.first() == Some(&TAPROOT_ANNEX_TAG))
+            {
                 witness.len() - 2
             } else {
                 witness.len() - 1
             };
-            let leaf_version = witness[cb_idx][0] & 0xfe;
-            let is_unknown_leaf = leaf_version != 0xc0;
+            let leaf_version = witness[cb_idx][0] & TAPROOT_LEAF_MASK;
+            let is_unknown_leaf = leaf_version != TAPROOT_LEAF_VERSION_TAPSCRIPT;
 
             let eval = |flags: u32| -> bool {
                 matches!(

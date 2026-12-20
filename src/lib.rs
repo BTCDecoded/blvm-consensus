@@ -70,6 +70,20 @@ pub use transaction_hash::clear_sighash_templates;
 pub use blvm_primitives::constants;
 pub use blvm_primitives::crypto;
 pub use blvm_primitives::opcodes;
+/// Largest direct-push opcode. Bytes `0x01..=0x4b` push that many following bytes.
+///
+/// Named here so consensus can compile against the published primitives crate.
+pub const OP_PUSHDATA_DIRECT_MAX: u8 = 0x4b;
+/// `OP_SUCCESS213`. Remains an `OP_SUCCESSx` after Hashcover defines `0xd2`–`0xd4`.
+pub const OP_SUCCESS213: u8 = 0xd5;
+/// Push 66 bytes (P-521 x-only / packed66 public key).
+pub const PUSH_66_BYTES: u8 = 0x42;
+/// Compressed secp256k1 public key prefix, even Y.
+pub const SECP256K1_PUBKEY_COMPRESSED_EVEN: u8 = 0x02;
+/// Compressed secp256k1 public key prefix, odd Y.
+pub const SECP256K1_PUBKEY_COMPRESSED_ODD: u8 = 0x03;
+/// Uncompressed secp256k1 public key prefix.
+pub const SECP256K1_PUBKEY_UNCOMPRESSED: u8 = 0x04;
 pub use blvm_primitives::serialization;
 pub use blvm_primitives::{error, types};
 pub use blvm_primitives::{tx_inputs, tx_outputs};
@@ -110,6 +124,7 @@ pub mod bip_validation;
 pub mod block;
 #[cfg(all(feature = "production", feature = "rayon"))]
 pub mod checkqueue;
+pub mod csmux;
 #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
 pub mod ecdsa_batch;
 pub mod ecdsa_timers;
@@ -122,7 +137,6 @@ pub mod mining;
 pub mod optimizations;
 #[cfg(feature = "p2mr-delving")]
 pub mod p2mr_delving;
-#[cfg(feature = "p2mr-delving")]
 pub mod p521;
 pub mod pow;
 pub mod reorganization;

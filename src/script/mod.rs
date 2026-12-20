@@ -37,6 +37,10 @@ use crate::crypto::OptimizedSha256;
 use crate::error::{ConsensusError, Result, ScriptErrorCode};
 use crate::opcodes::*;
 use crate::types::*;
+use crate::{
+    OP_PUSHDATA_DIRECT_MAX, SECP256K1_PUBKEY_COMPRESSED_EVEN, SECP256K1_PUBKEY_COMPRESSED_ODD,
+    SECP256K1_PUBKEY_UNCOMPRESSED,
+};
 use blvm_primitives::{TxRef, WitnessStackRef};
 #[cfg(feature = "spec-lock")]
 use blvm_spec_lock::spec_locked;
@@ -339,6 +343,8 @@ pub enum SigVersion {
     /// Delving P2MR ECC leaf `0xc4` (`p2mr-delving` feature)
     #[cfg(feature = "p2mr-delving")]
     P2mrEcc,
+    /// CHECKSIGMUX leaf `0xc2` (PANIC / `bip_csmux`). Distinct from Delving `0xc2`.
+    Checksigmux,
 }
 
 impl SigVersion {
@@ -349,6 +355,7 @@ impl SigVersion {
             SigVersion::Tapscript => true,
             #[cfg(feature = "p2mr-delving")]
             SigVersion::P2mrPqc | SigVersion::P2mrEcc => true,
+            SigVersion::Checksigmux => true,
             SigVersion::Base | SigVersion::WitnessV0 => false,
         }
     }
@@ -361,6 +368,7 @@ impl SigVersion {
             SigVersion::P2mrPqc => crate::p2mr_delving::P2MR_LEAF_PQC,
             #[cfg(feature = "p2mr-delving")]
             SigVersion::P2mrEcc => crate::p2mr_delving::P2MR_LEAF_ECC,
+            SigVersion::Checksigmux => crate::csmux::LEAF_VERSION_CSMUX,
             _ => crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
         }
     }
@@ -418,7 +426,7 @@ fn eval_script_impl(
 /// Push opcodes: any opcode <= OP_16 (0x60). Used by both production and non-production paths.
 #[inline(always)]
 pub(crate) fn is_push_opcode(opcode: u8) -> bool {
-    opcode <= 0x60
+    opcode <= OP_16
 }
 
 /// BIP342: opcodes that cause immediate script success in Tapscript (OP_SUCCESSx).
@@ -470,9 +478,9 @@ pub(crate) fn op_advance(script: &[u8], pc: usize) -> usize {
     let opcode = script[pc];
     match opcode {
         // direct push: opcode byte is the data length (1–75 bytes)
-        0x01..=0x4b => 1 + opcode as usize,
+        PUSH_1_BYTE..=OP_PUSHDATA_DIRECT_MAX => 1 + opcode as usize,
         // OP_PUSHDATA1: 1 length byte follows
-        0x4c => {
+        OP_PUSHDATA1 => {
             if pc + 1 < script.len() {
                 2 + script[pc + 1] as usize
             } else {
@@ -480,7 +488,7 @@ pub(crate) fn op_advance(script: &[u8], pc: usize) -> usize {
             }
         }
         // OP_PUSHDATA2: 2 length bytes follow (LE)
-        0x4d => {
+        OP_PUSHDATA2 => {
             if pc + 2 < script.len() {
                 3 + u16::from_le_bytes([script[pc + 1], script[pc + 2]]) as usize
             } else {
@@ -488,7 +496,7 @@ pub(crate) fn op_advance(script: &[u8], pc: usize) -> usize {
             }
         }
         // OP_PUSHDATA4: 4 length bytes follow (LE)
-        0x4e => {
+        OP_PUSHDATA4 => {
             if pc + 4 < script.len() {
                 5 + u32::from_le_bytes([
                     script[pc + 1],
@@ -512,7 +520,7 @@ fn tapscript_opcode_end(script: &[u8], pc: usize) -> Option<usize> {
     let opcode = *script.get(pc)?;
     let end = if opcode == 0 {
         pc.checked_add(1)?
-    } else if opcode <= 0x4b {
+    } else if opcode <= OP_PUSHDATA_DIRECT_MAX {
         pc.checked_add(1)?.checked_add(opcode as usize)?
     } else if opcode == OP_PUSHDATA1 {
         let len = *script.get(pc + 1)? as usize;
@@ -601,7 +609,7 @@ fn apply_data_push(
     in_false_branch: bool,
     max_element_size: usize,
 ) -> Result<Option<usize>> {
-    let (data, advance) = if opcode <= 0x4b {
+    let (data, advance) = if opcode <= OP_PUSHDATA_DIRECT_MAX {
         let len = opcode as usize;
         if i + 1 + len > script.len() {
             return Ok(None);
@@ -710,7 +718,7 @@ fn eval_script_inner(
         }
 
         // Handle push opcodes with embedded data (0x01-0x4b direct, OP_PUSHDATA1/2/4).
-        if (0x01..=OP_PUSHDATA4).contains(&opcode) {
+        if (PUSH_1_BYTE..=OP_PUSHDATA4).contains(&opcode) {
             let Some(advance) = apply_data_push(
                 script,
                 i,
@@ -1368,20 +1376,24 @@ pub(crate) fn try_verify_p2pkh_fast_path_ref(
     let height = block_height.unwrap_or(0);
     let is_valid: Result<bool> = {
         let der_sig = &signature_bytes[..signature_bytes.len() - 1];
-        if flags & 0x04 != 0
+        if flags & flags::SCRIPT_VERIFY_DERSIG != 0
             && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false)
         {
             Ok(false)
-        } else if flags & 0x02 != 0 {
-            let base_sighash = sighash_byte & !0x80;
-            if !(0x01..=0x03).contains(&base_sighash) {
+        } else if flags & flags::SCRIPT_VERIFY_STRICTENC != 0 {
+            let base_sighash = sighash_byte & !crate::taproot::SIGHASH_ANYONECANPAY;
+            if !(crate::taproot::SIGHASH_ALL..=crate::taproot::SIGHASH_SINGLE)
+                .contains(&base_sighash)
+            {
                 Ok(false)
             } else if pubkey_bytes.len() == 33 {
-                if pubkey_bytes[0] != 0x02 && pubkey_bytes[0] != 0x03 {
+                if pubkey_bytes[0] != SECP256K1_PUBKEY_COMPRESSED_EVEN
+                    && pubkey_bytes[0] != SECP256K1_PUBKEY_COMPRESSED_ODD
+                {
                     Ok(false)
                 } else {
-                    let strict_der = flags & 0x04 != 0;
-                    let enforce_low_s = flags & 0x08 != 0;
+                    let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
+                    let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
                     Ok(crate::secp256k1_backend::verify_ecdsa_direct(
                         der_sig,
                         pubkey_bytes,
@@ -1391,9 +1403,9 @@ pub(crate) fn try_verify_p2pkh_fast_path_ref(
                     )
                     .unwrap_or(false))
                 }
-            } else if pubkey_bytes.len() == 65 && pubkey_bytes[0] == 0x04 {
-                let strict_der = flags & 0x04 != 0;
-                let enforce_low_s = flags & 0x08 != 0;
+            } else if pubkey_bytes.len() == 65 && pubkey_bytes[0] == SECP256K1_PUBKEY_UNCOMPRESSED {
+                let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
+                let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
                 Ok(crate::secp256k1_backend::verify_ecdsa_direct(
                     der_sig,
                     pubkey_bytes,
@@ -1406,8 +1418,8 @@ pub(crate) fn try_verify_p2pkh_fast_path_ref(
                 Ok(false)
             }
         } else {
-            let strict_der = flags & 0x04 != 0;
-            let enforce_low_s = flags & 0x08 != 0;
+            let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
+            let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
             Ok(crate::secp256k1_backend::verify_ecdsa_direct(
                 der_sig,
                 pubkey_bytes,
@@ -1601,8 +1613,8 @@ pub(crate) fn verify_p2pkh_inline_parsed_ref(
     crate::script_profile::add_sighash_ns(_t_sighash.elapsed().as_nanos() as u64);
 
     let der_sig = &signature_bytes[..signature_bytes.len() - 1];
-    let strict_der = flags & 0x04 != 0;
-    let enforce_low_s = flags & 0x08 != 0;
+    let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
+    let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
 
     if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
         return Ok(false);
@@ -2206,8 +2218,8 @@ fn verify_p2sh_p2pkh_redeem(
     };
     let height = block_height.unwrap_or(0);
     let der_sig = &signature_bytes[..signature_bytes.len() - 1];
-    let strict_der = flags & 0x04 != 0;
-    let enforce_low_s = flags & 0x08 != 0;
+    let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
+    let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
     if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
         return Ok(false);
     }
@@ -2556,8 +2568,8 @@ fn finish_p2wpkh_ecdsa(
     )>,
 ) -> Result<bool> {
     let der_sig = &signature_bytes[..signature_bytes.len() - 1];
-    let strict_der = flags & 0x04 != 0;
-    let enforce_low_s = flags & 0x08 != 0;
+    let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
+    let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
     let sighash_byte = signature_bytes[signature_bytes.len() - 1];
 
     if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
@@ -2683,7 +2695,7 @@ pub(crate) fn verify_p2wpkh_inline_ref(
 
     let p2pkh_script_code = bip143_p2wpkh_script_code(expected_hash);
     let sighash_byte = signature_bytes[signature_bytes.len() - 1];
-    let sighash = if sighash_byte == 0x01 {
+    let sighash = if sighash_byte == crate::taproot::SIGHASH_ALL {
         if let Some(precomp) = precomputed_sighash_all {
             precomp
         } else {
@@ -2980,8 +2992,8 @@ fn try_collect_witness_ecdsa(
         return None;
     }
     let der_sig = &signature_bytes[..signature_bytes.len() - 1];
-    let strict_der = flags & 0x04 != 0;
-    let enforce_low_s = flags & 0x08 != 0;
+    let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
+    let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
     if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
         return Some(Ok(false));
     }
@@ -3380,7 +3392,8 @@ pub(crate) fn try_verify_p2wsh_fast_path(
                 }
                 if flags & crate::script::flags::SCRIPT_VERIFY_WITNESS_PUBKEYTYPE != 0
                     && !(pubkey_bytes.len() == 33
-                        && (pubkey_bytes[0] == 0x02 || pubkey_bytes[0] == 0x03))
+                        && (pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_EVEN
+                            || pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_ODD))
                 {
                     return Some(Err(ConsensusError::ScriptErrorWithCode {
                         code: ScriptErrorCode::WitnessPubkeyType,
@@ -3510,7 +3523,8 @@ pub(crate) fn try_verify_p2tr_scriptpath_p2pk_fast_path(
     }
     let control_block = witness_body.get(2)?;
     if control_block.is_empty()
-        || (control_block[0] & 0xfe) != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
+        || (control_block[0] & crate::taproot::TAPROOT_LEAF_MASK)
+            != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
     {
         return None;
     }
@@ -3554,11 +3568,11 @@ fn parse_taproot_keypath_sig(sig_bytes: &[u8]) -> Option<([u8; 64], u8)> {
         64 => {
             let mut sig = [0u8; 64];
             sig.copy_from_slice(sig_bytes);
-            Some((sig, 0x00))
+            Some((sig, crate::taproot::SIGHASH_DEFAULT))
         }
         65 => {
             let hashtype = sig_bytes[64];
-            if hashtype == 0x00 {
+            if hashtype == crate::taproot::SIGHASH_DEFAULT {
                 return None;
             }
             let mut sig = [0u8; 64];
@@ -4068,7 +4082,7 @@ pub(crate) fn verify_script_with_context_full_ref(
                 // OP_0 - push empty array, no data to skip
                 redeem_source = RedeemSource::Empty;
                 i += 1;
-            } else if opcode <= 0x4b {
+            } else if opcode <= OP_PUSHDATA_DIRECT_MAX {
                 // Direct push: opcode is the length (1-75 bytes)
                 let len = opcode as usize;
                 if i + 1 + len > script_sig.len() {
@@ -4482,13 +4496,22 @@ pub(crate) fn verify_script_with_context_full_ref(
         match crate::taproot::parse_taproot_script_path_witness_ref(witness_body, &output_key)? {
             None => return Ok(false),
             Some((tapscript, stack_items, control_block)) => {
-                if control_block.leaf_version != crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT {
+                let leaf_sigversion = if control_block.leaf_version
+                    == crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
+                {
+                    SigVersion::Tapscript
+                } else if (flags & crate::script::flags::SCRIPT_VERIFY_CSMUX) != 0
+                    && control_block.leaf_version == crate::csmux::LEAF_VERSION_CSMUX
+                {
+                    // CHECKSIGMUX applies in P2TR as well as P2MR. Key-path spends stay valid.
+                    SigVersion::Checksigmux
+                } else {
                     use crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION;
                     if flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION != 0 {
                         return Ok(false);
                     }
                     return Ok(true);
-                }
+                };
                 for item in &stack_items {
                     stack.push(to_stack_element(item));
                 }
@@ -4503,7 +4526,7 @@ pub(crate) fn verify_script_with_context_full_ref(
                     block_height,
                     median_time_past,
                     network,
-                    SigVersion::Tapscript,
+                    leaf_sigversion,
                     None, // redeem_script_for_sighash
                     None, // script_sig_for_sighash
                     annex_hash.as_ref(),
@@ -4541,6 +4564,7 @@ pub(crate) fn verify_script_with_context_full_ref(
             None => return Ok(false),
             Some((tapscript, stack_items, control_block)) => {
                 use crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION;
+                let csmux_flag = (flags & crate::script::flags::SCRIPT_VERIFY_CSMUX) != 0;
                 let exec_sigversion = if p2mr_flag
                     && control_block.leaf_version == crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
                 {
@@ -4549,32 +4573,56 @@ pub(crate) fn verify_script_with_context_full_ref(
                 } else {
                     #[cfg(feature = "p2mr-delving")]
                     {
-                        if control_block.merkle_proof.is_empty() {
-                            // Depth-0 (single-leaf) tree for non-0xc0 (or 0xc0 before Hashcover):
-                            // reserved for soft forks (anyone-can-spend, discouraged in policy).
-                            if flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION != 0 {
-                                return Ok(false);
+                        let delving_leaf = p2mr_delving_flag
+                            && (control_block.leaf_version == crate::p2mr_delving::P2MR_LEAF_PQC
+                                || control_block.leaf_version
+                                    == crate::p2mr_delving::P2MR_LEAF_ECC);
+                        if delving_leaf {
+                            // Delving wins over CHECKSIGMUX on P2MR leaf 0xc2 so SHRINCSnet stays correct.
+                            if control_block.merkle_proof.is_empty() {
+                                if flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION != 0
+                                {
+                                    return Ok(false);
+                                }
+                                return Ok(true);
                             }
-                            return Ok(true);
-                        }
-                        if p2mr_delving_flag
-                            && control_block.leaf_version == crate::p2mr_delving::P2MR_LEAF_PQC
-                        {
-                            Some(SigVersion::P2mrPqc)
-                        } else if p2mr_delving_flag
-                            && control_block.leaf_version == crate::p2mr_delving::P2MR_LEAF_ECC
-                        {
-                            if flags & crate::script::flags::SCRIPT_VERIFY_P2MR_ECC_DISABLED != 0 {
-                                return Ok(false);
+                            if control_block.leaf_version == crate::p2mr_delving::P2MR_LEAF_PQC {
+                                Some(SigVersion::P2mrPqc)
+                            } else {
+                                if flags & crate::script::flags::SCRIPT_VERIFY_P2MR_ECC_DISABLED
+                                    != 0
+                                {
+                                    return Ok(false);
+                                }
+                                Some(SigVersion::P2mrEcc)
                             }
-                            Some(SigVersion::P2mrEcc)
+                        } else if csmux_flag
+                            && control_block.leaf_version == crate::csmux::LEAF_VERSION_CSMUX
+                        {
+                            Some(SigVersion::Checksigmux)
                         } else {
+                            if control_block.merkle_proof.is_empty() {
+                                // Depth-0 (single-leaf) tree for non-0xc0 (or 0xc0 before Hashcover):
+                                // reserved for soft forks (anyone-can-spend, discouraged in policy).
+                                if flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION != 0
+                                {
+                                    return Ok(false);
+                                }
+                                return Ok(true);
+                            }
                             None
                         }
                     }
                     #[cfg(not(feature = "p2mr-delving"))]
                     {
-                        None
+                        if csmux_flag
+                            && control_block.leaf_version == crate::csmux::LEAF_VERSION_CSMUX
+                        {
+                            // CHECKSIGMUX executes at every depth, including m = 0.
+                            Some(SigVersion::Checksigmux)
+                        } else {
+                            None
+                        }
                     }
                 };
 
@@ -5029,6 +5077,9 @@ fn eval_script_with_context_full_inner(
     if sigversion == SigVersion::P2mrPqc {
         max_element_size = crate::p2mr_delving::MAX_P2MR_PQC_SCRIPT_ELEMENT_SIZE;
     }
+    if sigversion == SigVersion::Checksigmux {
+        max_element_size = crate::constants::MAX_SHRINCS_SCRIPT_ELEMENT_SIZE;
+    }
     if sigversion.is_tapscript_like() {
         use crate::activation::IsForkActive;
         use crate::constants::MAX_SHRINCS_SCRIPT_ELEMENT_SIZE;
@@ -5151,7 +5202,7 @@ fn eval_script_with_context_full_inner(
         }
 
         // Handle push opcodes (0x01-0x4b: direct push, OP_PUSHDATA1/2/4)
-        if (0x01..=OP_PUSHDATA4).contains(&opcode) {
+        if (PUSH_1_BYTE..=OP_PUSHDATA4).contains(&opcode) {
             let Some(advance) = apply_data_push(
                 script,
                 i,
@@ -5784,7 +5835,7 @@ fn upgradable_nop(flags: u32) -> Result<bool> {
 /// `OP_NOT` must not turn a STRICTENC failure into success.
 /// A 0-of-n result is success and Core does not encoding-check those keys.
 fn strictenc_nocheck_multisig(stack: &[StackElement], flags: u32) -> Result<()> {
-    if flags & 0x02 == 0 || stack.is_empty() {
+    if flags & flags::SCRIPT_VERIFY_STRICTENC == 0 || stack.is_empty() {
         return Ok(());
     }
     let n = match script_num_decode(stack.last().unwrap(), 4) {
@@ -6770,7 +6821,7 @@ fn parse_one_data_push(script: &[u8], i: usize) -> Option<(usize, usize, usize)>
     let opcode = script[i];
     let (advance, data_start, data_end) = if opcode == OP_0 {
         return None;
-    } else if opcode <= 0x4b {
+    } else if opcode <= OP_PUSHDATA_DIRECT_MAX {
         let len = opcode as usize;
         if i + 1 + len > script.len() {
             return None;
@@ -6993,13 +7044,18 @@ fn parse_redeem_multisig(redeem: &[u8]) -> Option<(u8, u8, Vec<&[u8]>)> {
         }
         let pk = &redeem[pk_start..pk_start + pk_len];
         let hdr = pk[0];
-        if !(hdr == 0x02 || hdr == 0x03 || hdr == 0x04) {
+        if !(hdr == SECP256K1_PUBKEY_COMPRESSED_EVEN
+            || hdr == SECP256K1_PUBKEY_COMPRESSED_ODD
+            || hdr == SECP256K1_PUBKEY_UNCOMPRESSED)
+        {
             return None;
         }
-        if (hdr == 0x02 || hdr == 0x03) && pk_len != 33 {
+        if (hdr == SECP256K1_PUBKEY_COMPRESSED_EVEN || hdr == SECP256K1_PUBKEY_COMPRESSED_ODD)
+            && pk_len != 33
+        {
             return None;
         }
-        if hdr == 0x04 && pk_len != 65 {
+        if hdr == SECP256K1_PUBKEY_UNCOMPRESSED && pk_len != 65 {
             return None;
         }
         pubkeys.push(pk);
@@ -7018,14 +7074,14 @@ mod push_limit_tests {
 
     #[test]
     fn pushdata2_of_520_is_push_only() {
-        let mut script = vec![0x4d, 0x08, 0x02];
+        let mut script = vec![OP_PUSHDATA2, 0x08, 0x02];
         script.extend(std::iter::repeat(0u8).take(520));
         assert!(p2sh_push_only_check(&script));
     }
 
     #[test]
     fn pushdata2_of_521_stays_push_only_and_leaves_the_fast_path() {
-        let mut script = vec![0x4d, 0x09, 0x02];
+        let mut script = vec![OP_PUSHDATA2, 0x09, 0x02];
         script.extend(std::iter::repeat(0u8).take(521));
         assert!(p2sh_push_only_check(&script));
         assert!(parse_borrowed_pushes(&script).is_none());
@@ -7351,7 +7407,7 @@ fn script_get_op_advance(script: &[u8], pc: usize) -> Option<usize> {
         return None;
     }
     let opcode = script[pc];
-    let advance = if opcode <= 0x4b {
+    let advance = if opcode <= OP_PUSHDATA_DIRECT_MAX {
         1 + opcode as usize
     } else if opcode == OP_PUSHDATA1 && pc + 1 < script.len() {
         2 + script[pc + 1] as usize
@@ -7452,7 +7508,22 @@ pub(crate) fn find_and_delete<'a>(script: &'a [u8], pattern: &[u8]) -> std::borr
     }
 }
 
-/// BIP342 `EvalChecksigTapscript`.
+/// 132-byte P-521 signatures use sighash `0x00`. A 133rd byte of `0x00` is invalid.
+fn parse_p521_tapscript_sig(sig_bytes: &[u8]) -> Option<(&[u8], u8)> {
+    match sig_bytes.len() {
+        132 => Some((sig_bytes, crate::taproot::SIGHASH_DEFAULT)),
+        133 => {
+            let hashtype = sig_bytes[132];
+            if hashtype == crate::taproot::SIGHASH_DEFAULT {
+                return None;
+            }
+            Some((&sig_bytes[..132], hashtype))
+        }
+        _ => None,
+    }
+}
+
+/// BIP342 `EvalChecksigTapscript`, plus bip-p521-tapscript 66-byte keys when `SCRIPT_VERIFY_P521`.
 /// `Ok(None)` fails the script. `Ok(Some(success))` is the signature success bit.
 fn eval_checksig_tapscript(
     ctx: &context::ScriptContext<'_>,
@@ -7461,10 +7532,18 @@ fn eval_checksig_tapscript(
     pubkey_bytes: &[u8],
 ) -> Result<Option<bool>> {
     const VALIDATION_WEIGHT_PER_SIGOP: i64 = 50;
+    const VALIDATION_WEIGHT_P521: i64 = 201;
+    let p521_key =
+        (flags & crate::script::flags::SCRIPT_VERIFY_P521) != 0 && pubkey_bytes.len() == 66;
     let success = !signature_bytes.is_empty();
     if success {
         if let Some(weight) = ctx.tapscript_validation_weight {
-            let left = weight.get() - VALIDATION_WEIGHT_PER_SIGOP;
+            let cost = if p521_key {
+                VALIDATION_WEIGHT_P521
+            } else {
+                VALIDATION_WEIGHT_PER_SIGOP
+            };
+            let left = weight.get() - cost;
             weight.set(left);
             if left < 0 {
                 return Ok(None);
@@ -7516,7 +7595,7 @@ fn eval_checksig_tapscript(
                 codesep_pos,
                 sighash_byte,
                 ctx.taproot_annex_hash,
-                0x00u8,
+                crate::taproot::TAPROOT_KEY_VERSION_SCHNORR,
                 ctx.bip341_hashes_cache,
             )?
         };
@@ -7538,6 +7617,49 @@ fn eval_checksig_tapscript(
             crate::secp256k1_backend::verify_schnorr(&sig_bytes, &sighash, &pk).unwrap_or(false)
         };
         if !is_valid {
+            return Ok(None);
+        }
+        return Ok(Some(true));
+    }
+    if p521_key {
+        if !success {
+            return Ok(Some(false));
+        }
+        let Some((sig_bytes, sighash_byte)) = parse_p521_tapscript_sig(signature_bytes) else {
+            return Ok(None);
+        };
+        let Some(tapscript) = ctx.tapscript_for_sighash else {
+            return Ok(None);
+        };
+        let codesep_pos = ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff);
+        let tapleaf_hash = match ctx.tapleaf_hash_cache {
+            Some(cell) => *cell.get_or_init(|| {
+                crate::secp256k1_backend::tap_leaf_hash(
+                    crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
+                    tapscript,
+                )
+            }),
+            None => crate::secp256k1_backend::tap_leaf_hash(
+                crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
+                tapscript,
+            ),
+        };
+        let sighash = match crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
+            ctx.tx,
+            ctx.input_index,
+            ctx.prevout_values,
+            ctx.prevout_script_pubkeys,
+            &tapleaf_hash,
+            codesep_pos,
+            sighash_byte,
+            ctx.taproot_annex_hash,
+            crate::p521::TAPSCRIPT_KEY_VERSION,
+            ctx.bip341_hashes_cache,
+        ) {
+            Ok(h) => h,
+            Err(_) => return Ok(None),
+        };
+        if !crate::p521::verify_packed66_schnorr(&sighash, sig_bytes, pubkey_bytes) {
             return Ok(None);
         }
         return Ok(Some(true));
@@ -7601,11 +7723,11 @@ fn eval_checkshrincs(
     // Exact SHRINCS signature size S from indicator byte, with optional trailing hash_type byte.
     let expected_len = crate::shrincs::signature_size(indicator);
     let (raw_sig, sighash_byte) = if signature_bytes.len() == expected_len {
-        (signature_bytes, 0x00u8)
+        (signature_bytes, crate::taproot::SIGHASH_DEFAULT)
     } else if signature_bytes.len() == expected_len + 1 {
         let ht = signature_bytes[expected_len];
         // Explicit SIGHASH_DEFAULT (0x00) is invalid.
-        if ht == 0x00 || !(ht <= 0x03 || (0x81..=0x83).contains(&ht)) {
+        if ht == crate::taproot::SIGHASH_DEFAULT || !crate::taproot::is_valid_taproot_sighash(ht) {
             return Ok(None);
         }
         (&signature_bytes[..expected_len], ht)
@@ -7641,7 +7763,7 @@ fn eval_checkshrincs(
             codesep_pos,
             sighash_byte,
             ctx.taproot_annex_hash,
-            0x03u8,
+            crate::shrincs::TAPSCRIPT_KEY_VERSION,
             ctx.bip341_hashes_cache,
         ) {
             Ok(h) => h,
@@ -7651,6 +7773,111 @@ fn eval_checkshrincs(
     let mut pk = [0u8; SHRINCS_PUBKEY_SIZE];
     pk.copy_from_slice(pubkey_bytes);
     if !crate::shrincs::verify_cached(&sighash, raw_sig, crate::shrincs::TAPSCRIPT_CONTEXT, &pk) {
+        return Ok(None);
+    }
+    Ok(Some(true))
+}
+
+/// CHECKSIGMUX `OP_CHECKSIG` / `VERIFY` / `ADD` in leaf `0xc2`.
+///
+/// Mirrors R4 `op_check_sig_multiplex` (`interpreter.ipp`, lock `64c5e405`).
+/// S10 governs signature encoding: 65-byte BIP340 with nonzero `hash_type`.
+/// Sigops are debited after verification, and only for defined flags.
+fn eval_checksig_csmux(
+    ctx: &context::ScriptContext<'_>,
+    flags: u32,
+    signature_bytes: &[u8],
+    pubkey_bytes: &[u8],
+) -> Result<Option<bool>> {
+    use crate::constants::{
+        SHRINCS_PUBKEY_SIZE, SHRINCS_STATELESS_INDICATOR, VALIDATION_WEIGHT_SHRINCS_STATEFUL,
+        VALIDATION_WEIGHT_SHRINCS_STATELESS,
+    };
+    use crate::csmux::{COST_SCHNORR, FLAG_SCHNORR, FLAG_SHRINCS};
+
+    if pubkey_bytes.is_empty() {
+        return Ok(None);
+    }
+    if signature_bytes.is_empty() {
+        return Ok(Some(false));
+    }
+
+    let scheme = pubkey_bytes[0];
+    let pubkey_data = &pubkey_bytes[1..];
+    let schnorr = scheme == FLAG_SCHNORR;
+    let shrincs =
+        scheme == FLAG_SHRINCS && (flags & crate::script::flags::SCRIPT_VERIFY_PANIC) != 0;
+    if !schnorr && !shrincs {
+        // Reserved flag: non-empty signature succeeds at zero sigops cost.
+        return Ok(Some(true));
+    }
+
+    let Some((sig_data, sighash_byte)) = crate::csmux::split_csmux_signature(signature_bytes)
+    else {
+        return Ok(None);
+    };
+
+    let Some(tapscript) = ctx.tapscript_for_sighash else {
+        return Ok(None);
+    };
+    let codesep_pos = ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff);
+    let leaf_version = ctx.sigversion.tapleaf_version();
+    let tapleaf_hash = match ctx.tapleaf_hash_cache {
+        Some(cell) => {
+            *cell.get_or_init(|| crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript))
+        }
+        None => crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript),
+    };
+    let sighash = match crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
+        ctx.tx,
+        ctx.input_index,
+        ctx.prevout_values,
+        ctx.prevout_script_pubkeys,
+        &tapleaf_hash,
+        codesep_pos,
+        sighash_byte,
+        ctx.taproot_annex_hash,
+        scheme,
+        ctx.bip341_hashes_cache,
+    ) {
+        Ok(h) => h,
+        Err(_) => return Ok(None),
+    };
+
+    let verified = if schnorr {
+        if pubkey_data.len() != 32 || sig_data.len() != 64 {
+            false
+        } else {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(pubkey_data);
+            let mut sig = [0u8; 64];
+            sig.copy_from_slice(sig_data);
+            crate::secp256k1_backend::verify_schnorr(&sig, &sighash, &pk).unwrap_or(false)
+        }
+    } else if pubkey_data.len() != SHRINCS_PUBKEY_SIZE {
+        false
+    } else {
+        let mut pk = [0u8; SHRINCS_PUBKEY_SIZE];
+        pk.copy_from_slice(pubkey_data);
+        crate::shrincs::verify_cached(&sighash, sig_data, crate::shrincs::TAPSCRIPT_CONTEXT, &pk)
+    };
+
+    // R4 charges from endorsement.front(), the first byte of signature_data || hash_type.
+    let cost = if schnorr {
+        COST_SCHNORR
+    } else if signature_bytes[0] == SHRINCS_STATELESS_INDICATOR {
+        VALIDATION_WEIGHT_SHRINCS_STATELESS
+    } else {
+        VALIDATION_WEIGHT_SHRINCS_STATEFUL
+    };
+    if let Some(weight) = ctx.tapscript_validation_weight {
+        let left = weight.get() - cost;
+        weight.set(left);
+        if left < 0 {
+            return Ok(None);
+        }
+    }
+    if !verified {
         return Ok(None);
     }
     Ok(Some(true))
@@ -7914,6 +8141,15 @@ fn execute_opcode_with_context_full(
                 let pubkey_bytes = stack.pop().unwrap();
                 let signature_bytes = stack.pop().unwrap();
 
+                if sigversion == SigVersion::Checksigmux {
+                    return match eval_checksig_csmux(ctx, flags, &signature_bytes, &pubkey_bytes)? {
+                        None => Ok(false),
+                        Some(ok) => {
+                            stack.push(to_stack_element(script_bool_bytes(ok)));
+                            Ok(true)
+                        }
+                    };
+                }
                 if sigversion == SigVersion::Tapscript {
                     return match eval_checksig_tapscript(
                         ctx,
@@ -7949,8 +8185,15 @@ fn execute_opcode_with_context_full(
                 // witness v0 key, fail the script before the false result can be dropped.
                 if signature_bytes.is_empty() {
                     let compressed_or_uncompressed = matches!(
-                        (pubkey_bytes.first(), pubkey_bytes.len()),
-                        (Some(0x04), 65) | (Some(0x02 | 0x03), 33)
+                        (pubkey_bytes.first().copied(), pubkey_bytes.len()),
+                        (Some(SECP256K1_PUBKEY_UNCOMPRESSED), 65)
+                            | (
+                                Some(
+                                    SECP256K1_PUBKEY_COMPRESSED_EVEN
+                                        | SECP256K1_PUBKEY_COMPRESSED_ODD
+                                ),
+                                33
+                            )
                     );
                     if flags & flags::SCRIPT_VERIFY_STRICTENC != 0 && !compressed_or_uncompressed {
                         return Err(ConsensusError::ScriptErrorWithCode {
@@ -7961,7 +8204,8 @@ fn execute_opcode_with_context_full(
                     if sigversion == SigVersion::WitnessV0
                         && flags & flags::SCRIPT_VERIFY_WITNESS_PUBKEYTYPE != 0
                         && !(pubkey_bytes.len() == 33
-                            && (pubkey_bytes[0] == 0x02 || pubkey_bytes[0] == 0x03))
+                            && (pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_EVEN
+                                || pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_ODD))
                     {
                         return Err(ConsensusError::ScriptErrorWithCode {
                             code: ScriptErrorCode::WitnessPubkeyType,
@@ -8000,6 +8244,12 @@ fn execute_opcode_with_context_full(
                 let pubkey_bytes = stack.pop().unwrap();
                 let signature_bytes = stack.pop().unwrap();
 
+                if sigversion == SigVersion::Checksigmux {
+                    return match eval_checksig_csmux(ctx, flags, &signature_bytes, &pubkey_bytes)? {
+                        Some(true) => Ok(true),
+                        _ => Ok(false),
+                    };
+                }
                 if sigversion == SigVersion::Tapscript {
                     return match eval_checksig_tapscript(
                         ctx,
@@ -8070,7 +8320,9 @@ fn execute_opcode_with_context_full(
             }
             let n = script_num_decode(&n_bytes, 4)?;
 
-            let checksig_res = {
+            let checksig_res = if sigversion == SigVersion::Checksigmux {
+                eval_checksig_csmux(ctx, flags, &signature_bytes, &pubkey_bytes)?
+            } else {
                 #[cfg(feature = "p2mr-delving")]
                 {
                     if matches!(sigversion, SigVersion::P2mrPqc | SigVersion::P2mrEcc) {
@@ -8437,7 +8689,8 @@ fn execute_opcode_with_context_full(
                     if sigversion == SigVersion::WitnessV0
                         && flags & crate::script::flags::SCRIPT_VERIFY_WITNESS_PUBKEYTYPE != 0
                         && !(pubkey_bytes.len() == 33
-                            && (pubkey_bytes[0] == 0x02 || pubkey_bytes[0] == 0x03))
+                            && (pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_EVEN
+                                || pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_ODD))
                     {
                         return Err(ConsensusError::ScriptErrorWithCode {
                             code: ScriptErrorCode::WitnessPubkeyType,
@@ -8485,7 +8738,8 @@ fn execute_opcode_with_context_full(
                     if sigversion == SigVersion::WitnessV0
                         && flags & crate::script::flags::SCRIPT_VERIFY_WITNESS_PUBKEYTYPE != 0
                         && !(pubkey_bytes.len() == 33
-                            && (pubkey_bytes[0] == 0x02 || pubkey_bytes[0] == 0x03))
+                            && (pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_EVEN
+                                || pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_ODD))
                     {
                         return Err(ConsensusError::ScriptErrorWithCode {
                             code: ScriptErrorCode::WitnessPubkeyType,

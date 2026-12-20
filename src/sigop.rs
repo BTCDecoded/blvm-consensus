@@ -361,13 +361,14 @@ fn input_witness_sigops(
     witness: Option<&Witness>,
     flags: u32,
 ) -> u64 {
-    if flags & 0x800 == 0 {
+    if flags & crate::script::flags::SCRIPT_VERIFY_WITNESS == 0 {
         return 0;
     }
     if is_version_zero_witness_program(script_pubkey) {
         return witness_program_sigops(script_pubkey, witness);
     }
-    if flags & 0x01 != 0 && is_pay_to_script_hash(script_pubkey) {
+    if flags & crate::script::flags::SCRIPT_VERIFY_P2SH != 0 && is_pay_to_script_hash(script_pubkey)
+    {
         if let Some(redeem) = extract_redeem_script_from_scriptsig(script_sig) {
             return witness_program_sigops(redeem, witness);
         }
@@ -509,7 +510,7 @@ pub fn get_transaction_sigop_cost_with_utxos(
         return Ok(total_cost);
     }
 
-    if (flags & 0x01) != 0 {
+    if (flags & crate::script::flags::SCRIPT_VERIFY_P2SH) != 0 {
         let mut p2sh_count = 0u32;
         for (input, utxo_opt) in tx.inputs.iter().zip(utxos.iter()) {
             if let Some(utxo) = utxo_opt {
@@ -562,7 +563,7 @@ pub fn get_transaction_sigop_cost_with_witness_slices<U: UtxoLookup>(
     }
 
     // P2SH sigops × witness scale factor (if P2SH enabled)
-    if (flags & 0x01) != 0 {
+    if (flags & crate::script::flags::SCRIPT_VERIFY_P2SH) != 0 {
         // SCRIPT_VERIFY_P2SH flag enabled
         let p2sh_count = get_p2sh_sigop_count(tx, utxo_lookup)? as u64;
         total_cost = total_cost.saturating_add(p2sh_count.saturating_mul(WITNESS_SCALE_FACTOR));
@@ -602,13 +603,14 @@ fn input_witness_sigops_ref(
     witness: Option<blvm_primitives::WitnessStackRef<'_>>,
     flags: u32,
 ) -> u64 {
-    if flags & 0x800 == 0 {
+    if flags & crate::script::flags::SCRIPT_VERIFY_WITNESS == 0 {
         return 0;
     }
     if is_version_zero_witness_program(script_pubkey) {
         return witness_program_sigops_ref(script_pubkey, witness);
     }
-    if flags & 0x01 != 0 && is_pay_to_script_hash(script_pubkey) {
+    if flags & crate::script::flags::SCRIPT_VERIFY_P2SH != 0 && is_pay_to_script_hash(script_pubkey)
+    {
         if let Some(redeem) = extract_redeem_script_from_scriptsig(script_sig) {
             return witness_program_sigops_ref(redeem, witness);
         }
@@ -707,7 +709,7 @@ pub(crate) fn get_transaction_sigop_cost_with_utxos_ref(
     if tx.is_coinbase() {
         return Ok(total_cost);
     }
-    if (flags & 0x01) != 0 {
+    if (flags & crate::script::flags::SCRIPT_VERIFY_P2SH) != 0 {
         let mut p2sh_count = 0u32;
         for (input, utxo_opt) in tx.inputs().zip(utxos.iter()) {
             if let Some(utxo) = utxo_opt {
@@ -749,7 +751,7 @@ pub(crate) fn get_transaction_sigop_cost_ref<U: UtxoLookup>(
     if tx.is_coinbase() {
         return Ok(total_cost);
     }
-    if (flags & 0x01) != 0 {
+    if (flags & crate::script::flags::SCRIPT_VERIFY_P2SH) != 0 {
         let p2sh_count = get_p2sh_sigop_count_ref(tx, utxo_lookup)? as u64;
         total_cost = total_cost.saturating_add(p2sh_count.saturating_mul(WITNESS_SCALE_FACTOR));
     }

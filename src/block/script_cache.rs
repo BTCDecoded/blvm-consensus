@@ -5,9 +5,12 @@
 
 use crate::activation::{ForkActivationTable, IsForkActive};
 use crate::opcodes::*;
+#[cfg(feature = "ctv")]
+use crate::script::flags::SCRIPT_VERIFY_DEFAULT_CHECK_TEMPLATE_VERIFY_HASH;
 use crate::script::flags::{
-    SCRIPT_VERIFY_CHECKSHRINCS, SCRIPT_VERIFY_P2MR, SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_TAPROOT,
-    SCRIPT_VERIFY_WITNESS,
+    SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, SCRIPT_VERIFY_CHECKSEQUENCEVERIFY,
+    SCRIPT_VERIFY_CHECKSHRINCS, SCRIPT_VERIFY_DERSIG, SCRIPT_VERIFY_NULLDUMMY, SCRIPT_VERIFY_P2MR,
+    SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_P521, SCRIPT_VERIFY_TAPROOT, SCRIPT_VERIFY_WITNESS,
 };
 use crate::segwit::{Witness, is_segwit_transaction};
 use crate::transaction::is_coinbase;
@@ -36,28 +39,28 @@ pub(crate) fn calculate_base_script_flags_for_block(
     let mut flags: u32 = 0;
 
     if activation.is_fork_active(ForkId::Bip16, height) {
-        flags |= 0x01; // SCRIPT_VERIFY_P2SH
+        flags |= SCRIPT_VERIFY_P2SH;
     }
     // BIP66: strict DER for ECDSA signatures only. Adds SCRIPT_VERIFY_DERSIG here —
     // not SCRIPT_VERIFY_STRICTENC or SCRIPT_VERIFY_LOW_S
     // (those are standardness / mempool policy; legacy blocks may contain high-S sigs).
     if activation.is_fork_active(ForkId::Bip66, height) {
-        flags |= 0x04; // SCRIPT_VERIFY_DERSIG
+        flags |= SCRIPT_VERIFY_DERSIG;
     }
     if activation.is_fork_active(ForkId::Bip65, height) {
-        flags |= 0x200; // CHECKLOCKTIMEVERIFY
+        flags |= SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY;
     }
     // BIP112 (CSV): CHECKSEQUENCEVERIFY at CSV deployment height (mainnet 419328).
     if activation.is_fork_active(ForkId::Bip112, height) {
-        flags |= 0x400; // SCRIPT_VERIFY_CHECKSEQUENCEVERIFY
+        flags |= SCRIPT_VERIFY_CHECKSEQUENCEVERIFY;
     }
     // BIP147 NULLDUMMY: enabled at SegWit deployment height (same as BIP147 on mainnet).
     if activation.is_fork_active(ForkId::Bip147, height) {
-        flags |= 0x10; // SCRIPT_VERIFY_NULLDUMMY
+        flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
     #[cfg(feature = "ctv")]
     if activation.is_fork_active(ForkId::Ctv, height) {
-        flags |= 0x80000000; // CHECK_TEMPLATE_VERIFY_HASH
+        flags |= SCRIPT_VERIFY_DEFAULT_CHECK_TEMPLATE_VERIFY_HASH;
     }
 
     flags
@@ -103,7 +106,7 @@ fn add_per_tx_script_flags(
     if activation.is_fork_active(ForkId::SegWit, height)
         && tx_requires_witness_script_flags(tx, has_witness)
     {
-        flags |= 0x800;
+        flags |= SCRIPT_VERIFY_WITNESS;
     }
     flags
 }
@@ -179,7 +182,7 @@ pub fn script_flag_exceptions_lookup(block_hash: &Hash, network: Network) -> Opt
             if block_hash == &*MAINNET_SCRIPT_FLAG_EXCEPTION_BIP16 {
                 Some(0)
             } else if block_hash == &*MAINNET_SCRIPT_FLAG_EXCEPTION_TAPROOT {
-                Some(0x01 | 0x800) // SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS
+                Some(SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS)
             } else {
                 None
             }
@@ -216,22 +219,24 @@ pub fn get_block_script_verify_flags_core(
         flags = v;
     }
     if activation.is_fork_active(ForkId::Bip66, height) {
-        flags |= 0x04; // SCRIPT_VERIFY_DERSIG
+        flags |= SCRIPT_VERIFY_DERSIG;
     }
     if activation.is_fork_active(ForkId::Bip65, height) {
-        flags |= 0x200; // CHECKLOCKTIMEVERIFY
+        flags |= SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY;
     }
     if activation.is_fork_active(ForkId::Bip112, height) {
-        flags |= 0x400; // CHECKSEQUENCEVERIFY
+        flags |= SCRIPT_VERIFY_CHECKSEQUENCEVERIFY;
     }
     if activation.is_fork_active(ForkId::Bip147, height) {
-        flags |= 0x10; // NULLDUMMY (SegWit deployment)
+        flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
     #[cfg(feature = "ctv")]
     if activation.is_fork_active(ForkId::Ctv, height) {
-        flags |= 0x80000000;
+        flags |= SCRIPT_VERIFY_DEFAULT_CHECK_TEMPLATE_VERIFY_HASH;
     }
     flags |= hashcover_script_flags(height, activation);
+    flags |= hashstone_script_flags(height, activation);
+    flags |= panic_script_flags(height, activation);
     #[cfg(feature = "p2mr-delving")]
     if activation.is_p2mr_delving_active(height) {
         flags |= crate::script::flags::SCRIPT_VERIFY_P2MR_DELVING;
@@ -245,6 +250,33 @@ pub fn get_block_script_verify_flags_core(
 pub fn hashcover_script_flags(height: u64, activation: &impl IsForkActive) -> u32 {
     if activation.is_hashcover_active(height) {
         SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_CHECKSHRINCS
+    } else {
+        0
+    }
+}
+
+/// Script verification flag enabled by Hashstone (`SCRIPT_VERIFY_P521`) when active at
+/// `height`, or `0` when inactive. Hashstone also enables Hashcover flags via
+/// [`hashcover_script_flags`].
+#[inline]
+pub fn hashstone_script_flags(height: u64, activation: &impl IsForkActive) -> u32 {
+    if activation.is_hashstone_active(height) {
+        SCRIPT_VERIFY_P521
+    } else {
+        0
+    }
+}
+
+/// Script verification flags enabled by PANIC (`SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_CSMUX |
+/// SCRIPT_VERIFY_PANIC`) when active at `height`, or `0` when inactive.
+///
+/// PANIC deploys BIP360 with CHECKSIGMUX. It does not set `SCRIPT_VERIFY_CHECKSHRINCS`.
+#[inline]
+pub fn panic_script_flags(height: u64, activation: &impl IsForkActive) -> u32 {
+    if activation.is_panic_active(height) {
+        crate::script::flags::SCRIPT_VERIFY_P2MR
+            | crate::script::flags::SCRIPT_VERIFY_CSMUX
+            | crate::script::flags::SCRIPT_VERIFY_PANIC
     } else {
         0
     }
@@ -485,7 +517,7 @@ pub(super) fn compute_bip143_and_precomp(
                     j,
                     &script_code,
                     amount,
-                    0x01,
+                    crate::taproot::SIGHASH_ALL,
                     Some(&bip),
                 ) {
                     precomp[j] = Some(h);
@@ -570,7 +602,8 @@ mod script_flag_exceptions_tests {
     use crate::activation::ForkActivationTable;
     use crate::crypto::OptimizedSha256;
     use crate::script::flags::{
-        SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_TAPROOT, SCRIPT_VERIFY_WITNESS,
+        SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, SCRIPT_VERIFY_CHECKSEQUENCEVERIFY, SCRIPT_VERIFY_DERSIG,
+        SCRIPT_VERIFY_NULLDUMMY, SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_TAPROOT, SCRIPT_VERIFY_WITNESS,
         SCRIPT_VERIFY_WITNESS_PUBKEYTYPE,
     };
     use crate::serialization::block::{deserialize_block_header, serialize_block_header};
@@ -596,7 +629,7 @@ mod script_flag_exceptions_tests {
             hash_from_rpc_hex("0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad");
         assert_eq!(
             script_flag_exceptions_lookup(&h, Network::Mainnet),
-            Some(0x01 | 0x800)
+            Some(SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS)
         );
     }
 
@@ -677,10 +710,10 @@ mod script_flag_exceptions_tests {
             0,
             "pre-segwit height still has WITNESS"
         );
-        assert_ne!(flags & 0x04, 0, "DERSIG");
-        assert_ne!(flags & 0x200, 0, "CLTV");
-        assert_ne!(flags & 0x400, 0, "CSV");
-        assert_ne!(flags & 0x10, 0, "NULLDUMMY");
+        assert_ne!(flags & SCRIPT_VERIFY_DERSIG, 0, "DERSIG");
+        assert_ne!(flags & SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, 0, "CLTV");
+        assert_ne!(flags & SCRIPT_VERIFY_CHECKSEQUENCEVERIFY, 0, "CSV");
+        assert_ne!(flags & SCRIPT_VERIFY_NULLDUMMY, 0, "NULLDUMMY");
     }
 
     #[test]
@@ -690,12 +723,18 @@ mod script_flag_exceptions_tests {
             hash_from_rpc_hex("00000000000002dc756eebf4f49723ed8d30cc28a5f108eb94b1ba88ac4f9c22");
         assert_eq!(script_flag_exceptions_lookup(&h, Network::Mainnet), Some(0));
         let flags = get_block_script_verify_flags_core(&h, 800_000, &table, Network::Mainnet);
-        let deployment_mask = 0x04 | 0x200 | 0x400 | 0x10;
-        assert_eq!(flags & 0x8801, 0);
+        let deployment_mask = SCRIPT_VERIFY_DERSIG
+            | SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY
+            | SCRIPT_VERIFY_CHECKSEQUENCEVERIFY
+            | SCRIPT_VERIFY_NULLDUMMY;
+        assert_eq!(
+            flags & (SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_WITNESS_PUBKEYTYPE),
+            0
+        );
         assert_eq!(flags & deployment_mask, deployment_mask);
-        assert_eq!(flags & 0x800, 0);
-        assert_eq!(flags & 0x8000, 0);
-        assert_eq!(flags & 0x01, 0);
+        assert_eq!(flags & SCRIPT_VERIFY_WITNESS, 0);
+        assert_eq!(flags & SCRIPT_VERIFY_WITNESS_PUBKEYTYPE, 0);
+        assert_eq!(flags & SCRIPT_VERIFY_P2SH, 0);
     }
 
     #[test]
@@ -704,10 +743,13 @@ mod script_flag_exceptions_tests {
         let h =
             hash_from_rpc_hex("0000000000000000000f14c35b2d841e986ab5441de8c585d5ffe55ea1e395ad");
         let flags = get_block_script_verify_flags_core(&h, 800_000, &table, Network::Mainnet);
-        assert_eq!(flags & 0x8801, 0x801);
-        assert_eq!(flags & 0x8000, 0);
-        assert_ne!(flags & 0x800, 0);
-        assert_ne!(flags & 0x04, 0);
+        assert_eq!(
+            flags & (SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_WITNESS_PUBKEYTYPE),
+            SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS
+        );
+        assert_eq!(flags & SCRIPT_VERIFY_WITNESS_PUBKEYTYPE, 0);
+        assert_ne!(flags & SCRIPT_VERIFY_WITNESS, 0);
+        assert_ne!(flags & SCRIPT_VERIFY_DERSIG, 0);
     }
 }
 

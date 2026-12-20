@@ -55,11 +55,11 @@ where
 // ---------- core verifier ----------
 
 pub(crate) fn reject_strictenc(flags: u32, sighash_byte: u8, pubkey_bytes: &[u8]) -> Result<()> {
-    if flags & 0x02 == 0 {
+    if flags & super::flags::SCRIPT_VERIFY_STRICTENC == 0 {
         return Ok(());
     }
-    let base_sighash = sighash_byte & !0x80;
-    if !(0x01..=0x03).contains(&base_sighash) {
+    let base_sighash = sighash_byte & !crate::taproot::SIGHASH_ANYONECANPAY;
+    if !(crate::taproot::SIGHASH_ALL..=crate::taproot::SIGHASH_SINGLE).contains(&base_sighash) {
         return Err(crate::error::ConsensusError::ScriptErrorWithCode {
             code: crate::error::ScriptErrorCode::SigHashType,
             message: "undefined sighash type under STRICTENC".into(),
@@ -70,12 +70,14 @@ pub(crate) fn reject_strictenc(flags: u32, sighash_byte: u8, pubkey_bytes: &[u8]
 }
 
 pub(crate) fn reject_strictenc_pubkey(flags: u32, pubkey_bytes: &[u8]) -> Result<()> {
-    if flags & 0x02 == 0 {
+    if flags & super::flags::SCRIPT_VERIFY_STRICTENC == 0 {
         return Ok(());
     }
-    let compressed =
-        pubkey_bytes.len() == 33 && (pubkey_bytes[0] == 0x02 || pubkey_bytes[0] == 0x03);
-    let uncompressed = pubkey_bytes.len() == 65 && pubkey_bytes[0] == 0x04;
+    let compressed = pubkey_bytes.len() == 33
+        && (pubkey_bytes[0] == crate::SECP256K1_PUBKEY_COMPRESSED_EVEN
+            || pubkey_bytes[0] == crate::SECP256K1_PUBKEY_COMPRESSED_ODD);
+    let uncompressed =
+        pubkey_bytes.len() == 65 && pubkey_bytes[0] == crate::SECP256K1_PUBKEY_UNCOMPRESSED;
     if !compressed && !uncompressed {
         return Err(crate::error::ConsensusError::ScriptErrorWithCode {
             code: crate::error::ScriptErrorCode::PubkeyType,
@@ -88,7 +90,7 @@ pub(crate) fn reject_strictenc_pubkey(flags: u32, pubkey_bytes: &[u8]) -> Result
 /// STRICTENC requires a DER signature and a defined hashtype. An empty signature
 /// is a failed check, not an encoding error.
 pub(crate) fn reject_strictenc_signature(flags: u32, signature_bytes: &[u8]) -> Result<()> {
-    if flags & 0x02 == 0 || signature_bytes.is_empty() {
+    if flags & super::flags::SCRIPT_VERIFY_STRICTENC == 0 || signature_bytes.is_empty() {
         return Ok(());
     }
     if !crate::bip_validation::is_strict_der(signature_bytes)? {
@@ -98,8 +100,8 @@ pub(crate) fn reject_strictenc_signature(flags: u32, signature_bytes: &[u8]) -> 
         });
     }
     let sighash_byte = signature_bytes[signature_bytes.len() - 1];
-    let base_sighash = sighash_byte & !0x80;
-    if !(0x01..=0x03).contains(&base_sighash) {
+    let base_sighash = sighash_byte & !crate::taproot::SIGHASH_ANYONECANPAY;
+    if !(crate::taproot::SIGHASH_ALL..=crate::taproot::SIGHASH_SINGLE).contains(&base_sighash) {
         return Err(crate::error::ConsensusError::ScriptErrorWithCode {
             code: crate::error::ScriptErrorCode::SigHashType,
             message: "undefined sighash type under STRICTENC".into(),
@@ -136,7 +138,9 @@ pub(crate) fn verify_signature(
     // The flag is the decision. BIP66's height gate belongs to the caller that
     // sets SCRIPT_VERIFY_DERSIG. Checking the height again drops the flag at
     // regtest height 0, where the buried deployment has not started.
-    if flags & 0x04 != 0 && !crate::bip_validation::is_strict_der(signature_bytes)? {
+    if flags & super::flags::SCRIPT_VERIFY_DERSIG != 0
+        && !crate::bip_validation::is_strict_der(signature_bytes)?
+    {
         return Err(crate::error::ConsensusError::ScriptErrorWithCode {
             code: crate::error::ScriptErrorCode::SigDer,
             message: "non-DER signature".into(),
@@ -147,13 +151,15 @@ pub(crate) fn verify_signature(
 
     if (flags & super::flags::SCRIPT_VERIFY_WITNESS_PUBKEYTYPE) != 0
         && sigversion == SigVersion::WitnessV0
-        && !(pubkey_bytes.len() == 33 && (pubkey_bytes[0] == 0x02 || pubkey_bytes[0] == 0x03))
+        && !(pubkey_bytes.len() == 33
+            && (pubkey_bytes[0] == crate::SECP256K1_PUBKEY_COMPRESSED_EVEN
+                || pubkey_bytes[0] == crate::SECP256K1_PUBKEY_COMPRESSED_ODD))
     {
         return Ok(false);
     }
 
-    let strict_der = flags & 0x04 != 0;
-    let enforce_low_s = flags & 0x08 != 0;
+    let strict_der = flags & super::flags::SCRIPT_VERIFY_DERSIG != 0;
+    let enforce_low_s = flags & super::flags::SCRIPT_VERIFY_LOW_S != 0;
 
     #[cfg(feature = "blvm-secp256k1")]
     {
