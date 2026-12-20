@@ -356,9 +356,9 @@ pub fn connect_block_ibd_flat_with_undo<'a>(
 /// without materializing `BlockUndoLog` or `UtxoDelta`.
 ///
 /// Executes the exact same consensus validation rules as [`connect_block_ibd_flat_with_undo`]
-/// while skipping `undo_log_from_overlay`, `UtxoDelta` return, and (when `bip30_index` is
-/// inactive or absent) non-intra-block `UtxoOverlay::additions` allocations. Intended for
-/// historical IBD heights below the reorg undo horizon.
+/// while skipping `undo_log_from_overlay`, `UtxoDelta` return, and non-intra-block
+/// `UtxoOverlay::additions` allocations (updating `bip30_index` directly from unspent
+/// output counts when active). Intended for historical IBD heights below the reorg undo horizon.
 #[cfg_attr(feature = "spec-lock", spec_locked("5.3", "ConnectBlock"))]
 #[allow(clippy::too_many_arguments)]
 pub fn connect_block_ibd_flat<'a>(

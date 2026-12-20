@@ -546,7 +546,7 @@ struct ProductionTxIn<'a, 'b> {
     )>,
     segwit_active: bool,
     skip_signatures: bool,
-    skip_unspent_additions: bool,
+    intra_filter: Option<&'b crate::utxo_overlay::IntraBlockSpendFilter>,
     time_context: Option<crate::types::TimeContext>,
     total_fees: i64,
     total_sigop_cost: u64,
@@ -574,7 +574,7 @@ fn validate_production_transactions<'a, 'b>(
         mut overlay_for_delta,
         segwit_active,
         skip_signatures,
-        skip_unspent_additions,
+        intra_filter,
         time_context,
         mut total_fees,
         mut total_sigop_cost,
@@ -619,14 +619,7 @@ fn validate_production_transactions<'a, 'b>(
         // This allows transactions to spend outputs from earlier transactions in the same block
         // UtxoOverlay is O(1) creation vs O(n) clone of the full UTXO set
         // Pre-allocate overlay with capacity (computed above)
-        let intra_filter = if skip_unspent_additions {
-            Some(crate::utxo_overlay::IntraBlockSpendFilter::from_block(
-                block, tx_ids,
-            ))
-        } else {
-            None
-        };
-        let overlay_add_cap = match &intra_filter {
+        let overlay_add_cap = match intra_filter {
             Some(f) => f.len(),
             None => estimated_outputs.max(100),
         };
@@ -1087,7 +1080,7 @@ fn validate_production_transactions<'a, 'b>(
                         tx_id,
                         height,
                         ibd_output_cache_ref,
-                        intra_filter.as_ref(),
+                        intra_filter,
                     );
                     queue_results[loop_idx] = Some(Ok((ValidationResult::Valid, fee, true)));
                     continue;
@@ -1183,7 +1176,7 @@ fn validate_production_transactions<'a, 'b>(
                             tx_id,
                             height,
                             ibd_output_cache_ref,
-                            intra_filter.as_ref(),
+                            intra_filter,
                         );
                         continue;
                     }
@@ -1255,7 +1248,7 @@ fn validate_production_transactions<'a, 'b>(
                     tx_id,
                     height,
                     ibd_output_cache_ref,
-                    intra_filter.as_ref(),
+                    intra_filter,
                 );
             }
 
@@ -3536,9 +3529,12 @@ pub(crate) fn connect_block_inner_ref<'a>(
     // the fork; the two historical blocks are exempt inside check_bip30.
     let maintain_bip30_index = context.is_fork_active(ForkId::Bip30, height);
     #[cfg(feature = "production")]
-    let skip_unspent_additions = {
-        let need_bip30_additions = maintain_bip30_index && bip30_index.is_some();
-        ibd_mode && !collect_undo && !collect_delta && !need_bip30_additions
+    let intra_filter = if ibd_mode && !collect_undo && !collect_delta {
+        Some(crate::utxo_overlay::IntraBlockSpendFilter::from_block(
+            block, tx_ids,
+        ))
+    } else {
+        None
     };
 
     #[cfg(feature = "production")]
@@ -3558,7 +3554,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
             overlay_for_delta,
             segwit_active,
             skip_signatures,
-            skip_unspent_additions,
+            intra_filter: intra_filter.as_ref(),
             time_context,
             total_fees,
             total_sigop_cost,
@@ -4065,7 +4061,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
                 );
             }
             let mut undo_log = crate::reorganization::BlockUndoLog::new();
-            let bip30_for_merge = if maintain_bip30_index {
+            let mut bip30_for_merge = if maintain_bip30_index {
                 bip30_index
             } else {
                 None
@@ -4077,10 +4073,36 @@ pub(crate) fn connect_block_inner_ref<'a>(
                     &additions_arc,
                     &deletions,
                     &mut utxo_set,
-                    bip30_for_merge,
+                    bip30_for_merge.as_deref_mut(),
                     None,
                     true,
                 );
+                if let (Some(filter), Some(idx)) = (&intra_filter, bip30_for_merge.as_deref_mut()) {
+                    for (ti, tx) in block.txs().enumerate() {
+                        if ti >= tx_ids.len() {
+                            break;
+                        }
+                        let tx_id = tx_ids[ti];
+                        let unspent_skipped = if !filter.needs_tx(&tx_id) {
+                            tx.output_count()
+                        } else {
+                            let mut count = 0usize;
+                            for oi in 0..tx.output_count() {
+                                let op = OutPoint {
+                                    hash: tx_id,
+                                    index: oi as u32,
+                                };
+                                if !filter.needs_outpoint(&op) {
+                                    count += 1;
+                                }
+                            }
+                            count
+                        };
+                        if unspent_skipped > 0 {
+                            *idx.entry(tx_id).or_insert(0) += unspent_skipped;
+                        }
+                    }
+                }
                 if collect_undo {
                     // The scratch set does not hold the spent coins. Read them from the
                     // view the block was validated against. A miss is an error: an empty

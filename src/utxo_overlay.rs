@@ -594,10 +594,11 @@ pub(crate) fn apply_transaction_to_overlay_ref<B: UtxoLookup + ?Sized>(
 /// Filter identifying outputs created within a block that are spent by another
 /// transaction in the same block.
 ///
-/// Used on the IBD no-undo / no-delta fast path (`connect_block_ibd_flat`) when
-/// `Bip30Index` is inactive so `UtxoOverlay::additions` only materializes the small
-/// subset of outputs that intra-block spends can actually look up, while every
-/// input is still marked spent for double-spend detection.
+/// Used on the IBD no-undo / no-delta fast path (`connect_block_ibd_flat`) so
+/// `UtxoOverlay::additions` only materializes the small subset of outputs that
+/// intra-block spends can actually look up, while every input is still marked
+/// spent for double-spend detection and `Bip30Index` is updated directly from
+/// the skipped output counts.
 #[cfg(feature = "production")]
 pub(crate) struct IntraBlockSpendFilter {
     txids: FxHashSet<crate::types::Hash>,
