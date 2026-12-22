@@ -7713,6 +7713,16 @@ fn eval_checksig_tapscript(
                 ));
             }
         };
+        #[cfg(feature = "production")]
+        if let Some(collector) = ctx.schnorr_collector {
+            if !collector.collect_p521_packed66(&sighash, sig_bytes, pubkey_bytes) {
+                return Err(script_fail(
+                    ScriptErrorCode::ChecksigVerify,
+                    "Invalid P-521 signature",
+                ));
+            }
+            return Ok(Some(true));
+        }
         if !crate::p521::verify_packed66_schnorr(&sighash, sig_bytes, pubkey_bytes) {
             return Err(script_fail(
                 ScriptErrorCode::ChecksigVerify,
@@ -8076,6 +8086,8 @@ fn eval_checksig_p2mr_delving(
                 secp_sig,
                 p521_sig,
                 shrincs_sig,
+                #[cfg(feature = "production")]
+                ctx.schnorr_collector,
             ) {
                 return Ok(None);
             }
