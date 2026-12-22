@@ -73,3 +73,79 @@ pub fn decode_packed66(enc: &[u8]) -> bool {
 pub fn verify_packed66_schnorr(message: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
     blvm_secp521r1::schnorr::verify(message, sig, pubkey)
 }
+
+/// Batch-verify Hashstone packed66 signatures.
+///
+/// Same accept/reject result as verifying each triple with
+/// [`verify_packed66_schnorr`]. A length mismatch or an empty-versus-nonempty
+/// disagreement returns false. This is not the Delving batch.
+pub fn verify_packed66_schnorr_batch(
+    messages: &[&[u8]],
+    sigs: &[&[u8]],
+    pubkeys: &[&[u8]],
+) -> bool {
+    blvm_secp521r1::schnorr::verify_batch(messages, sigs, pubkeys)
+}
+
+/// Batch-verify Delving x-only signatures.
+///
+/// Same accept/reject result as verifying each triple with [`verify_schnorr`].
+/// This is not the Hashstone packed66 batch.
+pub fn verify_schnorr_batch(messages: &[&[u8]], sigs: &[&[u8]], pubkeys: &[&[u8]]) -> bool {
+    blvm_secp521r1::delving::verify_batch(messages, sigs, pubkeys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secret(tag: u8) -> [u8; 66] {
+        let mut sk = [0u8; 66];
+        sk[1] = tag;
+        sk[65] = tag.wrapping_add(3);
+        sk
+    }
+
+    #[test]
+    fn packed66_batch_matches_single_verify() {
+        let msg_a = b"p521-batch-a";
+        let msg_b = b"p521-batch-b";
+        let sk_a = secret(1);
+        let sk_b = secret(2);
+        let pk_a = blvm_secp521r1::schnorr::pubkey_from_secret(&sk_a).unwrap();
+        let pk_b = blvm_secp521r1::schnorr::pubkey_from_secret(&sk_b).unwrap();
+        let sig_a = blvm_secp521r1::schnorr::sign(msg_a, &sk_a, &[9u8; 32]).unwrap();
+        let sig_b = blvm_secp521r1::schnorr::sign(msg_b, &sk_b, &[8u8; 32]).unwrap();
+        assert!(verify_packed66_schnorr(msg_a, &sig_a, &pk_a));
+        assert!(verify_packed66_schnorr(msg_b, &sig_b, &pk_b));
+        assert!(verify_packed66_schnorr_batch(
+            &[msg_a, msg_b],
+            &[&sig_a, &sig_b],
+            &[&pk_a, &pk_b],
+        ));
+        let mut bad = sig_b;
+        bad[131] ^= 1;
+        assert!(!verify_packed66_schnorr_batch(
+            &[msg_a, msg_b],
+            &[&sig_a, &bad],
+            &[&pk_a, &pk_b],
+        ));
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn deferred_packed66_batch_accepts_valid_and_rejects_invalid() {
+        let msg = [7u8; 32];
+        let sk = secret(4);
+        let pk = blvm_secp521r1::schnorr::pubkey_from_secret(&sk).unwrap();
+        let sig = blvm_secp521r1::schnorr::sign(&msg, &sk, &[1u8; 32]).unwrap();
+        let collector = crate::bip348::SchnorrSignatureCollector::new();
+        assert!(collector.collect_p521_packed66(&msg, &sig, &pk));
+        assert_eq!(collector.verify_p521_batches().unwrap(), true);
+        let mut bad = sig;
+        bad[10] ^= 0x40;
+        let collector = crate::bip348::SchnorrSignatureCollector::new();
+        assert!(collector.collect_p521_packed66(&msg, &bad, &pk));
+        assert_eq!(collector.verify_p521_batches().unwrap(), false);
+    }
+}

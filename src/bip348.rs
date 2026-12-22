@@ -46,6 +46,10 @@ pub struct SchnorrSignatureCollector {
     next_idx: AtomicUsize,
     tasks: crossbeam_queue::SegQueue<(usize, (Vec<u8>, Vec<u8>, Vec<u8>))>,
     streaming_results: crossbeam_queue::SegQueue<Vec<(usize, bool)>>,
+    /// Hashstone packed66 checks deferred from tapscript. Separate from Delving.
+    p521_packed: std::sync::Mutex<Vec<([u8; 32], Vec<u8>, Vec<u8>)>>,
+    /// Delving x-only checks deferred from the sequential combiner.
+    p521_delving: std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>>,
 }
 
 #[cfg(feature = "production")]
@@ -78,6 +82,8 @@ impl SchnorrSignatureCollector {
             next_idx: AtomicUsize::new(0),
             tasks: crossbeam_queue::SegQueue::new(),
             streaming_results: crossbeam_queue::SegQueue::new(),
+            p521_packed: std::sync::Mutex::new(Vec::new()),
+            p521_delving: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -106,6 +112,8 @@ impl SchnorrSignatureCollector {
             next_idx: AtomicUsize::new(0),
             tasks: crossbeam_queue::SegQueue::new(),
             streaming_results: crossbeam_queue::SegQueue::new(),
+            p521_packed: std::sync::Mutex::new(Vec::new()),
+            p521_delving: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -315,6 +323,74 @@ impl SchnorrSignatureCollector {
         }
         #[cfg(all(feature = "production", feature = "rayon"))]
         while self.streaming_results.pop().is_some() {}
+        self.p521_packed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.p521_delving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Defer one Hashstone packed66 signature. `message` is the 32-byte sighash.
+    ///
+    /// Returns false when a length is wrong. Those checks stay inline.
+    pub fn collect_p521_packed66(&self, message: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
+        if message.len() != 32
+            || sig.len() != crate::p521::SIGNATURE_SIZE
+            || pubkey.len() != crate::p521::PUBKEY_SIZE
+        {
+            return false;
+        }
+        let mut msg = [0u8; 32];
+        msg.copy_from_slice(message);
+        self.p521_packed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((msg, sig.to_vec(), pubkey.to_vec()));
+        true
+    }
+
+    /// Defer one Delving x-only signature. The message is the combiner transcript,
+    /// not the tapscript sighash, and it is never mixed into the packed66 batch.
+    pub fn collect_p521_delving(&self, message: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
+        if sig.len() != crate::p521::SIGNATURE_SIZE || pubkey.len() != crate::p521::PUBKEY_SIZE {
+            return false;
+        }
+        self.p521_delving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((message.to_vec(), sig.to_vec(), pubkey.to_vec()));
+        true
+    }
+
+    /// Verify deferred P-521 signatures. An empty list succeeds.
+    ///
+    /// `Ok(false)` means the batch equation failed, so at least one signature is
+    /// invalid. Hashstone and Delving are verified as two separate batches.
+    pub fn verify_p521_batches(&self) -> Result<bool> {
+        {
+            let packed = self.p521_packed.lock().unwrap_or_else(|e| e.into_inner());
+            if !packed.is_empty() {
+                let msgs: Vec<&[u8]> = packed.iter().map(|item| item.0.as_slice()).collect();
+                let sigs: Vec<&[u8]> = packed.iter().map(|item| item.1.as_slice()).collect();
+                let pks: Vec<&[u8]> = packed.iter().map(|item| item.2.as_slice()).collect();
+                if !crate::p521::verify_packed66_schnorr_batch(&msgs, &sigs, &pks) {
+                    return Ok(false);
+                }
+            }
+        }
+        let delving = self.p521_delving.lock().unwrap_or_else(|e| e.into_inner());
+        if !delving.is_empty() {
+            let msgs: Vec<&[u8]> = delving.iter().map(|item| item.0.as_slice()).collect();
+            let sigs: Vec<&[u8]> = delving.iter().map(|item| item.1.as_slice()).collect();
+            let pks: Vec<&[u8]> = delving.iter().map(|item| item.2.as_slice()).collect();
+            if !crate::p521::verify_schnorr_batch(&msgs, &sigs, &pks) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Check if collector is empty.

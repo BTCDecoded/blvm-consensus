@@ -2747,6 +2747,24 @@ fn validate_production_transactions<'a, 'b>(
                 }
             }
 
+            match block_schnorr_collector.verify_p521_batches() {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(ProductionTxFlow::Stop(invalid_block_result(
+                        utxo_set,
+                        tx_ids,
+                        "Invalid P-521 signature in block",
+                    )));
+                }
+                Err(e) => {
+                    return Ok(ProductionTxFlow::Stop(invalid_block_result(
+                        utxo_set,
+                        tx_ids,
+                        format!("P-521 batch verification failed: {e:?}"),
+                    )));
+                }
+            }
+
             // ECDSA P2PKH collect → ecdsa_verify_batch (CPU / optional GPU).
             // Wave mode: park SoA for orch two-phase; join mid-block inflight first.
             if ecdsa_active {

@@ -273,6 +273,9 @@ pub fn verify_sequential_combiner(
     secp_sig: &[u8],
     p521_sig: &[u8],
     shrincs_sig: &[u8],
+    #[cfg(feature = "production")] p521_collector: Option<
+        &crate::bip348::SchnorrSignatureCollector,
+    >,
 ) -> bool {
     if !secp_pk.is_empty() {
         let Ok(pk): Result<[u8; 32], _> = secp_pk.try_into() else {
@@ -290,7 +293,12 @@ pub fn verify_sequential_combiner(
     msg.extend_from_slice(sighash);
     if !p521_pk.is_empty() {
         msg.extend_from_slice(secp_sig);
-        if !p521::verify_schnorr(&msg, p521_sig, p521_pk) {
+        #[cfg(feature = "production")]
+        let deferred = p521_collector
+            .is_some_and(|collector| collector.collect_p521_delving(&msg, p521_sig, p521_pk));
+        #[cfg(not(feature = "production"))]
+        let deferred = false;
+        if !deferred && !p521::verify_schnorr(&msg, p521_sig, p521_pk) {
             return false;
         }
     }
