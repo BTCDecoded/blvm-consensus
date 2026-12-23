@@ -2,7 +2,7 @@
 
 use crate::error::{ConsensusError, Result};
 use crate::types::Hash;
-use secp256k1::{Message, PublicKey, Secp256k1, XOnlyPublicKey, ecdsa, schnorr};
+use secp256k1::{Message, PublicKey, Secp256k1, ecdsa};
 
 pub fn verify_ecdsa(
     msg_hash: &[u8; 32],
@@ -23,23 +23,35 @@ pub fn verify_ecdsa(
 }
 
 pub fn verify_schnorr(sig: &[u8; 64], msg: &[u8], pubkey: &[u8; 32]) -> Result<bool> {
-    if msg.len() != 32 {
+    // BIP340 messages are any length. The safe wrapper only accepts 32 bytes, so
+    // this calls the C verifier with the raw message. A 32-byte message is the
+    // message itself, not a prehash.
+    let mut xonly = std::mem::MaybeUninit::<secp256k1_sys::XOnlyPublicKey>::uninit();
+    let parsed = unsafe {
+        secp256k1_sys::secp256k1_xonly_pubkey_parse(
+            secp256k1_sys::secp256k1_context_no_precomp,
+            xonly.as_mut_ptr(),
+            pubkey.as_ptr(),
+        )
+    };
+    if parsed != 1 {
         return Ok(false);
     }
-    let secp = Secp256k1::new();
-    let pk = match XOnlyPublicKey::from_slice(pubkey) {
-        Ok(p) => p,
-        Err(_) => return Ok(false),
+    let msg_ptr = if msg.is_empty() {
+        std::ptr::null()
+    } else {
+        msg.as_ptr()
     };
-    let sig_parsed = match schnorr::Signature::from_slice(sig) {
-        Ok(s) => s,
-        Err(_) => return Ok(false),
+    let ok = unsafe {
+        secp256k1_sys::secp256k1_schnorrsig_verify(
+            secp256k1_sys::secp256k1_context_no_precomp,
+            sig.as_ptr(),
+            msg_ptr,
+            msg.len(),
+            xonly.as_ptr(),
+        )
     };
-    let message = match Message::from_digest_slice(msg) {
-        Ok(m) => m,
-        Err(_) => return Ok(false),
-    };
-    Ok(secp.verify_schnorr(&sig_parsed, &message, &pk).is_ok())
+    Ok(ok == 1)
 }
 
 /// Per-sig fallback when using crates.io secp256k1 (no batch API). Batch path uses blvm_impl when blvm-secp256k1.

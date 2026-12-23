@@ -186,25 +186,55 @@ fn spent_prevout_needs_witness(tx: &Transaction, utxo_set: &UtxoSet) -> bool {
 }
 
 fn last_script_push(script: &[u8]) -> Option<&[u8]> {
+    use crate::opcodes::{OP_0, OP_1, OP_1NEGATE, OP_16, OP_PUSHDATA1, OP_PUSHDATA2, OP_PUSHDATA4};
     let mut i = 0usize;
     let mut last: Option<&[u8]> = None;
     while i < script.len() {
         let opcode = script[i];
-        if opcode == 0x00 {
-            last = Some(&[]);
-            i += 1;
-            continue;
-        }
-        if opcode <= 75 {
+        let (advance, data): (usize, &[u8]) = if opcode == OP_0 {
+            (1, &[])
+        } else if opcode > OP_0 && opcode < OP_PUSHDATA1 {
             let len = opcode as usize;
             if i + 1 + len > script.len() {
-                return last;
+                return None;
             }
-            last = Some(&script[i + 1..i + 1 + len]);
-            i += 1 + len;
-            continue;
-        }
-        return last;
+            (1 + len, &script[i + 1..i + 1 + len])
+        } else if opcode == OP_PUSHDATA1 {
+            if i + 1 >= script.len() {
+                return None;
+            }
+            let len = script[i + 1] as usize;
+            if i + 2 + len > script.len() {
+                return None;
+            }
+            (2 + len, &script[i + 2..i + 2 + len])
+        } else if opcode == OP_PUSHDATA2 {
+            if i + 2 >= script.len() {
+                return None;
+            }
+            let len = u16::from_le_bytes([script[i + 1], script[i + 2]]) as usize;
+            if i + 3 + len > script.len() {
+                return None;
+            }
+            (3 + len, &script[i + 3..i + 3 + len])
+        } else if opcode == OP_PUSHDATA4 {
+            if i + 4 >= script.len() {
+                return None;
+            }
+            let len =
+                u32::from_le_bytes([script[i + 1], script[i + 2], script[i + 3], script[i + 4]])
+                    as usize;
+            if i + 5 + len > script.len() {
+                return None;
+            }
+            (5 + len, &script[i + 5..i + 5 + len])
+        } else if opcode == OP_1NEGATE || (OP_1..=OP_16).contains(&opcode) {
+            (1, &[])
+        } else {
+            return None;
+        };
+        last = Some(data);
+        i += advance;
     }
     last
 }

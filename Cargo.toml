@@ -27,6 +27,8 @@ smallvec = { version = "1.11", optional = true, features = ["serde", "const_gene
 # Fallback: enable the "secp256k1-fallback" feature to use crates.io secp256k1 0.28 (libsecp256k1 FFI).
 # Both deps are optional so only one is compiled at a time. NO secp256k1-fork.
 secp256k1 = { version = "0.28", optional = true }
+# Fallback Schnorr verify needs the C API so a CSFS message can be any length.
+secp256k1-sys = { version = "=0.9.2", optional = true }
 # blvm-secp256k1: pure Rust, BIP 341 correct TapTweak (use for Taproot path).
 # crates.io by default; monorepo dev: [patch.crates-io] below (stripped in CI).
 blvm-secp256k1 = { version = "0.1", optional = true }
@@ -182,7 +184,7 @@ secp-gpu = ["blvm-secp256k1", "blvm-secp256k1/gpu"]
 
 # Fallback crypto backend: crates.io secp256k1 0.28 (libsecp256k1 FFI, no batch Schnorr).
 # Use when blvm-secp256k1 is not desired. Mutually exclusive with blvm-secp256k1.
-secp256k1-fallback = ["dep:secp256k1"]
+secp256k1-fallback = ["dep:secp256k1", "dep:secp256k1-sys"]
 
 
 [dependencies.lru]

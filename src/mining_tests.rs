@@ -1169,8 +1169,10 @@ fn declared_template_empty_is_coinbase_only() {
     .expect("empty declaration");
     assert!(tmpl.transactions.is_empty());
     assert!(is_coinbase(&tmpl.coinbase_tx));
-    assert!(check_template_weight(&tmpl, crate::constants::MAX_BLOCK_WEIGHT as u64).is_ok());
-    let err = check_template_weight(&tmpl, 1).unwrap_err();
+    assert!(
+        check_template_weight(&tmpl, crate::constants::MAX_BLOCK_WEIGHT as u64, None, &[]).is_ok()
+    );
+    let err = check_template_weight(&tmpl, 1, None, &[]).unwrap_err();
     assert!(err.to_string().contains("exceeds max"));
 }
 
