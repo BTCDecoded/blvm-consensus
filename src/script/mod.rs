@@ -7820,7 +7820,8 @@ fn eval_checksig_tapscript_c2(
             (signature_bytes, crate::taproot::SIGHASH_DEFAULT)
         } else if signature_bytes.len() == expected_len + 1 {
             let ht = signature_bytes[expected_len];
-            if ht == crate::taproot::SIGHASH_DEFAULT || !crate::taproot::is_valid_taproot_sighash(ht)
+            if ht == crate::taproot::SIGHASH_DEFAULT
+                || !crate::taproot::is_valid_taproot_sighash(ht)
             {
                 return Err(script_fail(
                     ScriptErrorCode::SigHashType,

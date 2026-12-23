@@ -320,7 +320,9 @@ fn pq_script_asset_aborts_return_script_error_codes() {
         serde_json::from_str(c2_raw).expect("parse hashstone tapscript_c2_vectors.json");
     let p521_invalid = c2_assets
         .iter()
-        .find(|asset| asset.comment == "p521/tapscript: invalid non-empty signature fails the script")
+        .find(|asset| {
+            asset.comment == "p521/tapscript: invalid non-empty signature fails the script"
+        })
         .expect("missing c2 P-521 invalid-signature vector");
     let p521_invalid_result = run_pq_asset_result(
         p521_invalid,
