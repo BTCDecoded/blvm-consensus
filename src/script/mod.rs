@@ -345,6 +345,8 @@ pub enum SigVersion {
     WitnessV0,
     /// Taproot script path (witness v1 Tapscript) and Hashcover P2MR leaf `0xc0`
     Tapscript,
+    /// Tapscript leaf `0xc2` (`bip-tapscript-c2`): 32-, 48-, and 66-byte keys.
+    TapscriptC2,
     /// Delving P2MR PQC leaf `0xc2` (`p2mr-delving` feature)
     #[cfg(feature = "p2mr-delving")]
     P2mrPqc,
@@ -360,7 +362,7 @@ impl SigVersion {
     #[inline]
     pub const fn is_tapscript_like(self) -> bool {
         match self {
-            SigVersion::Tapscript => true,
+            SigVersion::Tapscript | SigVersion::TapscriptC2 => true,
             #[cfg(feature = "p2mr-delving")]
             SigVersion::P2mrPqc | SigVersion::P2mrEcc => true,
             SigVersion::Checksigmux => true,
@@ -372,6 +374,7 @@ impl SigVersion {
     #[inline]
     pub const fn tapleaf_version(self) -> u8 {
         match self {
+            SigVersion::TapscriptC2 => crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT_C2,
             #[cfg(feature = "p2mr-delving")]
             SigVersion::P2mrPqc => crate::p2mr_delving::P2MR_LEAF_PQC,
             #[cfg(feature = "p2mr-delving")]
@@ -4513,6 +4516,12 @@ pub(crate) fn verify_script_with_context_full_ref(
                     == crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
                 {
                     SigVersion::Tapscript
+                } else if (flags & crate::script::flags::SCRIPT_VERIFY_TAPSCRIPT_C2) != 0
+                    && control_block.leaf_version
+                        == crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT_C2
+                {
+                    // bip-tapscript-c2 applies in P2TR as well as P2MR.
+                    SigVersion::TapscriptC2
                 } else if (flags & crate::script::flags::SCRIPT_VERIFY_CSMUX) != 0
                     && control_block.leaf_version == crate::csmux::LEAF_VERSION_CSMUX
                 {
@@ -4597,6 +4606,12 @@ pub(crate) fn verify_script_with_context_full_ref(
                 {
                     // Hashcover (BIP 360 0.13.0): leaf 0xc0 runs BIP 342 tapscript at every depth (including m = 0).
                     Some(SigVersion::Tapscript)
+                } else if (flags & crate::script::flags::SCRIPT_VERIFY_TAPSCRIPT_C2) != 0
+                    && control_block.leaf_version
+                        == crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT_C2
+                {
+                    // bip-tapscript-c2: leaf 0xc2 runs at every depth, including m = 0.
+                    Some(SigVersion::TapscriptC2)
                 } else {
                     #[cfg(feature = "p2mr-delving")]
                     {
@@ -5108,7 +5123,7 @@ fn eval_script_with_context_full_inner(
     if sigversion == SigVersion::P2mrPqc {
         max_element_size = crate::p2mr_delving::MAX_P2MR_PQC_SCRIPT_ELEMENT_SIZE;
     }
-    if sigversion == SigVersion::Checksigmux {
+    if sigversion == SigVersion::Checksigmux || sigversion == SigVersion::TapscriptC2 {
         max_element_size = crate::constants::MAX_SHRINCS_SCRIPT_ELEMENT_SIZE;
     }
     if sigversion.is_tapscript_like() {
@@ -7554,7 +7569,8 @@ fn parse_p521_tapscript_sig(sig_bytes: &[u8]) -> Option<(&[u8], u8)> {
     }
 }
 
-/// BIP342 `EvalChecksigTapscript`, plus bip-p521-tapscript 66-byte keys when `SCRIPT_VERIFY_P521`.
+/// BIP342 `EvalChecksigTapscript` for leaf `0xc0`.
+/// 66-byte keys stay unknown types here; P-521 is defined only in leaf `0xc2`.
 /// `Ok(None)` fails the script. `Ok(Some(success))` is the signature success bit.
 fn eval_checksig_tapscript(
     ctx: &context::ScriptContext<'_>,
@@ -7563,18 +7579,10 @@ fn eval_checksig_tapscript(
     pubkey_bytes: &[u8],
 ) -> Result<Option<bool>> {
     const VALIDATION_WEIGHT_PER_SIGOP: i64 = 50;
-    const VALIDATION_WEIGHT_P521: i64 = 201;
-    let p521_key =
-        (flags & crate::script::flags::SCRIPT_VERIFY_P521) != 0 && pubkey_bytes.len() == 66;
     let success = !signature_bytes.is_empty();
     if success {
         if let Some(weight) = ctx.tapscript_validation_weight {
-            let cost = if p521_key {
-                VALIDATION_WEIGHT_P521
-            } else {
-                VALIDATION_WEIGHT_PER_SIGOP
-            };
-            let left = weight.get() - cost;
+            let left = weight.get() - VALIDATION_WEIGHT_PER_SIGOP;
             weight.set(left);
             if left < 0 {
                 return Err(script_fail(
@@ -7664,55 +7672,194 @@ fn eval_checksig_tapscript(
         }
         return Ok(Some(true));
     }
-    if p521_key {
-        if !success {
-            return Ok(Some(false));
+    if flags & crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE != 0 {
+        return Err(script_fail(
+            ScriptErrorCode::PubkeyType,
+            "Discouraged upgradable public key type",
+        ));
+    }
+    Ok(Some(success))
+}
+
+fn cached_tapscript_leaf_hash(ctx: &context::ScriptContext<'_>, tapscript: &[u8]) -> Hash {
+    let leaf_version = ctx.sigversion.tapleaf_version();
+    match ctx.tapleaf_hash_cache {
+        Some(cell) => {
+            *cell.get_or_init(|| crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript))
         }
+        None => crate::secp256k1_backend::tap_leaf_hash(leaf_version, tapscript),
+    }
+}
+
+fn tapscript_c2_sighash(
+    ctx: &context::ScriptContext<'_>,
+    sighash_byte: u8,
+    key_version: u8,
+) -> Result<Hash> {
+    let Some(tapscript) = ctx.tapscript_for_sighash else {
+        return Err(script_fail(
+            ScriptErrorCode::ChecksigVerify,
+            "Tapscript CHECKSIG missing tapscript context",
+        ));
+    };
+    let codesep_pos = ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff);
+    let tapleaf_hash = cached_tapscript_leaf_hash(ctx, tapscript);
+    crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
+        ctx.tx,
+        ctx.input_index,
+        ctx.prevout_values,
+        ctx.prevout_script_pubkeys,
+        &tapleaf_hash,
+        codesep_pos,
+        sighash_byte,
+        ctx.taproot_annex_hash,
+        key_version,
+        ctx.bip341_hashes_cache,
+    )
+    .map_err(|_| {
+        script_fail(
+            ScriptErrorCode::SigHashType,
+            "Invalid tapscript signature hash type",
+        )
+    })
+}
+
+/// bip-tapscript-c2 `OP_CHECKSIG*` in leaf `0xc2`.
+/// Key type is selected by length: 32 secp256k1, 48 SHRINCS, 66 P-521.
+fn eval_checksig_tapscript_c2(
+    ctx: &context::ScriptContext<'_>,
+    flags: u32,
+    signature_bytes: &[u8],
+    pubkey_bytes: &[u8],
+) -> Result<Option<bool>> {
+    use crate::constants::{SHRINCS_PUBKEY_SIZE, SHRINCS_STATELESS_INDICATOR};
+    const VALIDATION_WEIGHT_PER_SIGOP: i64 = 50;
+    const VALIDATION_WEIGHT_P521: i64 = 201;
+    const VALIDATION_WEIGHT_SHRINCS_STATEFUL_C2: i64 = 160;
+    const VALIDATION_WEIGHT_SHRINCS_STATELESS_C2: i64 = 750;
+
+    if pubkey_bytes.is_empty() {
+        return Err(script_fail(
+            ScriptErrorCode::PubkeyType,
+            "Empty public key in tapscript",
+        ));
+    }
+    if signature_bytes.is_empty() {
+        return Ok(Some(false));
+    }
+
+    let cost = if pubkey_bytes.len() == 32 {
+        VALIDATION_WEIGHT_PER_SIGOP
+    } else if pubkey_bytes.len() == SHRINCS_PUBKEY_SIZE {
+        if signature_bytes[0] == SHRINCS_STATELESS_INDICATOR {
+            VALIDATION_WEIGHT_SHRINCS_STATELESS_C2
+        } else {
+            VALIDATION_WEIGHT_SHRINCS_STATEFUL_C2
+        }
+    } else if pubkey_bytes.len() == crate::p521::PUBKEY_SIZE {
+        VALIDATION_WEIGHT_P521
+    } else {
+        VALIDATION_WEIGHT_PER_SIGOP
+    };
+    if let Some(weight) = ctx.tapscript_validation_weight {
+        let left = weight.get() - cost;
+        weight.set(left);
+        if left < 0 {
+            return Err(script_fail(
+                ScriptErrorCode::SigCount,
+                "Too much signature validation relative to witness weight",
+            ));
+        }
+    }
+
+    if pubkey_bytes.len() == 32 {
+        let Some((sig_bytes, sighash_byte)) = parse_taproot_keypath_sig(signature_bytes) else {
+            return Err(script_fail(
+                ScriptErrorCode::ChecksigVerify,
+                "Invalid Schnorr signature",
+            ));
+        };
+        let sighash = tapscript_c2_sighash(
+            ctx,
+            sighash_byte,
+            crate::taproot::TAPROOT_KEY_VERSION_SCHNORR,
+        )?;
+        #[cfg(feature = "production")]
+        let is_valid = {
+            use crate::bip348::verify_tapscript_schnorr_signature;
+            verify_tapscript_schnorr_signature(
+                &sighash,
+                pubkey_bytes,
+                &sig_bytes,
+                ctx.schnorr_collector,
+            )
+            .unwrap_or(false)
+        };
+        #[cfg(not(feature = "production"))]
+        let is_valid = {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(pubkey_bytes);
+            crate::secp256k1_backend::verify_schnorr(&sig_bytes, &sighash, &pk).unwrap_or(false)
+        };
+        if !is_valid {
+            return Err(script_fail(
+                ScriptErrorCode::ChecksigVerify,
+                "Invalid Schnorr signature",
+            ));
+        }
+        return Ok(Some(true));
+    }
+
+    if pubkey_bytes.len() == SHRINCS_PUBKEY_SIZE {
+        let indicator = signature_bytes[0];
+        let expected_len = crate::shrincs::signature_size_with_index_bits(
+            indicator,
+            crate::shrincs::TAPSCRIPT_C2_FXMSS_INDEX_BITS,
+        );
+        let (raw_sig, sighash_byte) = if signature_bytes.len() == expected_len {
+            (signature_bytes, crate::taproot::SIGHASH_DEFAULT)
+        } else if signature_bytes.len() == expected_len + 1 {
+            let ht = signature_bytes[expected_len];
+            if ht == crate::taproot::SIGHASH_DEFAULT || !crate::taproot::is_valid_taproot_sighash(ht)
+            {
+                return Err(script_fail(
+                    ScriptErrorCode::SigHashType,
+                    "Invalid SHRINCS signature hash type",
+                ));
+            }
+            (&signature_bytes[..expected_len], ht)
+        } else {
+            return Err(script_fail(
+                ScriptErrorCode::ChecksigVerify,
+                "Invalid SHRINCS signature size",
+            ));
+        };
+        let sighash =
+            tapscript_c2_sighash(ctx, sighash_byte, crate::shrincs::TAPSCRIPT_KEY_VERSION)?;
+        let mut pk = [0u8; SHRINCS_PUBKEY_SIZE];
+        pk.copy_from_slice(pubkey_bytes);
+        if !crate::shrincs::verify_tapscript_c2(
+            &sighash,
+            raw_sig,
+            crate::shrincs::TAPSCRIPT_CONTEXT,
+            &pk,
+        ) {
+            return Err(script_fail(
+                ScriptErrorCode::ChecksigVerify,
+                "Invalid SHRINCS signature",
+            ));
+        }
+        return Ok(Some(true));
+    }
+
+    if pubkey_bytes.len() == crate::p521::PUBKEY_SIZE {
         let Some((sig_bytes, sighash_byte)) = parse_p521_tapscript_sig(signature_bytes) else {
             return Err(script_fail(
                 ScriptErrorCode::ChecksigVerify,
                 "Invalid P-521 signature size or hash type",
             ));
         };
-        let Some(tapscript) = ctx.tapscript_for_sighash else {
-            return Err(script_fail(
-                ScriptErrorCode::ChecksigVerify,
-                "P-521 CHECKSIG missing tapscript context",
-            ));
-        };
-        let codesep_pos = ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff);
-        let tapleaf_hash = match ctx.tapleaf_hash_cache {
-            Some(cell) => *cell.get_or_init(|| {
-                crate::secp256k1_backend::tap_leaf_hash(
-                    crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
-                    tapscript,
-                )
-            }),
-            None => crate::secp256k1_backend::tap_leaf_hash(
-                crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT,
-                tapscript,
-            ),
-        };
-        let sighash = match crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
-            ctx.tx,
-            ctx.input_index,
-            ctx.prevout_values,
-            ctx.prevout_script_pubkeys,
-            &tapleaf_hash,
-            codesep_pos,
-            sighash_byte,
-            ctx.taproot_annex_hash,
-            crate::p521::TAPSCRIPT_KEY_VERSION,
-            ctx.bip341_hashes_cache,
-        ) {
-            Ok(h) => h,
-            Err(_) => {
-                return Err(script_fail(
-                    ScriptErrorCode::SigHashType,
-                    "Invalid P-521 signature hash type",
-                ));
-            }
-        };
+        let sighash = tapscript_c2_sighash(ctx, sighash_byte, crate::p521::TAPSCRIPT_KEY_VERSION)?;
         #[cfg(feature = "production")]
         if let Some(collector) = ctx.schnorr_collector {
             if !collector.collect_p521_packed66(&sighash, sig_bytes, pubkey_bytes) {
@@ -7731,13 +7878,14 @@ fn eval_checksig_tapscript(
         }
         return Ok(Some(true));
     }
+
     if flags & crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE != 0 {
         return Err(script_fail(
             ScriptErrorCode::PubkeyType,
             "Discouraged upgradable public key type",
         ));
     }
-    Ok(Some(success))
+    Ok(Some(true))
 }
 
 /// Evaluate `OP_CHECKSHRINCS`, `OP_CHECKSHRINCSVERIFY`, and `OP_CHECKSHRINCSADD` (`bip-checkshrincs`).
@@ -8288,6 +8436,23 @@ fn execute_opcode_with_context_full(
                         }
                     };
                 }
+                if sigversion == SigVersion::TapscriptC2 {
+                    return match eval_checksig_tapscript_c2(
+                        ctx,
+                        flags,
+                        &signature_bytes,
+                        &pubkey_bytes,
+                    )? {
+                        None => Err(script_fail(
+                            ScriptErrorCode::ChecksigVerify,
+                            "Tapscript CHECKSIG failed",
+                        )),
+                        Some(ok) => {
+                            stack.push(to_stack_element(script_bool_bytes(ok)));
+                            Ok(true)
+                        }
+                    };
+                }
                 #[cfg(feature = "p2mr-delving")]
                 if matches!(sigversion, SigVersion::P2mrPqc | SigVersion::P2mrEcc) {
                     return match eval_checksig_p2mr_delving(
@@ -8394,6 +8559,20 @@ fn execute_opcode_with_context_full(
                         )),
                     };
                 }
+                if sigversion == SigVersion::TapscriptC2 {
+                    return match eval_checksig_tapscript_c2(
+                        ctx,
+                        flags,
+                        &signature_bytes,
+                        &pubkey_bytes,
+                    )? {
+                        Some(true) => Ok(true),
+                        _ => Err(script_fail(
+                            ScriptErrorCode::ChecksigVerify,
+                            "Tapscript CHECKSIGVERIFY failed",
+                        )),
+                    };
+                }
                 #[cfg(feature = "p2mr-delving")]
                 if matches!(sigversion, SigVersion::P2mrPqc | SigVersion::P2mrEcc) {
                     return match eval_checksig_p2mr_delving(
@@ -8458,6 +8637,8 @@ fn execute_opcode_with_context_full(
 
             let checksig_res = if sigversion == SigVersion::Checksigmux {
                 eval_checksig_csmux(ctx, flags, &signature_bytes, &pubkey_bytes)?
+            } else if sigversion == SigVersion::TapscriptC2 {
+                eval_checksig_tapscript_c2(ctx, flags, &signature_bytes, &pubkey_bytes)?
             } else {
                 #[cfg(feature = "p2mr-delving")]
                 {

@@ -9,7 +9,7 @@
 //!   `"P521Schnorr/challenge"`. Since `n > 2^512`, `e < n` without reduction.
 //! - Verification checks `R = s*G - e*P` is not infinity, has even Y, and `x(R) == r`.
 //!
-//! Hashstone tapscript (`rbitcoin-org/bips` `p521-tapscript` `e763b36e`, `bip-p521-schnorr`):
+//! Hashstone tapscript (`bitcoin-hashstone/bips` `bip-tapscript-c2`, `bip-p521-schnorr`):
 //! - packed66 keys and nonce points, y parity in bit 7 of byte 0.
 //! - Challenge is libp521/v4 SHAKE256 over a framed transcript, tag `schnorr/challenge`.
 //! - Verification checks `s*G == R + e*P`.

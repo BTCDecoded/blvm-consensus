@@ -132,7 +132,10 @@ const SPHX_SIGNATURE_SIZE: usize = N + FORS_SIGNATURE_SIZE + HYPERTREE_SIGNATURE
 
 // Stateful component (FXMSS over WOTS+C).
 const FXMSS_HEIGHT: usize = 255;
+/// Hashcover / SHRINCS draft v0.2.0 leaf-index width.
 const FXMSS_INDEX_BITS: usize = 64;
+/// bip-tapscript-c2 / BIP363 `19e39029` leaf-index width.
+pub const TAPSCRIPT_C2_FXMSS_INDEX_BITS: usize = 32;
 const WOTS_C_CHAIN_COUNT: usize = 32;
 const WOTS_C_CONSTANT_SUM: u32 = 240;
 const WOTS_C_CHAINS_SIZE: usize = WOTS_C_CHAIN_COUNT * N;
@@ -616,14 +619,19 @@ fn fxmss_pubkey_from_sig(
 #[inline]
 #[cfg_attr(feature = "spec-lock", spec_locked("11.6.2", "ShrincsSignatureSize"))]
 pub const fn signature_size(indicator: u8) -> usize {
+    signature_size_with_index_bits(indicator, FXMSS_INDEX_BITS)
+}
+
+/// Signature size for a given FXMSS leaf-index width.
+pub const fn signature_size_with_index_bits(indicator: u8, index_bits: usize) -> usize {
     if indicator as usize == FXMSS_HEIGHT {
         return STATELESS_SIGNATURE_SIZE;
     }
     let leaf_depth = FXMSS_HEIGHT - (indicator as usize);
-    let min_bits = if leaf_depth < FXMSS_INDEX_BITS {
+    let min_bits = if leaf_depth < index_bits {
         leaf_depth
     } else {
-        FXMSS_INDEX_BITS
+        index_bits
     };
     let leaf_index_size = min_bits.div_ceil(8);
     1 + N + leaf_index_size + 2 + WOTS_C_CHAINS_SIZE + leaf_depth * N
@@ -634,6 +642,21 @@ pub const fn signature_size(indicator: u8) -> usize {
 /// Returns `true` iff the signature is valid. Malformed inputs of any length return `false`.
 #[cfg_attr(feature = "spec-lock", spec_locked("11.6.2", "ShrincsVerify"))]
 pub fn verify(message: &[u8], sig: &[u8], ctx: &[u8], pubkey: &[u8]) -> bool {
+    verify_with_index_bits(message, sig, ctx, pubkey, FXMSS_INDEX_BITS)
+}
+
+/// Verify a SHRINCS signature using the bip-tapscript-c2 32-bit FXMSS leaf index.
+pub fn verify_tapscript_c2(message: &[u8], sig: &[u8], ctx: &[u8], pubkey: &[u8]) -> bool {
+    verify_with_index_bits(message, sig, ctx, pubkey, TAPSCRIPT_C2_FXMSS_INDEX_BITS)
+}
+
+fn verify_with_index_bits(
+    message: &[u8],
+    sig: &[u8],
+    ctx: &[u8],
+    pubkey: &[u8],
+    index_bits: usize,
+) -> bool {
     if pubkey.len() != PUBKEY_SIZE {
         return false;
     }
@@ -653,18 +676,18 @@ pub fn verify(message: &[u8], sig: &[u8], ctx: &[u8], pubkey: &[u8]) -> bool {
         return slh_dsa_verify(&hasher, sf_root, message, &sig[1..], ctx, pk_seed, sl_root);
     }
 
-    if sig.len() != signature_size(indicator) {
+    if sig.len() != signature_size_with_index_bits(indicator, index_bits) {
         return false;
     }
     let r = &sig[1..1 + N];
     let leaf_height = indicator;
     let leaf_depth = FXMSS_HEIGHT - usize::from(leaf_height);
-    let leaf_index_size = leaf_depth.min(FXMSS_INDEX_BITS).div_ceil(8);
+    let leaf_index_size = leaf_depth.min(index_bits).div_ceil(8);
     let mut leaf_index: u64 = 0;
     for i in 0..leaf_index_size {
         leaf_index = (leaf_index << 8) | u64::from(sig[1 + N + i]);
     }
-    if leaf_depth < FXMSS_INDEX_BITS && leaf_index >= (1u64 << leaf_depth) {
+    if leaf_depth < index_bits && leaf_index >= (1u64 << leaf_depth) {
         return false;
     }
     let fxmss_signature = &sig[1 + N + leaf_index_size..];
