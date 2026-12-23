@@ -12,6 +12,9 @@ use blvm_spec_lock::spec_locked;
 /// BIP 341 default tapscript leaf version.
 pub const TAPROOT_LEAF_VERSION_TAPSCRIPT: u8 = 0xc0;
 
+/// Tapscript leaf version `0xc2` (bip-tapscript-c2): SHRINCS and P-521 keys.
+pub const TAPROOT_LEAF_VERSION_TAPSCRIPT_C2: u8 = 0xc2;
+
 /// Control-block header mask that yields the leaf version.
 pub const TAPROOT_LEAF_MASK: u8 = 0xfe;
 /// Control-block header parity bit.

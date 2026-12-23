@@ -10,7 +10,7 @@ use crate::script::flags::SCRIPT_VERIFY_DEFAULT_CHECK_TEMPLATE_VERIFY_HASH;
 use crate::script::flags::{
     SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY, SCRIPT_VERIFY_CHECKSEQUENCEVERIFY,
     SCRIPT_VERIFY_CHECKSHRINCS, SCRIPT_VERIFY_DERSIG, SCRIPT_VERIFY_NULLDUMMY, SCRIPT_VERIFY_P2MR,
-    SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_P521, SCRIPT_VERIFY_TAPROOT, SCRIPT_VERIFY_WITNESS,
+    SCRIPT_VERIFY_P2SH, SCRIPT_VERIFY_TAPROOT, SCRIPT_VERIFY_TAPSCRIPT_C2, SCRIPT_VERIFY_WITNESS,
 };
 use crate::segwit::{Witness, is_segwit_transaction};
 use crate::transaction::is_coinbase;
@@ -255,13 +255,13 @@ pub fn hashcover_script_flags(height: u64, activation: &impl IsForkActive) -> u3
     }
 }
 
-/// Script verification flag enabled by Hashstone (`SCRIPT_VERIFY_P521`) when active at
-/// `height`, or `0` when inactive. Hashstone also enables Hashcover flags via
-/// [`hashcover_script_flags`].
+/// Script verification flags enabled by Hashstone (`SCRIPT_VERIFY_P2MR |
+/// SCRIPT_VERIFY_TAPSCRIPT_C2`) when active at `height`, or `0` when inactive.
+/// Hashstone does not set `SCRIPT_VERIFY_CHECKSHRINCS`.
 #[inline]
 pub fn hashstone_script_flags(height: u64, activation: &impl IsForkActive) -> u32 {
     if activation.is_hashstone_active(height) {
-        SCRIPT_VERIFY_P521
+        SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_TAPSCRIPT_C2
     } else {
         0
     }

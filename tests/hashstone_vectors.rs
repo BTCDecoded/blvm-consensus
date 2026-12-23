@@ -1,9 +1,9 @@
-//! Hashstone (Hashcover + bip-p521-tapscript / bip-p521-schnorr) test vectors.
+//! Hashstone (BIP360 + bip-tapscript-c2 / bip-p521-schnorr) test vectors.
 //!
 //! Covers:
 //! 1. Official packed66 Schnorr vectors (`tests/test_data/hashstone/p521_schnorr_vectors.csv`)
-//! 2. All 153 official P2MR + P-521 script asset vectors (`tests/test_data/hashstone/pq_script_assets.json`)
-//! 3. Activation gating: Hashstone stays off until configured, and implies Hashcover flags
+//! 2. All 200 official tapscript-c2 spends (`tests/test_data/hashstone/tapscript_c2_vectors.json`)
+//! 3. Activation gating: Hashstone stays off until configured, and enables P2MR plus leaf 0xc2
 //!
 //! Full differential runs against the reference node are out of scope for this machine.
 
@@ -142,6 +142,7 @@ fn parse_core_script_flags(flags_str: &str) -> u32 {
             "P2MR" => SCRIPT_VERIFY_P2MR,
             "CHECKSHRINCS" => SCRIPT_VERIFY_CHECKSHRINCS,
             "P521" => SCRIPT_VERIFY_P521,
+            "TAPSCRIPT_C2" => SCRIPT_VERIFY_TAPSCRIPT_C2,
             other => panic!("unmapped Core script flag: {other}"),
         };
     }
@@ -223,24 +224,24 @@ fn script_error_code(result: &blvm_consensus::error::Result<bool>) -> Option<Scr
 }
 
 #[test]
-fn official_pq_script_assets_all_153() {
-    let raw = include_str!("test_data/hashstone/pq_script_assets.json");
+fn official_tapscript_c2_vectors_all_200() {
+    let raw = include_str!("test_data/hashstone/tapscript_c2_vectors.json");
     let assets: Vec<PqScriptAsset> =
-        serde_json::from_str(raw).expect("parse hashstone pq_script_assets.json");
-    assert_eq!(assets.len(), 153, "expected 153 PQ script asset vectors");
+        serde_json::from_str(raw).expect("parse hashstone tapscript_c2_vectors.json");
+    assert_eq!(assets.len(), 200, "expected 200 tapscript-c2 vectors");
 
     let p521 = assets
         .iter()
         .filter(|a| a.comment.starts_with("p521/"))
         .count();
-    assert_eq!(p521, 44, "expected 44 p521/ script assets");
+    assert_eq!(p521, 50, "expected 50 p521/ script assets");
 
     for (idx, asset) in assets.iter().enumerate() {
         if let Some(ref s) = asset.success {
             let ok = run_pq_asset(asset, s, 0);
             assert!(
                 ok,
-                "pq_script_assets #{idx} expected SUCCESS but failed: {} (flags={})",
+                "tapscript_c2 #{idx} expected SUCCESS but failed: {} (flags={})",
                 asset.comment, asset.flags
             );
         }
@@ -248,7 +249,7 @@ fn official_pq_script_assets_all_153() {
             let ok = run_pq_asset(asset, f, 0);
             assert!(
                 !ok,
-                "pq_script_assets #{idx} expected FAILURE but succeeded: {} (flags={})",
+                "tapscript_c2 #{idx} expected FAILURE but succeeded: {} (flags={})",
                 asset.comment, asset.flags
             );
         }
@@ -314,7 +315,15 @@ fn pq_script_asset_aborts_return_script_error_codes() {
         "short P2MR witness must report WitnessProgramMismatch, got {short_witness_result:?}"
     );
 
-    let p521_invalid = by_comment("p521/tapscript: invalid non-empty signature fails the script");
+    let c2_raw = include_str!("test_data/hashstone/tapscript_c2_vectors.json");
+    let c2_assets: Vec<PqScriptAsset> =
+        serde_json::from_str(c2_raw).expect("parse hashstone tapscript_c2_vectors.json");
+    let p521_invalid = c2_assets
+        .iter()
+        .find(|asset| {
+            asset.comment == "p521/tapscript: invalid non-empty signature fails the script"
+        })
+        .expect("missing c2 P-521 invalid-signature vector");
     let p521_invalid_result = run_pq_asset_result(
         p521_invalid,
         p521_invalid.failure.as_ref().expect("failure witness"),
@@ -347,10 +356,10 @@ fn hashstone_activation_gating_network_defaults() {
         assert_eq!(hashstone_script_flags(10_000_000, &table), 0);
         let zero_hash = [0u8; 32];
         let block_flags = get_block_script_verify_flags_core(&zero_hash, 1_000_000, &table, net);
-        assert_eq!(block_flags & SCRIPT_VERIFY_P521, 0);
+        assert_eq!(block_flags & SCRIPT_VERIFY_TAPSCRIPT_C2, 0);
     }
 
-    // Hashcover on regtest does not enable P-521.
+    // Hashcover on regtest does not enable leaf 0xc2.
     let regtest = ForkActivationTable::from_network(Network::Regtest);
     assert!(regtest.is_hashcover_active(1));
     assert!(!regtest.is_hashstone_active(1));
@@ -360,23 +369,23 @@ fn hashstone_activation_gating_network_defaults() {
     );
     assert_eq!(hashstone_script_flags(1, &regtest), 0);
 
-    // Hashstone implies Hashcover flags plus P521.
+    // Hashstone enables P2MR and leaf 0xc2. It does not enable Hashcover CHECKSHRINCS.
     let active =
         ForkActivationTable::from_network(Network::Mainnet).with_hashstone_activation(Some(500));
     assert!(!active.is_hashstone_active(499));
     assert!(active.is_hashstone_active(500));
     assert!(!active.is_hashcover_active(499));
-    assert!(active.is_hashcover_active(500));
+    assert!(!active.is_hashcover_active(500));
     assert_eq!(hashstone_script_flags(499, &active), 0);
-    assert_eq!(hashstone_script_flags(500, &active), SCRIPT_VERIFY_P521);
     assert_eq!(
-        hashcover_script_flags(500, &active),
-        SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_CHECKSHRINCS
+        hashstone_script_flags(500, &active),
+        SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_TAPSCRIPT_C2
     );
+    assert_eq!(hashcover_script_flags(500, &active), 0);
     let zero_hash = [0u8; 32];
     let flags_500 = get_block_script_verify_flags_core(&zero_hash, 500, &active, Network::Mainnet);
     assert_eq!(
-        flags_500 & (SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_CHECKSHRINCS | SCRIPT_VERIFY_P521),
-        SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_CHECKSHRINCS | SCRIPT_VERIFY_P521
+        flags_500 & (SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_CHECKSHRINCS | SCRIPT_VERIFY_TAPSCRIPT_C2),
+        SCRIPT_VERIFY_P2MR | SCRIPT_VERIFY_TAPSCRIPT_C2
     );
 }

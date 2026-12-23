@@ -129,7 +129,7 @@ p2mr-delving = []
 # `waystone` / `waystone-bare-k1-experiment`: reserved placeholders; no rules until S5 code lands.
 waystone = []
 waystone-bare-k1-experiment = []
-# `hashstone`: CI flag for Hashcover + P-521 tapscript CHECKSIG (always compiled, runtime-gated).
+# `hashstone`: CI flag for BIP360 + tapscript leaf 0xc2 (always compiled, runtime-gated).
 hashstone = []
 # `panic`: CI flag for CHECKSIGMUX leaf 0xc2 + SHRINCS flag 0x03 (always compiled, runtime-gated).
 panic = []

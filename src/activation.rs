@@ -35,7 +35,7 @@ pub trait IsForkActive {
         false
     }
 
-    /// Returns true if Hashstone (Hashcover + P-521 tapscript `CHECKSIG*`) is active at `height`.
+    /// Returns true if Hashstone (BIP360 P2MR + tapscript leaf `0xc2`) is active at `height`.
     ///
     /// Default returns `false` (disabled unless explicitly configured).
     #[inline]
@@ -107,7 +107,7 @@ impl IsForkActive for ForkActivationTable {
 
     #[inline]
     fn is_hashcover_active(&self, height: u64) -> bool {
-        (self.hashcover != u64::MAX && height >= self.hashcover) || self.is_hashstone_active(height)
+        self.hashcover != u64::MAX && height >= self.hashcover
     }
 
     #[cfg(feature = "p2mr-delving")]
@@ -289,7 +289,7 @@ impl ForkActivationTable {
 /// Default Hashstone activation height for `network`.
 ///
 /// Hashstone stays disabled on every network until an operator sets a height.
-/// The bip-p521-tapscript draft activates P-521 at genesis on regtest; BLVM keeps
+/// The bip-tapscript-c2 draft activates Hashstone at height 1 on regtest; BLVM keeps
 /// the same fail-closed default as the node Hashcover path.
 #[inline]
 pub fn default_hashstone_activation(_network: Network) -> Option<u64> {
