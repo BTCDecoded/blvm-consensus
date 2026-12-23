@@ -170,11 +170,13 @@ fn test_template_hash_script_sig_independence() {
         lock_time: 0,
     };
 
-    // Template hashes should be identical (scriptSig not included)
     let hash1 = calculate_template_hash(&tx1, 0).unwrap();
     let hash2 = calculate_template_hash(&tx2, 0).unwrap();
 
-    assert_eq!(hash1, hash2, "Template hash should not include scriptSig");
+    assert_ne!(
+        hash1, hash2,
+        "Template hash must commit to non-empty scriptSigs"
+    );
 }
 
 #[test]
@@ -1244,9 +1246,9 @@ fn test_template_hash_prevout_dependency() {
     let hash1 = calculate_template_hash(&tx1, 0).unwrap();
     let hash2 = calculate_template_hash(&tx2, 0).unwrap();
 
-    assert_ne!(
+    assert_eq!(
         hash1, hash2,
-        "Different prevouts must produce different template hashes"
+        "BIP119 template hash does not commit to prevouts"
     );
 }
 
@@ -1294,9 +1296,9 @@ fn test_template_hash_prevout_index_dependency() {
     let hash1 = calculate_template_hash(&tx1, 0).unwrap();
     let hash2 = calculate_template_hash(&tx2, 0).unwrap();
 
-    assert_ne!(
+    assert_eq!(
         hash1, hash2,
-        "Different prevout indices must produce different template hashes"
+        "BIP119 template hash does not commit to prevout indices"
     );
 }
 
@@ -1521,17 +1523,12 @@ fn test_ctv_multiple_ctv_in_script() {
 
     let template_hash = calculate_template_hash(&tx, 0).unwrap();
 
-    // Create script with two CTV opcodes
+    // Create script with two CTV opcodes. BIP119 leaves the hash on the stack.
     let mut script = Vec::new();
     script.push(PUSH_32_BYTES);
     script.extend_from_slice(&template_hash);
     script.push(OP_CHECKTEMPLATEVERIFY); // First CTV
-    script.push(PUSH_32_BYTES);
-    script.extend_from_slice(&template_hash);
-    script.push(OP_CHECKTEMPLATEVERIFY); // Second CTV
-
-    // First CTV should pass, but second will fail (no hash on stack)
-    // This tests that CTV consumes the hash from stack
+    script.push(OP_CHECKTEMPLATEVERIFY); // Second CTV reuses the same hash
     let pv = vec![1000i64];
     let sp: blvm_consensus::types::ByteString = vec![OP_1].into();
     let psp: Vec<&[u8]> = vec![sp.as_ref()];
@@ -1562,10 +1559,9 @@ fn test_ctv_multiple_ctv_in_script() {
         None,
     );
 
-    // Should fail because second CTV has no hash on stack
     assert!(
-        result.is_ok() && !result.unwrap(),
-        "Multiple CTV opcodes should fail (second has no hash)"
+        result.is_ok() && result.unwrap(),
+        "Two CTV opcodes succeed because BIP119 does not pop the hash"
     );
 }
 

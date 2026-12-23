@@ -27,12 +27,11 @@
 //! - **Input validation**: All inputs are validated before processing
 //! - **Feature flag**: CSFS is behind a feature flag to prevent accidental use before activation
 
-use crate::crypto::OptimizedSha256;
 use crate::error::{ConsensusError, Result};
 #[cfg(feature = "spec-lock")]
 use blvm_spec_lock::spec_locked;
 #[cfg(all(feature = "secp256k1-fallback", not(feature = "blvm-secp256k1")))]
-use secp256k1::{Message, XOnlyPublicKey, schnorr::Signature};
+use secp256k1::{XOnlyPublicKey, schnorr::Signature};
 #[cfg(feature = "production")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -426,7 +425,7 @@ impl SchnorrSignatureCollector {
 ///
 /// **Key Differences**:
 /// - Uses BIP 340 Schnorr signatures (not ECDSA)
-/// - Message is NOT hashed (BIP 340 accepts any size, but we hash to 32 bytes for secp256k1)
+/// - Message is NOT hashed (BIP 340 accepts any size)
 /// - Only 32-byte pubkeys are verified (BIP 340 x-only pubkeys)
 ///
 /// # Arguments
@@ -449,10 +448,7 @@ impl SchnorrSignatureCollector {
 /// # Note on Message Hashing
 ///
 /// BIP-348 states "Message is NOT hashed" because BIP 340 accepts messages of any size.
-/// However, secp256k1's `Message::from_digest_slice()` requires exactly 32 bytes.
-/// BIP 340 uses tagged hashes. For CSFS, we hash the message with SHA256 to create
-/// a 32-byte digest, which is then used for BIP 340 verification.
-/// This matches the reference implementation in BIP348 reference implementation.
+/// The verifier receives the stack message as-is.
 #[cfg_attr(feature = "spec-lock", spec_locked("5.4.8", "BIP348Check"))]
 pub fn verify_signature_from_stack(
     message: &[u8],
@@ -470,10 +466,6 @@ pub fn verify_signature_from_stack(
 
     // BIP-348: Only 32-byte pubkeys are verified (BIP 340)
     if pubkey.len() == 32 {
-        // BIP 340 Schnorr signature verification
-        // Message is NOT hashed by BIP 340 spec, but we need 32 bytes for secp256k1
-        // Use SHA256 to hash message to 32 bytes (matches BIP348 reference implementation)
-
         // Signature must be 64 bytes (BIP 340 Schnorr)
         if signature.len() != 64 {
             return Ok(false);
@@ -488,43 +480,15 @@ pub fn verify_signature_from_stack(
             return Ok(true);
         }
 
-        // Immediate verification (fallback when no collector)
-        let message_hash = OptimizedSha256::new().hash(message);
-
-        #[cfg(feature = "blvm-secp256k1")]
-        {
-            let sig_arr: [u8; 64] = match signature.try_into() {
-                Ok(a) => a,
-                Err(_) => return Ok(false),
-            };
-            let pk_arr: [u8; 32] = match pubkey.try_into() {
-                Ok(a) => a,
-                Err(_) => return Ok(false),
-            };
-            return crate::secp256k1_backend::verify_schnorr(&sig_arr, &message_hash, &pk_arr);
-        }
-
-        #[cfg(all(feature = "secp256k1-fallback", not(feature = "blvm-secp256k1")))]
-        {
-            // Parse x-only public key (32 bytes)
-            let pubkey_xonly = match XOnlyPublicKey::from_slice(pubkey) {
-                Ok(pk) => pk,
-                Err(_) => return Ok(false),
-            };
-            // Parse Schnorr signature (64 bytes)
-            let sig = match Signature::from_slice(signature) {
-                Ok(s) => s,
-                Err(_) => return Ok(false),
-            };
-            let _msg = Message::from_digest_slice(&message_hash)
-                .map_err(|_| ConsensusError::InvalidSignature("Invalid message".into()))?;
-            let pk_bytes: [u8; 32] = pubkey_xonly.serialize();
-            return Ok(crate::secp256k1_backend::verify_schnorr(
-                &sig.serialize(),
-                &message_hash,
-                &pk_bytes,
-            )?);
-        }
+        let sig_arr: [u8; 64] = match signature.try_into() {
+            Ok(a) => a,
+            Err(_) => return Ok(false),
+        };
+        let pk_arr: [u8; 32] = match pubkey.try_into() {
+            Ok(a) => a,
+            Err(_) => return Ok(false),
+        };
+        return crate::secp256k1_backend::verify_schnorr(&sig_arr, message, &pk_arr);
 
         #[allow(unreachable_code)]
         Ok(false)
@@ -577,14 +541,12 @@ pub fn batch_verify_signatures_from_stack(
 
     // Filter to only 32-byte pubkeys (BIP 340) and collect valid tasks
     let mut valid_tasks = Vec::new();
-    let mut task_indices = Vec::new(); // Track original indices
     let mut results = vec![true; verification_tasks.len()]; // Default: unknown pubkey type succeeds
 
     for (idx, (message, pubkey, signature)) in verification_tasks.iter().enumerate() {
         // BIP-348: Only 32-byte pubkeys are verified
         if pubkey.len() == 32 && signature.len() == 64 {
             valid_tasks.push((idx, message, pubkey, signature));
-            task_indices.push(idx);
         } else if pubkey.is_empty() {
             // Zero-length pubkey fails
             results[idx] = false;
@@ -604,7 +566,8 @@ pub fn batch_verify_signatures_from_stack(
     // Parse all signatures and pubkeys
     let mut sigs_bytes: Vec<[u8; 64]> = Vec::new();
     let mut pubkeys_bytes: Vec<[u8; 32]> = Vec::new();
-    let mut msgs: Vec<[u8; 32]> = Vec::new();
+    let mut raw_msgs: Vec<Vec<u8>> = Vec::new();
+    let mut verified_indices: Vec<usize> = Vec::new();
 
     for (idx, message, pubkey, signature) in &valid_tasks {
         // Validate x-only public key (32 bytes already checked; validate curve point)
@@ -619,26 +582,11 @@ pub fn batch_verify_signatures_from_stack(
                 results[*idx] = false;
                 continue;
             }
-        }
-
-        // Validate Schnorr signature (64 bytes already checked)
-        #[cfg(all(feature = "secp256k1-fallback", not(feature = "blvm-secp256k1")))]
-        {
             if Signature::from_slice(signature).is_err() {
                 results[*idx] = false;
                 continue;
             }
         }
-
-        // Handle message: Tapscript uses 32-byte sighash directly, CSFS hashes arbitrary messages
-        let digest: [u8; 32] = if message.len() == 32 {
-            let mut d = [0u8; 32];
-            d.copy_from_slice(message);
-            d
-        } else {
-            // Arbitrary message (CSFS) - hash to 32 bytes. Uses OptimizedSha256 (SHA-NI when available)
-            OptimizedSha256::new().hash(message)
-        };
 
         let mut sig_arr = [0u8; 64];
         sig_arr.copy_from_slice(signature);
@@ -646,14 +594,15 @@ pub fn batch_verify_signatures_from_stack(
         pk_arr.copy_from_slice(pubkey);
         sigs_bytes.push(sig_arr);
         pubkeys_bytes.push(pk_arr);
-        msgs.push(digest);
+        verified_indices.push(*idx);
+        raw_msgs.push(message.to_vec());
     }
 
     if sigs_bytes.is_empty() {
         return Ok(results);
     }
 
-    let msg_refs: Vec<&[u8]> = msgs.iter().map(|m| m.as_slice()).collect();
+    let msg_refs: Vec<&[u8]> = raw_msgs.iter().map(|m| m.as_slice()).collect();
 
     // Serial verification. The previous chunked rayon path
     // oversubscribed the global pool when N IBD workers each pushed Schnorr batches
@@ -664,7 +613,7 @@ pub fn batch_verify_signatures_from_stack(
         crate::secp256k1_backend::verify_schnorr_batch(&sigs_bytes, &msg_refs, &pubkeys_bytes)?;
 
     for (i, &valid) in batch_bools.iter().enumerate() {
-        results[task_indices[i]] = valid;
+        results[verified_indices[i]] = valid;
     }
 
     Ok(results)

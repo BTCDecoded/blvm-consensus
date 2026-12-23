@@ -2696,6 +2696,11 @@ pub(crate) fn verify_p2wpkh_inline_ref(
     if (pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65) || signature_bytes.is_empty() {
         return Ok(false);
     }
+    if signature_bytes.len() > MAX_SCRIPT_ELEMENT_SIZE
+        || pubkey_bytes.len() > MAX_SCRIPT_ELEMENT_SIZE
+    {
+        return Ok(false);
+    }
 
     let expected_hash = &script_pubkey[2..22];
     let sha256_hash = OptimizedSha256::new().hash(pubkey_bytes);
@@ -2834,6 +2839,11 @@ pub(crate) fn verify_p2wpkh_in_p2sh_inline_ref(
         return Ok(false);
     };
     if (pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65) || signature_bytes.is_empty() {
+        return Ok(false);
+    }
+    if signature_bytes.len() > MAX_SCRIPT_ELEMENT_SIZE
+        || pubkey_bytes.len() > MAX_SCRIPT_ELEMENT_SIZE
+    {
         return Ok(false);
     }
     let expected_pubkey_hash = &redeem[2..22];
@@ -3622,14 +3632,17 @@ fn verify_p2tr_keypath_witness(
         return Ok(false);
     };
     let output_key = &script_pubkey[2..34];
-    let sighash = crate::taproot::compute_taproot_signature_hash_ref(
+    let sighash = match crate::taproot::compute_taproot_signature_hash_ref(
         tx,
         input_index,
         prevout_values,
         prevout_script_pubkeys,
         sighash_type,
         annex_hash.as_ref(),
-    )?;
+    ) {
+        Ok(hash) => hash,
+        Err(_) => return Ok(false),
+    };
     verify_tapscript_schnorr_signature(&sighash, output_key, &sig_bytes, schnorr_collector)
 }
 
@@ -3668,22 +3681,22 @@ pub(crate) fn try_verify_p2tr_keypath_fast_path(
         crate::bip348::try_parse_taproot_schnorr_witness_sig(witness_body.get(0)?)?;
     let output_key = &script_pubkey[2..34];
     Some(
-        crate::taproot::compute_taproot_signature_hash_ref(
+        match crate::taproot::compute_taproot_signature_hash_ref(
             tx,
             input_index,
             prevout_values,
             prevout_script_pubkeys,
             sighash_type,
             annex_hash.as_ref(),
-        )
-        .and_then(|sighash| {
-            crate::bip348::verify_tapscript_schnorr_signature(
+        ) {
+            Ok(sighash) => crate::bip348::verify_tapscript_schnorr_signature(
                 &sighash,
                 output_key,
                 &sig_bytes,
                 schnorr_collector,
-            )
-        }),
+            ),
+            Err(_) => Ok(false),
+        },
     )
 }
 
@@ -3843,7 +3856,10 @@ pub(crate) fn verify_script_with_context_full_ref(
 
     // P2PK / P2PKH / P2SH fast-paths — skip interpreter for common legacy scripts
     #[cfg(feature = "production")]
-    if !fast_paths_disabled() && witness.is_none() {
+    if !fast_paths_disabled()
+        && witness.is_none()
+        && flags & crate::script::flags::SCRIPT_VERIFY_MINIMALDATA == 0
+    {
         if let Some(result) = try_verify_p2pk_fast_path_ref(
             script_sig,
             script_pubkey,
@@ -4153,9 +4169,10 @@ pub(crate) fn verify_script_with_context_full_ref(
             }
         }
         #[cfg(feature = "production")]
-        let run_fast_paths = !fast_paths_disabled();
+        let run_fast_paths =
+            !fast_paths_disabled() && flags & flags::SCRIPT_VERIFY_MINIMALDATA == 0;
         #[cfg(not(feature = "production"))]
-        let run_fast_paths = true;
+        let run_fast_paths = flags & flags::SCRIPT_VERIFY_MINIMALDATA == 0;
         // A non-empty witness is not a P2SH-multisig spend. The check below
         // this block rejects it; this fast path must not return first.
         let witness_blocks_legacy = (flags & flags::SCRIPT_VERIFY_WITNESS) != 0
@@ -4254,13 +4271,6 @@ pub(crate) fn verify_script_with_context_full_ref(
             && ((redeem[1] == PUSH_20_BYTES && redeem.len() == 22)
                 || (redeem[1] == PUSH_32_BYTES && redeem.len() == 34))
     });
-    // Nested v0 scriptSig must be the canonical push of the redeem script.
-    if nested_witness_program
-        && !redeem_push_is_canonical(script_sig, redeem_script.as_ref().expect("nested redeem"))
-    {
-        return Ok(false);
-    }
-
     // Taproot format: [OP_1, PUSH_32_BYTES, <32 bytes>] = 34 bytes total.
     // P2MR (BIP 360) format: [OP_2, PUSH_32_BYTES, <32 bytes>] = 34 bytes total.
     use crate::script::flags::{
@@ -4268,6 +4278,14 @@ pub(crate) fn verify_script_with_context_full_ref(
         SCRIPT_VERIFY_TAPROOT, SCRIPT_VERIFY_WITNESS,
     };
     let witness_flag = flags & SCRIPT_VERIFY_WITNESS != 0;
+    // Nested v0 scriptSig must be the canonical push of the redeem script.
+    // With SCRIPT_VERIFY_WITNESS clear, the redeem is an ordinary P2SH script.
+    if witness_flag
+        && nested_witness_program
+        && !redeem_push_is_canonical(script_sig, redeem_script.as_ref().expect("nested redeem"))
+    {
+        return Ok(false);
+    }
     let taproot_flag = flags & SCRIPT_VERIFY_TAPROOT != 0;
     let p2mr_flag = flags & SCRIPT_VERIFY_P2MR != 0;
     #[cfg(feature = "p2mr-delving")]
@@ -4291,15 +4309,13 @@ pub(crate) fn verify_script_with_context_full_ref(
     // and a v2 32-byte program before P2MR activation.
     // Empty scriptSig, witness ignored. After activation `is_taproot`/`is_p2mr` handle them.
     let untaproot_v1 = witness_flag && !is_taproot && v1_32;
-    if redeem_script.is_none()
+    if witness_flag
+        && redeem_script.is_none()
         && !is_taproot
         && !is_p2mr
         && (untaproot_v1 || crate::witness::is_upgradable_witness_program(script_pubkey))
     {
         if !script_sig.is_empty() {
-            return Ok(false);
-        }
-        if !witness_flag {
             return Ok(false);
         }
         // Native pay-to-anchor is standard with an empty witness. A wrapped
@@ -4486,14 +4502,17 @@ pub(crate) fn verify_script_with_context_full_ref(
                     return Ok(false);
                 };
                 let output_key = &script_pubkey[2..34];
-                let sighash = crate::taproot::compute_taproot_signature_hash_ref(
+                let sighash = match crate::taproot::compute_taproot_signature_hash_ref(
                     tx,
                     input_index,
                     prevout_values,
                     prevout_script_pubkeys,
                     sighash_type,
                     annex_hash.as_ref(),
-                )?;
+                ) {
+                    Ok(hash) => hash,
+                    Err(_) => return Ok(false),
+                };
                 let mut pubkey = [0u8; 32];
                 pubkey.copy_from_slice(output_key);
                 return crate::secp256k1_backend::verify_schnorr(&sig_bytes, &sighash, &pubkey);
@@ -4504,14 +4523,9 @@ pub(crate) fn verify_script_with_context_full_ref(
         }
         let mut output_key = [0u8; 32];
         output_key.copy_from_slice(&script_pubkey[2..34]);
-        match crate::taproot::parse_taproot_script_path_witness_ref(witness_body, &output_key)? {
-            None => {
-                return Err(script_fail(
-                    ScriptErrorCode::WitnessProgramMismatch,
-                    "Invalid Taproot control block",
-                ));
-            }
-            Some((tapscript, stack_items, control_block)) => {
+        match crate::taproot::parse_taproot_script_path_witness_ref(witness_body, &output_key) {
+            Ok(None) | Err(_) => return Ok(false),
+            Ok(Some((tapscript, stack_items, control_block))) => {
                 let leaf_sigversion = if control_block.leaf_version
                     == crate::taproot::TAPROOT_LEAF_VERSION_TAPSCRIPT
                 {
@@ -6835,6 +6849,9 @@ pub(crate) fn parse_p2sh_p2pkh_for_precompute(script_sig: &[u8]) -> Option<(u8, 
 /// Pub(crate) for batch sighash precompute in block.rs.
 #[inline(always)]
 pub(crate) fn parse_p2pkh_script_sig(script_sig: &[u8]) -> Option<(&[u8], &[u8])> {
+    if script_sig.len() > crate::constants::MAX_SCRIPT_SIZE {
+        return None;
+    }
     let mut i = 0;
     let (adv1, s_start, s_end) = parse_one_data_push(script_sig, i)?;
     i += adv1;
@@ -6846,14 +6863,25 @@ pub(crate) fn parse_p2pkh_script_sig(script_sig: &[u8]) -> Option<(&[u8], &[u8])
     if i != script_sig.len() {
         return None;
     }
+    if s_end - s_start > crate::constants::MAX_SCRIPT_ELEMENT_SIZE
+        || p_end - p_start > crate::constants::MAX_SCRIPT_ELEMENT_SIZE
+    {
+        return None;
+    }
     Some((&script_sig[s_start..s_end], &script_sig[p_start..p_end]))
 }
 
 /// Parse P2PK scriptSig as single push (signature). Returns sig slice or None.
 /// Used for P2PK pre-extraction in producer.
 pub(crate) fn parse_p2pk_script_sig(script_sig: &[u8]) -> Option<&[u8]> {
+    if script_sig.len() > crate::constants::MAX_SCRIPT_SIZE {
+        return None;
+    }
     let (advance, data_start, data_end) = parse_one_data_push(script_sig, 0)?;
     if advance != script_sig.len() {
+        return None;
+    }
+    if data_end - data_start > crate::constants::MAX_SCRIPT_ELEMENT_SIZE {
         return None;
     }
     Some(&script_sig[data_start..data_end])
@@ -7613,14 +7641,17 @@ fn eval_checksig_tapscript(
             .map(|s| (s, ctx.tapscript_codesep_pos.unwrap_or(0xffff_ffff)))
             .unwrap_or((&[] as &[u8], 0xffff_ffff));
         let sighash = if tapscript.is_empty() {
-            crate::taproot::compute_taproot_signature_hash_ref(
+            match crate::taproot::compute_taproot_signature_hash_ref(
                 ctx.tx,
                 ctx.input_index,
                 ctx.prevout_values,
                 ctx.prevout_script_pubkeys,
                 sighash_byte,
                 None,
-            )?
+            ) {
+                Ok(hash) => hash,
+                Err(_) => return Ok(None),
+            }
         } else {
             let tapleaf_hash = match ctx.tapleaf_hash_cache {
                 Some(cell) => *cell.get_or_init(|| {
@@ -7634,7 +7665,7 @@ fn eval_checksig_tapscript(
                     tapscript,
                 ),
             };
-            crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
+            match crate::taproot::compute_tapscript_signature_hash_with_leaf_hash_and_key_version_cached_ref(
                 ctx.tx,
                 ctx.input_index,
                 ctx.prevout_values,
@@ -7645,7 +7676,10 @@ fn eval_checksig_tapscript(
                 ctx.taproot_annex_hash,
                 crate::taproot::TAPROOT_KEY_VERSION_SCHNORR,
                 ctx.bip341_hashes_cache,
-            )?
+            ) {
+                Ok(hash) => hash,
+                Err(_) => return Ok(None),
+            }
         };
         #[cfg(feature = "production")]
         let is_valid = {
@@ -9478,9 +9512,9 @@ fn execute_opcode_with_context_full(
                     });
                 }
 
-                let template_hash_bytes = stack.pop().unwrap();
+                let template_hash_bytes = stack.last().expect("stack is not empty").clone();
 
-                // Template hash must be exactly 32 bytes
+                // Template hash must be exactly 32 bytes. BIP119 does not consume the item.
                 if template_hash_bytes.len() != 32 {
                     return upgradable_nop(flags);
                 }

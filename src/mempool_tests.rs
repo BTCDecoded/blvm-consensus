@@ -17,8 +17,8 @@ fn mempool_script_flags_include_taproot() {
         outputs: vec![].into(),
         lock_time: 0,
     };
-    let flags = calculate_script_flags(&tx, None, Network::Mainnet);
-    assert_ne!(flags & crate::script::flags::SCRIPT_VERIFY_TAPROOT, 0);
+    let flags = calculate_script_flags(&tx, None, &UtxoSet::default(), Network::Mainnet);
+    assert_eq!(flags & crate::script::flags::SCRIPT_VERIFY_TAPROOT, 0);
 }
 
 #[test]

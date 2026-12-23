@@ -135,7 +135,8 @@ pub fn activation_height_from_headers<H: AsRef<BlockHeader>>(
     }
 
     let mut count = 0u32;
-    for h in headers.iter().take(LOCK_IN_PERIOD as usize) {
+    let window = &headers[headers.len() - LOCK_IN_PERIOD as usize..];
+    for h in window {
         // Low 32 bits are the wire version. BIP9 ignores a set deployment bit
         // unless the top three bits are 001. Bits 29..31 are the prefix, not signals.
         let v = h.as_ref().version as u32;
@@ -281,6 +282,21 @@ mod tests {
         let dep = bip54_deployment_mainnet();
         let headers: Vec<BlockHeader> = (0..2016).map(|_| header(1i64 << 15)).collect();
         assert!(activation_height_from_headers(&headers, 4032, 1, &dep).is_none());
+    }
+
+    #[test]
+    fn last_period_wins_when_the_slice_is_longer_than_2016() {
+        let dep = Bip9Deployment {
+            bit: 0,
+            start_time: 0,
+            timeout: u64::MAX,
+        };
+        let mut headers: Vec<BlockHeader> = (0..2016).map(|_| header(1)).collect();
+        headers.extend((0..2016).map(|_| header(signaling_version(0))));
+        assert_eq!(
+            activation_height_from_headers(&headers, 4032, 1, &dep),
+            Some(6048)
+        );
     }
 
     #[test]

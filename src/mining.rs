@@ -598,13 +598,24 @@ pub fn create_block_template_declared(
             "declared transaction was not selected (rejected or skipped)".into(),
         ));
     }
-    check_template_weight(&tmpl, crate::constants::MAX_BLOCK_WEIGHT as u64)?;
+    check_template_weight(
+        &tmpl,
+        crate::constants::MAX_BLOCK_WEIGHT as u64,
+        Some(aligned.as_slice()),
+        &declared,
+    )?;
     Ok(tmpl)
 }
 
-/// Weight of coinbase + selected txs (empty stacks if none stored).
+/// Weight of coinbase + selected txs. Coinbase stacks are empty. Selected txs use
+/// `mempool_witnesses` when that slice is present.
 /// Uses Bitcoin `MAX_BLOCK_WEIGHT` (4_000_000). Not an invented pool cap.
-pub fn check_template_weight(tmpl: &BlockTemplate, max_weight: u64) -> Result<()> {
+pub fn check_template_weight(
+    tmpl: &BlockTemplate,
+    max_weight: u64,
+    mempool_witnesses: Option<&[Option<Vec<crate::segwit::Witness>>]>,
+    mempool_txs: &[Transaction],
+) -> Result<()> {
     let mut txs = Vec::with_capacity(1 + tmpl.transactions.len());
     txs.push(tmpl.coinbase_tx.clone());
     txs.extend(tmpl.transactions.iter().cloned());
@@ -612,10 +623,7 @@ pub fn check_template_weight(tmpl: &BlockTemplate, max_weight: u64) -> Result<()
         header: tmpl.header.clone(),
         transactions: txs.clone().into_boxed_slice(),
     };
-    let nested: Vec<Vec<crate::segwit::Witness>> = txs
-        .iter()
-        .map(|tx| vec![Vec::new(); tx.inputs.len()])
-        .collect();
+    let nested = nested_witnesses_for_selected(&txs, mempool_txs, mempool_witnesses)?;
     let weight = crate::segwit::calculate_block_weight_from_nested(&block, &nested)?;
     if weight > max_weight {
         return Err(crate::error::ConsensusError::BlockValidation(
