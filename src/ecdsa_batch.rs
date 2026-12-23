@@ -188,13 +188,14 @@ impl EcdsaSignatureCollector {
         sig64: &[u8; 64],
     ) {
         if let Some(ref soa) = self.soa {
-            let slot = soa.next_slot.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut inner) = soa.inner.lock() {
+                let slot = soa.next_slot.load(Ordering::Relaxed);
                 if slot < inner.msgs.len() {
                     inner.indices[slot] = global_index;
                     inner.msgs[slot] = *msg;
                     inner.pubkeys[slot] = *pubkey33;
                     inner.sigs[slot] = *sig64;
+                    soa.next_slot.store(slot + 1, Ordering::Release);
                     drop(inner);
                     self.maybe_flush_async();
                     return;

@@ -419,14 +419,21 @@ pub(super) fn merge_overlay_changes_to_cache(
     }
 
     for (outpoint, arc) in additions {
-        if let Some(idx) = bip30_index.as_deref_mut() {
-            *idx.entry(outpoint.hash).or_insert(0) += 1;
+        let previous = if skip_utxo_set_mutation {
+            None
+        } else {
+            utxo_set.get(outpoint).cloned()
+        };
+        if previous.is_none() {
+            if let Some(idx) = bip30_index.as_deref_mut() {
+                *idx.entry(outpoint.hash).or_insert(0) += 1;
+            }
         }
         if !skip_utxo_set_mutation {
             if let Some(ref mut log) = undo_log {
                 log.entries.push(UndoEntry {
                     outpoint: *outpoint,
-                    previous_utxo: None,
+                    previous_utxo: previous,
                     new_utxo: Some(std::sync::Arc::clone(arc)),
                 });
             }

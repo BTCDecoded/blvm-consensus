@@ -301,7 +301,7 @@ pub fn reorganize_chain_with_witnesses(
         } else if let Some(headers) = new_chain_headers {
             Some(headers)
         } else if i > 0 {
-            let start = i.saturating_sub(crate::bip113::MEDIAN_TIME_BLOCKS - 1);
+            let start = i.saturating_sub(crate::bip113::MEDIAN_TIME_BLOCKS);
             mtp_header_buf.extend(new_chain[start..i].iter().map(|b| b.header.clone()));
             Some(mtp_header_buf.as_slice())
         } else if new_height == 0 {

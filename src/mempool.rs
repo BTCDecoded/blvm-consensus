@@ -127,7 +127,7 @@ pub fn accept_to_memory_pool(
 
     // 4. Verify scripts for non-coinbase transactions
     if !is_coinbase(tx) {
-        let flags = calculate_script_flags(tx, witnesses, network);
+        let flags = calculate_script_flags(tx, witnesses, utxo_set, network);
         if let Some(msg) = verify_mempool_scripts(
             tx,
             witnesses,
@@ -162,22 +162,62 @@ pub fn accept_to_memory_pool(
 /// - Base flags: Standard validation flags (P2SH, STRICTENC, DERSIG, LOW_S, etc.)
 /// - SegWit flag (SCRIPT_VERIFY_WITNESS = 0x800): Enabled if transaction uses SegWit
 /// - Taproot flag (SCRIPT_VERIFY_TAPROOT = 0x20000): Enabled if transaction uses Taproot
+fn spent_prevout_needs_witness(tx: &Transaction, utxo_set: &UtxoSet) -> bool {
+    tx.inputs.iter().any(|input| {
+        let Some(utxo) = utxo_set.get(&input.prevout) else {
+            return false;
+        };
+        let script = utxo.script_pubkey.as_ref();
+        if crate::witness::is_any_witness_program(script) {
+            return true;
+        }
+        // Nested P2SH witness program: the redeem is the last scriptSig push.
+        if script.len() == 23
+            && script[0] == crate::opcodes::OP_HASH160
+            && script[1] == 0x14
+            && script[22] == crate::opcodes::OP_EQUAL
+        {
+            if let Some(redeem) = last_script_push(&input.script_sig) {
+                return crate::witness::is_any_witness_program(redeem);
+            }
+        }
+        false
+    })
+}
+
+fn last_script_push(script: &[u8]) -> Option<&[u8]> {
+    let mut i = 0usize;
+    let mut last: Option<&[u8]> = None;
+    while i < script.len() {
+        let opcode = script[i];
+        if opcode == 0x00 {
+            last = Some(&[]);
+            i += 1;
+            continue;
+        }
+        if opcode <= 75 {
+            let len = opcode as usize;
+            if i + 1 + len > script.len() {
+                return last;
+            }
+            last = Some(&script[i + 1..i + 1 + len]);
+            i += 1 + len;
+            continue;
+        }
+        return last;
+    }
+    last
+}
+
 fn calculate_script_flags(
     tx: &Transaction,
     witnesses: Option<&[Witness]>,
+    utxo_set: &UtxoSet,
     network: Network,
 ) -> u32 {
-    // Delegate to the canonical script flag calculation used by block validation.
-    //
-    // Note: For mempool policy we only care about which flags are enabled, not the
-    // actual witness contents here, so we rely on the transaction structure itself
-    // (including SegWit/Taproot outputs) in `calculate_script_flags_for_block`.
-    // Witness data is still threaded through to `verify_script` separately.
-    //
-    // For mempool policy, we use a height that activates all soft forks (well past all activations).
-    // This ensures we validate using the most strict rules.
-    // Check if witness data is present (optimization: just check bool, no witness needed)
-    let has_witness = witnesses.map(|w| !w.is_empty()).unwrap_or(false);
+    // A spend of a witness program needs the witness bit even when no stack was supplied.
+    let has_witness = witnesses.map(|w| !w.is_empty()).unwrap_or(false)
+        || spent_prevout_needs_witness(tx, utxo_set);
     const MEMPOOL_POLICY_HEIGHT: u64 = 1_000_000; // All soft forks active at this height
     let mut flags = crate::block::calculate_script_flags_for_block_network(
         tx,
@@ -187,7 +227,9 @@ fn calculate_script_flags(
     );
     // `calculate_script_flags_for_block` does not set this bit. Script verification
     // requires it together with the height gate, and this height is past Taproot.
-    flags |= crate::script::flags::SCRIPT_VERIFY_TAPROOT;
+    if flags & crate::script::flags::SCRIPT_VERIFY_WITNESS != 0 {
+        flags |= crate::script::flags::SCRIPT_VERIFY_TAPROOT;
+    }
     flags
 }
 

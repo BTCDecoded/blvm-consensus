@@ -34,22 +34,23 @@
 //!
 //! ## Template Hash Calculation
 //!
-//! Template hash = SHA256(SHA256(template_preimage))
+//! Template hash = SHA256(DefaultCheckTemplateVerifyHash preimage)
 //!
 //! Template preimage includes:
 //! - Transaction version (4 bytes, little-endian)
-//! - Input count (varint)
-//! - For each input: prevout hash, prevout index, sequence (NO scriptSig)
-//! - Output count (varint)
-//! - For each output: value, script length, script bytes
 //! - Locktime (4 bytes, little-endian)
-//! - Input index (4 bytes, little-endian) - which input is being verified
+//! - ScriptSigs hash, if any input has a non-empty scriptSig
+//! - Input count (4 bytes, little-endian)
+//! - Sequences hash
+//! - Output count (4 bytes, little-endian)
+//! - Outputs hash
+//! - Input index (4 bytes, little-endian)
 //!
 //! ## Opcode Behavior
 //!
 //! OP_CHECKTEMPLATEVERIFY - OP_NOP4 (BIP-119):
-//! - Consumes: [template_hash] (32 bytes from stack)
-//! - Produces: Nothing (fails if template doesn't match)
+//! - Reads the top stack item (32 bytes) and leaves it on the stack
+//! - Fails if the template hash does not match
 //! - Requires: Full transaction context (tx, input_index)
 //!
 //! ## Usage
@@ -74,15 +75,16 @@ use sha2::{Digest, Sha256};
 
 /// Calculate transaction template hash for BIP119 CTV
 ///
-/// Template hash is SHA256(SHA256(template_preimage)) where template_preimage
-/// includes version, inputs, outputs, locktime, and input index.
+/// Template hash is SHA256 of the BIP119 DefaultCheckTemplateVerifyHash preimage:
+/// version, locktime, optional scriptSigs hash, input count, sequences hash,
+/// output count, outputs hash, and input index.
 ///
 /// Mathematical specification: Orange Paper Section 5.4.6
 ///
 /// **TemplateHash**: 𝒯𝒳 × ℕ → ℍ
 ///
 /// For transaction tx and input index i:
-/// - TemplateHash(tx, i) = SHA256(SHA256(TemplatePreimage(tx, i)))
+/// - TemplateHash(tx, i) = SHA256(TemplatePreimage(tx, i))
 ///
 /// # Arguments
 ///
@@ -126,65 +128,42 @@ pub fn calculate_template_hash(tx: &Transaction, input_index: usize) -> Result<H
         ));
     }
 
-    // Build template preimage with pre-allocated capacity for performance
-    // Estimate: 4 (version) + 9 (varint max) + inputs*(32+4+4) + 9 (varint max) + outputs*(8+9+script) + 4 (locktime) + 4 (index)
-    let estimated_size = 4
-        + 9
-        + (tx.inputs.len() * 40)
-        + 9
-        + (tx
-            .outputs
-            .iter()
-            .map(|o| 8 + 9 + o.script_pubkey.len())
-            .sum::<usize>())
-        + 4
-        + 4;
-    let mut preimage = Vec::with_capacity(estimated_size);
-
-    // 1. Transaction version (4 bytes, little-endian)
+    // BIP119 DefaultCheckTemplateVerifyHash: one SHA256 over
+    // version, locktime, optional scriptSigs hash, input count, sequences hash,
+    // output count, outputs hash, and input index.
+    let mut preimage = Vec::with_capacity(4 + 4 + 32 + 4 + 32 + 4 + 32 + 4);
     preimage.extend_from_slice(&(tx.version as u32).to_le_bytes());
-
-    // 2. Input count (varint)
-    preimage.extend_from_slice(&encode_varint(tx.inputs.len() as u64));
-
-    // 3. For each input: prevout hash, prevout index, sequence (NO scriptSig)
-    for input in &tx.inputs {
-        // Previous output hash (32 bytes)
-        preimage.extend_from_slice(&input.prevout.hash);
-        // Previous output index (4 bytes, little-endian)
-        preimage.extend_from_slice(&input.prevout.index.to_le_bytes());
-        // Sequence (4 bytes, little-endian)
-        preimage.extend_from_slice(&(input.sequence as u32).to_le_bytes());
-        // Note: scriptSig is NOT included in template (key difference from sighash)
-    }
-
-    // 4. Output count (varint)
-    preimage.extend_from_slice(&encode_varint(tx.outputs.len() as u64));
-
-    // 5. For each output: value, script length, script bytes
-    for output in &tx.outputs {
-        // Value (8 bytes, little-endian)
-        preimage.extend_from_slice(&output.value.to_le_bytes());
-        // Script length (varint)
-        preimage.extend_from_slice(&encode_varint(output.script_pubkey.len() as u64));
-        // Script bytes
-        preimage.extend_from_slice(&output.script_pubkey);
-    }
-
-    // 6. Locktime (4 bytes, little-endian)
     preimage.extend_from_slice(&(tx.lock_time as u32).to_le_bytes());
 
-    // 7. Input index (4 bytes, little-endian) - which input is being verified
+    if tx.inputs.iter().any(|input| !input.script_sig.is_empty()) {
+        let mut script_sigs = Vec::new();
+        for input in &tx.inputs {
+            script_sigs.extend_from_slice(&encode_varint(input.script_sig.len() as u64));
+            script_sigs.extend_from_slice(&input.script_sig);
+        }
+        preimage.extend_from_slice(&Sha256::digest(&script_sigs));
+    }
+
+    preimage.extend_from_slice(&(tx.inputs.len() as u32).to_le_bytes());
+    let mut sequences = Vec::with_capacity(tx.inputs.len() * 4);
+    for input in &tx.inputs {
+        sequences.extend_from_slice(&(input.sequence as u32).to_le_bytes());
+    }
+    preimage.extend_from_slice(&Sha256::digest(&sequences));
+
+    preimage.extend_from_slice(&(tx.outputs.len() as u32).to_le_bytes());
+    let mut outputs = Vec::new();
+    for output in &tx.outputs {
+        outputs.extend_from_slice(&output.value.to_le_bytes());
+        outputs.extend_from_slice(&encode_varint(output.script_pubkey.len() as u64));
+        outputs.extend_from_slice(&output.script_pubkey);
+    }
+    preimage.extend_from_slice(&Sha256::digest(&outputs));
     preimage.extend_from_slice(&(input_index as u32).to_le_bytes());
 
-    // 8. Double SHA256: SHA256(SHA256(preimage))
-    // Security: Use SHA256 which is cryptographically secure and constant-time
-    let hash1 = Sha256::digest(&preimage);
-    let hash2 = Sha256::digest(hash1);
-
-    // Convert to Hash type (32 bytes)
+    let digest = Sha256::digest(&preimage);
     let mut template_hash = [0u8; 32];
-    template_hash.copy_from_slice(&hash2);
+    template_hash.copy_from_slice(&digest);
 
     Ok(template_hash)
 }
@@ -422,11 +401,13 @@ mod tests {
             lock_time: 0,
         };
 
-        // Template hashes should be identical (scriptSig not included)
         let hash1 = calculate_template_hash(&tx1, 0).unwrap();
         let hash2 = calculate_template_hash(&tx2, 0).unwrap();
 
-        assert_eq!(hash1, hash2, "Template hash should not include scriptSig");
+        assert_ne!(
+            hash1, hash2,
+            "Template hash must commit to non-empty scriptSigs"
+        );
     }
 
     #[test]
