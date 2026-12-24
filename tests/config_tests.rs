@@ -15,6 +15,13 @@ fn env_remove(key: &str) {
     unsafe { std::env::remove_var(key) }
 }
 
+fn lock_config_env() -> std::sync::MutexGuard<'static, ()> {
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn test_network_message_limits_default() {
     let limits = NetworkMessageLimits::default();
@@ -52,6 +59,7 @@ fn test_consensus_config_default() {
 
 #[test]
 fn test_consensus_config_from_env() {
+    let _env = lock_config_env();
     // Test that from_env() doesn't panic
     // Note: Actual env var testing would require setting/unsetting env vars
     let _config = ConsensusConfig::from_env();
@@ -102,6 +110,7 @@ fn test_config_deserialization() {
 
 #[test]
 fn test_get_consensus_config_returns_defaults() {
+    let _env = lock_config_env();
     use blvm_consensus::config::{
         get_assume_valid_height, get_consensus_config, get_consensus_config_ref,
         get_n_minimum_chain_work, use_overlay_delta,
@@ -121,6 +130,7 @@ fn test_get_consensus_config_returns_defaults() {
 
 #[test]
 fn test_consensus_config_from_env_parses_values() {
+    let _env = lock_config_env();
     let keys = [
         "BLVM_ASSUME_VALID_HEIGHT",
         "BLVM_MEMPOOL_MB",
@@ -149,6 +159,7 @@ fn test_consensus_config_from_env_parses_values() {
 
 #[test]
 fn test_consensus_config_from_env_parses_debug_and_feature_flags() {
+    let _env = lock_config_env();
     env_remove("BLVM_CONSENSUS_DEBUG");
     env_remove("BLVM_CONSENSUS_FEATURES");
 
@@ -176,6 +187,7 @@ fn test_consensus_config_from_env_parses_debug_and_feature_flags() {
 
 #[test]
 fn test_consensus_config_from_env_parses_performance_and_mempool_tuning() {
+    let _env = lock_config_env();
     let keys = [
         "BLVM_MEMPOOL_TXS",
         "BLVM_MEMPOOL_EXPIRY_HOURS",
@@ -204,6 +216,7 @@ fn test_consensus_config_from_env_parses_performance_and_mempool_tuning() {
 
 #[test]
 fn test_consensus_config_from_env_parses_advanced_overrides() {
+    let _env = lock_config_env();
     env_remove("BLVM_RBF");
     env_remove("BLVM_MAX_BLOCK_SIZE");
 
@@ -220,6 +233,7 @@ fn test_consensus_config_from_env_parses_advanced_overrides() {
 
 #[test]
 fn test_block_validation_override_env_vars_are_not_parsed() {
+    let _env = lock_config_env();
     let keys = [
         "BLVM_COINBASE_MATURITY",
         "BLVM_MAX_SIGOPS_COST",
@@ -246,6 +260,7 @@ fn test_block_validation_override_env_vars_are_not_parsed() {
 
 #[test]
 fn test_consensus_config_from_env_parses_network_limits() {
+    let _env = lock_config_env();
     env_remove("BLVM_MAX_ADDR_ADDRESSES");
     env_remove("BLVM_MAX_INV_ITEMS");
     env_remove("BLVM_MAX_HEADERS");
@@ -266,6 +281,7 @@ fn test_consensus_config_from_env_parses_network_limits() {
 
 #[test]
 fn test_consensus_config_from_env_parses_extended_mempool_and_network_limits() {
+    let _env = lock_config_env();
     let keys = [
         "BLVM_MAX_USER_AGENT_LENGTH",
         "BLVM_MEMPOOL_MIN_RELAY_FEE",
@@ -294,6 +310,7 @@ fn test_consensus_config_from_env_parses_extended_mempool_and_network_limits() {
 
 #[test]
 fn test_consensus_config_from_env_parses_utxo_commitment_and_performance_tuning() {
+    let _env = lock_config_env();
     let keys = [
         "BLVM_UTXO_COMMITMENT_MAX_SET_MB",
         "BLVM_UTXO_COMMITMENT_MAX_UTXO_COUNT",
@@ -331,6 +348,7 @@ fn test_consensus_config_from_env_parses_utxo_commitment_and_performance_tuning(
 
 #[test]
 fn test_consensus_config_from_env_parses_ibd_chunk_settings() {
+    let _env = lock_config_env();
     let keys = ["BLVM_IBD_CHUNK_THRESHOLD", "BLVM_IBD_MIN_CHUNK_SIZE"];
     for key in keys {
         env_remove(key);
@@ -350,6 +368,7 @@ fn test_consensus_config_from_env_parses_ibd_chunk_settings() {
 
 #[test]
 fn test_consensus_config_from_env_parses_custom_checkpoints() {
+    let _env = lock_config_env();
     env_remove("BLVM_CUSTOM_CHECKPOINTS");
     env_set("BLVM_CUSTOM_CHECKPOINTS", "100000, 250000 ,500000");
 
