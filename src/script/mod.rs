@@ -1804,6 +1804,30 @@ fn failed_multisig_nullfail(flags: u32, success: bool, any_nonempty_signature: b
     Ok(())
 }
 
+/// Peak stack for a canonical CHECKMULTISIG spend.
+///
+/// Bare: scriptSig items, then `OP_m`, `n` keys, and `OP_n`.
+/// P2SH: the redeem is popped first, then the same redeem evaluation.
+fn multisig_stack_peak(script_sig_items: usize, n: usize, p2sh: bool) -> usize {
+    if p2sh {
+        script_sig_items.saturating_add(n).saturating_add(1)
+    } else {
+        script_sig_items.saturating_add(n).saturating_add(2)
+    }
+}
+
+fn reject_if_multisig_stack_overflow(
+    script_sig_items: usize,
+    n: usize,
+    p2sh: bool,
+) -> Option<Result<bool>> {
+    if multisig_stack_peak(script_sig_items, n, p2sh) > MAX_STACK_SIZE {
+        Some(Err(make_stack_overflow_error()))
+    } else {
+        None
+    }
+}
+
 /// P2SH-multisig fast path: when redeem script matches `OP_m <pubkeys> OP_n OP_CHECKMULTISIG`,
 /// verify inline or defer cartesian trials to [`EcdsaSignatureCollector`] when provided.
 /// Returns Some(Ok(true/false)) if we handled it, None to fall through to interpreter.
@@ -1848,7 +1872,10 @@ fn try_verify_p2sh_multisig_fast_path(
     if &redeem_hash[..] != expected_hash {
         return Some(Ok(false));
     }
-    let (m, _n, pubkeys) = parse_redeem_multisig(redeem)?;
+    let (m, n, pubkeys) = parse_redeem_multisig(redeem)?;
+    if let Some(overflow) = reject_if_multisig_stack_overflow(pushes.len(), n as usize, true) {
+        return Some(overflow);
+    }
     // The redeem is the last push. Items under it are the stack, bottom to top.
     let stack = &pushes[..pushes.len() - 1];
     let Some((dummy, signatures)) = checkmultisig_window(stack, m, false) else {
@@ -2066,8 +2093,11 @@ fn try_verify_bare_multisig_fast_path(
         &crate::transaction_hash::SighashMidstateCache,
     >,
 ) -> Option<Result<bool>> {
-    let (m, _n, pubkeys) = parse_redeem_multisig(script_pubkey)?;
+    let (m, n, pubkeys) = parse_redeem_multisig(script_pubkey)?;
     let pushes = parse_borrowed_pushes(script_sig)?;
+    if let Some(overflow) = reject_if_multisig_stack_overflow(pushes.len(), n as usize, false) {
+        return Some(overflow);
+    }
     let Some((dummy, signatures)) = checkmultisig_window(&pushes, m, false) else {
         return Some(Ok(false));
     };
@@ -2178,6 +2208,11 @@ fn verify_p2sh_p2pkh_redeem(
         usize,
     )>,
 ) -> Result<bool> {
+    if signature_bytes.len() > MAX_SCRIPT_ELEMENT_SIZE
+        || pubkey_bytes.len() > MAX_SCRIPT_ELEMENT_SIZE
+    {
+        return Ok(false);
+    }
     #[cfg(feature = "production")]
     let sighash = if let Some(precomp) = precomputed_sighash_all {
         precomp
@@ -2298,6 +2333,11 @@ fn verify_p2sh_p2pk_redeem(
         &crate::transaction_hash::SighashMidstateCache,
     >,
 ) -> Result<bool> {
+    if signature_bytes.len() > MAX_SCRIPT_ELEMENT_SIZE
+        || pubkey_bytes.len() > MAX_SCRIPT_ELEMENT_SIZE
+    {
+        return Ok(false);
+    }
     use crate::transaction_hash::{SighashType, calculate_transaction_sighash_single_input_ref};
     let sighash_byte = signature_bytes[signature_bytes.len() - 1];
     let sighash_type = SighashType::from_byte(sighash_byte);
@@ -6777,6 +6817,9 @@ fn execute_opcode(
 /// Borrows `script_sig`. Numeric opcodes are not this pattern.
 #[inline(always)]
 fn parse_p2sh_p2pkh_pushes(script_sig: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    if script_sig.len() > MAX_SCRIPT_SIZE {
+        return None;
+    }
     let mut i = 0;
     let (adv1, s_start, s_end) = parse_one_data_push(script_sig, i)?;
     i += adv1;
@@ -6796,6 +6839,12 @@ fn parse_p2sh_p2pkh_pushes(script_sig: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let sig = &script_sig[s_start..s_end];
     let pubkey = &script_sig[p_start..p_end];
     let redeem = &script_sig[r_start..r_end];
+    if sig.len() > MAX_SCRIPT_ELEMENT_SIZE
+        || pubkey.len() > MAX_SCRIPT_ELEMENT_SIZE
+        || redeem.len() > MAX_SCRIPT_ELEMENT_SIZE
+    {
+        return None;
+    }
     if sig.is_empty() || redeem.len() != 25 {
         return None;
     }
@@ -6814,6 +6863,9 @@ fn parse_p2sh_p2pkh_pushes(script_sig: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 /// Borrows `script_sig`. Numeric opcodes are not this pattern.
 #[inline(always)]
 fn parse_p2sh_p2pk_pushes(script_sig: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    if script_sig.len() > MAX_SCRIPT_SIZE {
+        return None;
+    }
     let mut i = 0;
     let (adv1, s_start, s_end) = parse_one_data_push(script_sig, i)?;
     i += adv1;
@@ -6827,6 +6879,9 @@ fn parse_p2sh_p2pk_pushes(script_sig: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     }
     let sig = &script_sig[s_start..s_end];
     let redeem = &script_sig[r_start..r_end];
+    if sig.len() > MAX_SCRIPT_ELEMENT_SIZE || redeem.len() > MAX_SCRIPT_ELEMENT_SIZE {
+        return None;
+    }
     if sig.is_empty() {
         return None;
     }
