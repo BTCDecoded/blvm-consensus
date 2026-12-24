@@ -401,19 +401,46 @@ impl SchnorrSignatureCollector {
             .as_ref()
             .map(|soa| soa.next_slot.load(Ordering::Relaxed) > 0)
             .unwrap_or(false);
-        !soa_occupied && self.tasks.is_empty()
+        let p521_packed_empty = self
+            .p521_packed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let p521_delving_empty = self
+            .p521_delving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        !soa_occupied && self.tasks.is_empty() && p521_packed_empty && p521_delving_empty
     }
 
     /// Merge tasks from another collector (for per-thread collection merge).
-    /// No-op when using SoA.
+    /// Schnorr SoA slots are shared directly; P-521 batches are always merged.
     #[cfg(feature = "rayon")]
     pub fn extend_from(&self, other: &Self) {
-        if self.soa.is_some() {
-            return;
+        if self.soa.is_none() {
+            while let Some((_, task)) = other.tasks.pop() {
+                let new_idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+                self.tasks.push((new_idx, task));
+            }
         }
-        while let Some((_, task)) = other.tasks.pop() {
-            let new_idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
-            self.tasks.push((new_idx, task));
+        {
+            let mut other_packed = other.p521_packed.lock().unwrap_or_else(|e| e.into_inner());
+            if !other_packed.is_empty() {
+                self.p521_packed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .append(&mut other_packed);
+            }
+        }
+        {
+            let mut other_delving = other.p521_delving.lock().unwrap_or_else(|e| e.into_inner());
+            if !other_delving.is_empty() {
+                self.p521_delving
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .append(&mut other_delving);
+            }
         }
     }
 }
@@ -794,5 +821,31 @@ mod tests {
         collector.collect_with_index(1, &msg, &pk, &bad_sig);
         let res = collector.verify_batch().expect("batch verify");
         assert_eq!(res, vec![true, false]);
+    }
+
+    #[cfg(feature = "production")]
+    #[test]
+    fn test_schnorr_collector_tracks_and_merges_p521_batches() {
+        let msg = [7u8; 32];
+        let mut sk = [0u8; 66];
+        sk[1] = 5;
+        sk[65] = 9;
+        let pk = blvm_secp521r1::schnorr::pubkey_from_secret(&sk).unwrap();
+        let sig = blvm_secp521r1::schnorr::sign(&msg, &sk, &[2u8; 32]).unwrap();
+
+        let src = SchnorrSignatureCollector::new();
+        assert!(src.is_empty());
+        assert!(src.collect_p521_packed66(&msg, &sig, &pk));
+        assert!(!src.is_empty());
+
+        #[cfg(feature = "rayon")]
+        {
+            let dst = SchnorrSignatureCollector::new_with_capacity(4);
+            assert!(dst.is_empty());
+            dst.extend_from(&src);
+            assert!(!dst.is_empty());
+            assert!(src.is_empty());
+            assert!(dst.verify_p521_batches().unwrap());
+        }
     }
 }
