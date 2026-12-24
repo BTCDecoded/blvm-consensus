@@ -9618,6 +9618,22 @@ fn execute_opcode_with_context_full(
                 let message_bytes = stack.pop().unwrap(); // Second
                 let signature_bytes = stack.pop().unwrap(); // Third
 
+                // BIP-342/348: non-empty signature charges 50 units of tapscript validation weight.
+                const VALIDATION_WEIGHT_PER_SIGOP: i64 = 50;
+                let success = !signature_bytes.is_empty();
+                if success {
+                    if let Some(weight) = ctx.tapscript_validation_weight {
+                        let left = weight.get() - VALIDATION_WEIGHT_PER_SIGOP;
+                        weight.set(left);
+                        if left < 0 {
+                            return Err(script_fail(
+                                ScriptErrorCode::SigCount,
+                                "Too much signature validation relative to witness weight",
+                            ));
+                        }
+                    }
+                }
+
                 // BIP-348: If pubkey size is zero, script MUST fail
                 if pubkey_bytes.is_empty() {
                     return Err(ConsensusError::ScriptErrorWithCode {
@@ -9626,8 +9642,19 @@ fn execute_opcode_with_context_full(
                     });
                 }
 
+                if pubkey_bytes.len() != 32 {
+                    if flags & flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE != 0 {
+                        return Err(script_fail(
+                            ScriptErrorCode::PubkeyType,
+                            "Discouraged upgradable public key type",
+                        ));
+                    }
+                    stack.push(to_stack_element(if success { &[0x01] } else { &[] }));
+                    return Ok(true);
+                }
+
                 // BIP-348: If signature is empty, push empty vector and continue
-                if signature_bytes.is_empty() {
+                if !success {
                     stack.push(to_stack_element(&[])); // Empty vector, not 0
                     return Ok(true);
                 }
@@ -9656,9 +9683,6 @@ fn execute_opcode_with_context_full(
                     // BIP-348: Validation failure immediately terminates script execution
                     return Ok(false);
                 }
-
-                // BIP-342/348: per-tapscript validation weight enforces signature-related limits during
-                // execution. They are not added to `MAX_BLOCK_SIGOPS_COST` (witness v1 returns 0).
 
                 // BIP-348: Push 0x01 (single byte) if valid
                 stack.push(to_stack_element(&[0x01])); // Single byte 0x01, not 1
@@ -10073,5 +10097,122 @@ mod property_tests {
         // 6-byte value exceeds even the 5-byte locktime limit.
         let six_bytes = [0x01, 0x00, 0x00, 0x00, 0x00, 0x01];
         assert!(script_num_decode(&six_bytes, SCRIPT_NUM_LOCKTIME_MAX_SIZE).is_err());
+    }
+
+    #[cfg(feature = "csfs")]
+    #[test]
+    fn test_csfs_charges_validation_weight_and_checks_upgradable_pubkey_flag() {
+        use crate::opcodes::OP_CHECKSIGFROMSTACK;
+        use crate::script::flags::SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE;
+        use crate::types::{Network, OutPoint, Transaction, TransactionInput, TransactionOutput};
+
+        let tx = Transaction {
+            version: 2,
+            inputs: vec![TransactionInput {
+                prevout: OutPoint {
+                    hash: [1u8; 32],
+                    index: 0,
+                },
+                script_sig: vec![],
+                sequence: 0xffff_ffff,
+            }]
+            .into(),
+            outputs: vec![TransactionOutput {
+                value: 1000,
+                script_pubkey: vec![0x51],
+            }]
+            .into(),
+            lock_time: 0,
+        };
+        let prevout_values = [2000i64];
+        let prevout_spks: [&[u8]; 1] = [&[0x51]];
+        let script = [OP_CHECKSIGFROMSTACK];
+        // Unknown 33-byte pubkey with non-empty sig:
+        let make_stack = || {
+            vec![
+                vec![0xaa; 64].into(), // signature
+                b"msg".to_vec().into(),
+                vec![0x02; 33].into(), // unknown pubkey type
+            ]
+        };
+
+        // 1. Validation weight budget too small (< 50) must fail.
+        let mut stack = make_stack();
+        let res = eval_script_with_context_full(
+            &script,
+            &mut stack,
+            0,
+            TxRef::from_owned(&tx, None),
+            0,
+            &prevout_values,
+            &prevout_spks,
+            Some(1),
+            None,
+            Network::Regtest,
+            SigVersion::Tapscript,
+            None,
+            None,
+            None,
+            Some(49),
+            #[cfg(feature = "production")]
+            None,
+            None,
+            #[cfg(feature = "production")]
+            None,
+        );
+        assert!(res.is_err() || matches!(res, Ok(false)));
+
+        // 2. Sufficient budget (50) with unknown pubkey type succeeds when flag is clear.
+        let mut stack = make_stack();
+        let ok = eval_script_with_context_full(
+            &script,
+            &mut stack,
+            0,
+            TxRef::from_owned(&tx, None),
+            0,
+            &prevout_values,
+            &prevout_spks,
+            Some(1),
+            None,
+            Network::Regtest,
+            SigVersion::Tapscript,
+            None,
+            None,
+            None,
+            Some(50),
+            #[cfg(feature = "production")]
+            None,
+            None,
+            #[cfg(feature = "production")]
+            None,
+        )
+        .unwrap();
+        assert!(ok);
+
+        // 3. Unknown pubkey type fails when SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE is set.
+        let mut stack = make_stack();
+        let res = eval_script_with_context_full(
+            &script,
+            &mut stack,
+            SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE,
+            TxRef::from_owned(&tx, None),
+            0,
+            &prevout_values,
+            &prevout_spks,
+            Some(1),
+            None,
+            Network::Regtest,
+            SigVersion::Tapscript,
+            None,
+            None,
+            None,
+            Some(100),
+            #[cfg(feature = "production")]
+            None,
+            None,
+            #[cfg(feature = "production")]
+            None,
+        );
+        assert!(res.is_err() || matches!(res, Ok(false)));
     }
 }
