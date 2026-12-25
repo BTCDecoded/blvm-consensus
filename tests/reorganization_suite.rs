@@ -967,3 +967,80 @@ fn one_block_reorg_at_the_parent_timestamp_connects_on_the_eleven_header_median(
         "parent-timestamp reorg must connect against the 11-header median: {result:?}"
     );
 }
+
+#[test]
+fn stale_new_chain_headers_do_not_set_mtp_for_a_later_fork_block() {
+    use blvm_consensus::block::{BlockValidationContext, connect_block};
+    use blvm_consensus::mining::calculate_merkle_root;
+    use blvm_consensus::segwit::Witness;
+
+    let (current, utxo_at_tip, undo) = connect_regtest_chain_with_undo(2);
+    let prefix = current[0].clone();
+    let prefix_hash = block_hash(&prefix.header);
+    let ctx = BlockValidationContext::for_network(Network::Regtest);
+
+    let mut fork = vec![prefix.clone()];
+    let mut utxo = {
+        let (_, utxo_at_1, _) = connect_regtest_chain_with_undo(1);
+        utxo_at_1
+    };
+    let mut prev_hash = prefix_hash;
+    let timestamps = [
+        prefix.header.timestamp.saturating_add(10_000),
+        prefix.header.timestamp.saturating_add(50),
+    ];
+    for (i, timestamp) in timestamps.iter().enumerate() {
+        let height = 2 + i as u64;
+        let mut coinbase = regtest_coinbase(height);
+        coinbase.inputs[0].script_sig.push(0x01);
+        let merkle_root = calculate_merkle_root(&[coinbase.clone()]).expect("merkle");
+        let mut block = Block {
+            header: BlockHeader {
+                version: 4,
+                prev_block_hash: prev_hash,
+                merkle_root,
+                timestamp: *timestamp,
+                bits: 0x0300ffff,
+                nonce: 20_000 + height,
+            },
+            transactions: vec![coinbase].into(),
+        };
+        blvm_consensus::pow::meet_regtest_proof_of_work(&mut block.header);
+        let witnesses: Vec<Vec<Witness>> = block
+            .transactions
+            .iter()
+            .map(|tx| tx.inputs.iter().map(|_| Witness::default()).collect())
+            .collect();
+        let (result, new_utxo, _) =
+            connect_block(&block, witnesses.as_slice(), utxo, height, &ctx).unwrap();
+        assert!(
+            matches!(result, blvm_consensus::ValidationResult::Valid),
+            "fork fixture block {height} must connect without MTP: {result:?}"
+        );
+        utxo = new_utxo;
+        prev_hash = block_hash(&block.header);
+        fork.push(block);
+    }
+
+    let stale: Vec<BlockHeader> = current.iter().map(|b| b.header.clone()).collect();
+    let witnesses = witnesses_for_chain(&fork);
+    let result = reorganize_chain_with_witnesses(
+        &fork,
+        &witnesses,
+        Some(stale.as_slice()),
+        &current,
+        utxo_at_tip,
+        2,
+        None::<fn(&Block) -> Option<Vec<blvm_consensus::segwit::Witness>>>,
+        None::<fn(u64) -> Option<Vec<BlockHeader>>>,
+        Some(|hash: &Hash| undo.get(hash).cloned()),
+        Some(noop_put_undo),
+        TEST_NETWORK_TIME,
+        Network::Regtest,
+        None,
+    );
+    assert!(
+        result.is_err(),
+        "later fork block must use the connected fork median, not the stale parent window: {result:?}"
+    );
+}
