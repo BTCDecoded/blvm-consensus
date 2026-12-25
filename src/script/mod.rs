@@ -485,6 +485,7 @@ fn dead_branch_opcode_error(opcode: u8) -> Option<ScriptErrorCode> {
 /// Advance past one opcode + its push data in a script byte slice.
 /// Returns the number of bytes to skip (always >= 1).
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn op_advance(script: &[u8], pc: usize) -> usize {
     let opcode = script[pc];
     match opcode {
@@ -527,7 +528,7 @@ pub(crate) fn op_advance(script: &[u8], pc: usize) -> usize {
 ///
 /// A short `OP_PUSHDATA*` header is not an opcode. The tapscript success scan
 /// must stop there instead of reading the leftover length bytes as opcodes.
-fn tapscript_opcode_end(script: &[u8], pc: usize) -> Option<usize> {
+pub(crate) fn tapscript_opcode_end(script: &[u8], pc: usize) -> Option<usize> {
     let opcode = *script.get(pc)?;
     let end = if opcode == 0 {
         pc.checked_add(1)?

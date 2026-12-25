@@ -6,7 +6,7 @@
 
 use crate::error::Result;
 use crate::opcodes::*;
-use crate::script::{is_op_success, is_push_opcode, op_advance};
+use crate::script::{is_op_success, is_push_opcode, tapscript_opcode_end};
 use crate::types::{ByteString, Transaction};
 
 /// Known `OP_RETURN` payload prefixes (bytes after the push opcode, not brand names).
@@ -104,14 +104,12 @@ fn has_op_success(script: &[u8]) -> bool {
         if is_op_success(script[pc]) {
             return true;
         }
-        let adv = op_advance(script, pc);
-        if adv == 0 {
-            return true;
-        }
-        pc = pc.saturating_add(adv);
-        if pc > script.len() {
-            return true;
-        }
+        // A short push is not an opcode. Stop instead of reading leftover
+        // length bytes as OP_SUCCESS or as a later opcode.
+        let Some(end) = tapscript_opcode_end(script, pc) else {
+            return false;
+        };
+        pc = end;
     }
     false
 }
@@ -167,21 +165,20 @@ fn find_single_unexec_if(script: &[u8]) -> Option<(usize, usize)> {
                 if !is_push_opcode(op) {
                     return None;
                 }
-                let adv = op_advance(script, inner);
-                if adv == 0
-                    || inner + adv > script.len()
-                    || push_exceeds_element_limit(script, inner, adv)
-                {
+                let end = tapscript_opcode_end(script, inner)?;
+                let adv = end.saturating_sub(inner);
+                if adv == 0 || push_exceeds_element_limit(script, inner, adv) {
                     return None;
                 }
-                inner += adv;
+                inner = end;
             }
         } else {
-            let adv = op_advance(script, pc);
-            if adv == 0 || pc + adv > script.len() || push_exceeds_element_limit(script, pc, adv) {
+            let end = tapscript_opcode_end(script, pc)?;
+            let adv = end.saturating_sub(pc);
+            if adv == 0 || push_exceeds_element_limit(script, pc, adv) {
                 return None;
             }
-            pc += adv;
+            pc = end;
         }
     }
     found
@@ -225,11 +222,8 @@ fn scan_nulldata(script: &[u8]) -> Option<ScriptTemplate> {
             if !is_push_opcode(script[pc]) {
                 return None;
             }
-            let adv = op_advance(script, pc);
-            if adv == 0 || pc + adv > script.len() {
-                return None;
-            }
-            pc += adv;
+            let end = tapscript_opcode_end(script, pc)?;
+            pc = end;
         }
         return Some(ScriptTemplate::NullDataOp13);
     }
@@ -456,6 +450,17 @@ pub(crate) fn try_verify_p2tr_unexec_if_fast_path_ref(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unexec_if_declines_a_truncated_pushdata2() {
+        // Interior `OP_PUSHDATA2` with one length byte. The leftover `0x68` is
+        // `OP_ENDIF` if the scanner advances by one instead of rejecting the push.
+        let pk = [0x11u8; 32];
+        let mut script = push32_checksig(pk);
+        script.extend_from_slice(&[OP_0, OP_IF, OP_PUSHDATA2, 0x68]);
+        assert!(find_single_unexec_if(&script).is_none());
+        assert_eq!(scan(&script), ScriptTemplate::Unknown);
+    }
 
     #[test]
     fn unexec_if_declines_a_push_over_520_bytes() {

@@ -298,16 +298,26 @@ pub fn reorganize_chain_with_witnesses(
             }
             mtp_header_buf.extend(headers.iter().cloned());
             Some(mtp_header_buf.as_slice())
-        } else if let Some(headers) = new_chain_headers {
-            Some(headers)
-        } else if i > 0 {
-            let start = i.saturating_sub(crate::bip113::MEDIAN_TIME_BLOCKS);
-            mtp_header_buf.extend(new_chain[start..i].iter().map(|b| b.header.clone()));
-            Some(mtp_header_buf.as_slice())
-        } else if new_height == 0 {
-            Some(&[])
         } else {
-            None
+            // `new_chain_headers` is the parent window at the first fork
+            // height. Reusing that same slice at every later height is stale.
+            // Build the window that ends at the parent of this block.
+            fill_mtp_headers_before(
+                &mut mtp_header_buf,
+                new_chain,
+                i,
+                current_chain,
+                current_ancestor_index,
+                new_chain_headers,
+                expected,
+            );
+            if expected == 0 {
+                Some(&[])
+            } else if mtp_header_buf.is_empty() {
+                None
+            } else {
+                Some(mtp_header_buf.as_slice())
+            }
         };
 
         let context = if let Some(build) = connect_context_for_height.as_mut() {
@@ -604,6 +614,78 @@ pub fn common_ancestor_height_at_reorg(
         .saturating_sub(1)
         .saturating_sub(ca.current_chain_index);
     Ok(current_height.saturating_sub(blocks_after as u64))
+}
+
+/// Headers immediately before `new_chain[i]`, oldest to newest, at most `expected`.
+///
+/// Disconnected current-chain headers after the ancestor are not parents of the
+/// fork. A supplied `new_chain_headers` slice is used only when it ends at this
+/// block's parent.
+fn fill_mtp_headers_before(
+    out: &mut Vec<BlockHeader>,
+    new_chain: &[Block],
+    i: usize,
+    current_chain: &[Block],
+    current_ancestor_index: usize,
+    new_chain_headers: Option<&[BlockHeader]>,
+    expected: usize,
+) {
+    if expected == 0 {
+        return;
+    }
+    let mut collected: Vec<BlockHeader> = Vec::with_capacity(expected);
+    let mut idx = i;
+    while collected.len() < expected && idx > 0 {
+        idx -= 1;
+        collected.push(new_chain[idx].header.clone());
+    }
+    collected.reverse();
+
+    if collected.len() < expected && current_ancestor_index < current_chain.len() {
+        let ancestor_hash = calculate_block_hash(&current_chain[current_ancestor_index].header);
+        let have_ancestor = collected
+            .iter()
+            .any(|h| calculate_block_hash(h) == ancestor_hash);
+        let mut c = if have_ancestor {
+            current_ancestor_index
+        } else {
+            current_ancestor_index + 1
+        };
+        let mut prefix = Vec::new();
+        while collected.len() + prefix.len() < expected && c > 0 {
+            c -= 1;
+            prefix.push(current_chain[c].header.clone());
+        }
+        if !have_ancestor && collected.len() + prefix.len() < expected {
+            prefix.push(current_chain[current_ancestor_index].header.clone());
+        }
+        prefix.reverse();
+        prefix.extend(collected);
+        collected = prefix;
+    }
+
+    if collected.len() < expected && i > 0 {
+        if let (Some(supplied), Some(parent)) = (new_chain_headers, new_chain.get(i - 1)) {
+            let parent_hash = calculate_block_hash(&parent.header);
+            if supplied
+                .last()
+                .is_some_and(|h| calculate_block_hash(h) == parent_hash)
+            {
+                let mut window = supplied.to_vec();
+                if window.len() > expected {
+                    window = window.split_off(window.len() - expected);
+                }
+                if window.len() > collected.len() {
+                    collected = window;
+                }
+            }
+        }
+    }
+
+    if collected.len() > expected {
+        collected = collected.split_off(collected.len() - expected);
+    }
+    out.extend(collected);
 }
 
 fn find_common_ancestor(
