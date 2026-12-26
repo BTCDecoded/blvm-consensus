@@ -726,10 +726,17 @@ pub fn fit_payouts_to_reward(
         ));
     }
     let max = subsidy.saturating_add(fees);
-    let sum: Integer = payouts
-        .iter()
-        .map(|(v, _)| *v)
-        .fold(0, |a, b| a.saturating_add(b));
+    let mut sum: Integer = 0;
+    for (v, _) in payouts {
+        if *v < 0 || *v > crate::constants::MAX_MONEY {
+            return Err(crate::error::ConsensusError::EconomicValidation(
+                format!("payout {v} is outside the money range").into(),
+            ));
+        }
+        sum = sum.checked_add(*v).ok_or_else(|| {
+            crate::error::ConsensusError::EconomicValidation("payout sum overflow".into())
+        })?;
+    }
     if sum > max {
         return Err(crate::error::ConsensusError::EconomicValidation(
             format!("payouts {sum} exceed subsidy+fees {max}").into(),
@@ -737,7 +744,17 @@ pub fn fit_payouts_to_reward(
     }
     let mut out = payouts.to_vec();
     if sum < max {
-        out[0].0 = out[0].0.saturating_add(max - sum);
+        let top_up = max.checked_sub(sum).ok_or_else(|| {
+            crate::error::ConsensusError::EconomicValidation("payout top-up overflow".into())
+        })?;
+        out[0].0 = out[0].0.checked_add(top_up).ok_or_else(|| {
+            crate::error::ConsensusError::EconomicValidation("payout top-up overflow".into())
+        })?;
+    }
+    if out[0].0 > crate::constants::MAX_MONEY {
+        return Err(crate::error::ConsensusError::EconomicValidation(
+            format!("fitted payout {} exceeds MAX_MONEY", out[0].0).into(),
+        ));
     }
     Ok(out)
 }
