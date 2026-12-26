@@ -257,6 +257,21 @@ fn fit_payouts_tops_up_first_with_fees() {
 }
 
 #[test]
+fn fit_payouts_rejects_out_of_range_and_tops_up_zeros() {
+    let a = vec![OP_1];
+    let b = vec![OP_2];
+    assert!(fit_payouts_to_reward(&[(0, a.clone()), (-100_000_000, b.clone())], 100, 0).is_err());
+    assert!(fit_payouts_to_reward(&[(i64::MIN, a.clone())], 100, 0).is_err());
+    let fitted = fit_payouts_to_reward(&[(0, a.clone()), (0, b)], 100, 5).unwrap();
+    assert_eq!(fitted[0].0, 105);
+    assert_eq!(fitted[1].0, 0);
+    assert!(
+        fit_payouts_to_reward(&[(0, a)], crate::constants::MAX_MONEY, 1).is_err(),
+        "top-up must not push the first output past MAX_MONEY"
+    );
+}
+
+#[test]
 fn witness_commitment_script_roundtrips_extract() {
     let root = [7u8; 32];
     let nonce = [0u8; 32];
