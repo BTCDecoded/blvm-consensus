@@ -298,3 +298,26 @@ fn test_script_at_limit_accepted() {
         "Scripts at max_standard_script_size limit should be accepted"
     );
 }
+
+#[test]
+fn test_config_path_rejects_disabled_opcode() {
+    let config = MempoolConfig::default();
+    let tx = Transaction {
+        version: 1,
+        inputs: vec![].into(),
+        outputs: vec![TransactionOutput {
+            value: 0,
+            script_pubkey: vec![blvm_consensus::opcodes::OP_CAT],
+        }]
+        .into(),
+        lock_time: 0,
+    };
+    assert!(
+        !mempool::is_standard_tx_with_config(&tx, Some(&config)).unwrap(),
+        "disabled opcodes stay non-standard when a mempool config is present"
+    );
+    assert!(
+        !mempool::is_standard_tx_with_config(&tx, None).unwrap(),
+        "the same bare output stays non-standard with no mempool config"
+    );
+}

@@ -312,6 +312,8 @@ pub fn is_standard_tx_with_config(
             if reject_envelope {
                 return Ok(false);
             }
+        } else if !is_standard_script(s)? {
+            return Ok(false);
         }
     }
 
