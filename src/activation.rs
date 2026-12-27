@@ -107,6 +107,9 @@ impl IsForkActive for ForkActivationTable {
 
     #[inline]
     fn is_hashcover_active(&self, height: u64) -> bool {
+        // Hashcover is BIP360 plus OP_CHECKSHRINCS* on leaf 0xc0.
+        // Hashstone is BIP360 plus leaf 0xc2, and does not turn CHECKSHRINCS on.
+        // Decision: docs/decisions/hashstone-enables-hashcover.md
         self.hashcover != u64::MAX && height >= self.hashcover
     }
 
@@ -200,6 +203,8 @@ impl ForkActivationTable {
                 BIP66_ACTIVATION_REGTEST,
                 BIP65_ACTIVATION_REGTEST,
                 BIP112_CSV_ACTIVATION_REGTEST,
+                // BIP147, SegWit, and Taproot apply at genesis. BIP34, BIP66, BIP65, and BIP112 start at 1.
+                // Decision: docs/decisions/regtest-genesis-witness.md
                 0,
                 0,
                 0,
@@ -246,6 +251,8 @@ impl ForkActivationTable {
             hashcover,
             #[cfg(feature = "p2mr-delving")]
             p2mr_delving: u64::MAX,
+            // Disabled on every network until an operator sets a height.
+            // Decision: docs/decisions/hashstone-panic-default-off.md
             hashstone: u64::MAX,
             panic: u64::MAX,
         }
@@ -291,6 +298,8 @@ impl ForkActivationTable {
 /// Hashstone stays disabled on every network until an operator sets a height.
 /// The bip-tapscript-c2 draft activates Hashstone at height 1 on regtest; BLVM keeps
 /// the same fail-closed default as the node Hashcover path.
+///
+/// Decision: docs/decisions/hashstone-panic-default-off.md
 #[inline]
 pub fn default_hashstone_activation(_network: Network) -> Option<u64> {
     None
@@ -300,6 +309,8 @@ pub fn default_hashstone_activation(_network: Network) -> Option<u64> {
 ///
 /// PANIC stays disabled on every network, including default regtest, until an
 /// operator sets a height. Do not follow the S9 draft's "regtest always active" line.
+///
+/// Decision: docs/decisions/hashstone-panic-default-off.md
 #[inline]
 pub fn default_panic_activation(_network: Network) -> Option<u64> {
     None
@@ -310,6 +321,8 @@ pub fn default_panic_activation(_network: Network) -> Option<u64> {
 /// Returns `Some(height)` when enabled by default (`Some(1)` on Regtest, matching
 /// `bitcoin-hashcover/bitcoin`), or `None` when disabled by default (Mainnet, Testnet,
 /// Testnet4, Signet).
+///
+/// Decision: docs/decisions/hashcover-regtest-height-one.md
 #[inline]
 pub fn default_hashcover_activation(network: Network) -> Option<u64> {
     let height = match network {
@@ -325,6 +338,8 @@ pub fn default_hashcover_activation(network: Network) -> Option<u64> {
 ///
 /// When height is unknown (`None`), returns `true` so P2TR-shaped scriptPubKeys still
 /// run Taproot verification (callers that know height should pass `Some(h)`).
+///
+/// Decision: docs/decisions/taproot-unknown-height.md
 pub fn taproot_active_at_height(block_height: Option<u64>, network: Network) -> bool {
     block_height
         .map(|h| h >= taproot_activation_height(network))

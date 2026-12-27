@@ -7,6 +7,7 @@
 //!
 //! Full differential runs against the reference node are out of scope for this machine.
 
+//! Hashstone (BIP360 + bip-tapscript-c2 / bip-p521-schnorr) test vectors.
 use blvm_consensus::activation::{ForkActivationTable, IsForkActive};
 use blvm_consensus::block::{
     get_block_script_verify_flags_core, hashcover_script_flags, hashstone_script_flags,

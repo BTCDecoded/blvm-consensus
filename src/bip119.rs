@@ -164,7 +164,6 @@ pub fn calculate_template_hash(tx: &Transaction, input_index: usize) -> Result<H
     let digest = Sha256::digest(&preimage);
     let mut template_hash = [0u8; 32];
     template_hash.copy_from_slice(&digest);
-
     Ok(template_hash)
 }
 
@@ -265,7 +264,7 @@ mod tests {
                     hash: [0; 32].into(),
                     index: 0,
                 },
-                script_sig: vec![0x51], // OP_1 (not included in template)
+                script_sig: vec![0x51], // OP_1 (committed when any scriptSig is non-empty)
                 sequence: 0xffffffff,
             }]
             .into(),
@@ -362,7 +361,7 @@ mod tests {
 
     #[test]
     fn test_template_hash_script_sig_not_included() {
-        // Create two transactions with different scriptSigs but same structure
+        // BIP119 commits to scriptSigs when any input scriptSig is non-empty.
         let tx1 = Transaction {
             version: 1,
             inputs: vec![TransactionInput {

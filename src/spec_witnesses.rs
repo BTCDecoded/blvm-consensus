@@ -5,7 +5,7 @@
 //! `cargo spec-lock verify --features z3` can produce a genuine proof obligation,
 //! not a vacuous zero-contract pass.
 //!
-//! Authoring rules (see docs/END_TO_END_PROOF_PLAN.md § Track G):
+//! Authoring rules (Decision: docs/decisions/spec-witness-authoring.md):
 //! - Do NOT call the production function; express the formula inline.
 //! - Use `match k { 0 => X >> 0, 1 => X >> 1, ... }` for piecewise functions
 //!   (literal-RHS shifts translate; variable-RHS shifts do not).

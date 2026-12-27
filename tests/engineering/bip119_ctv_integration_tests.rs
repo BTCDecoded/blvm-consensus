@@ -34,7 +34,7 @@ fn test_template_hash_basic_calculation() {
                 hash: [0x01; 32].into(),
                 index: 0,
             },
-            script_sig: vec![OP_1], // OP_1 (not included in template)
+            script_sig: vec![OP_1], // OP_1 (committed when any scriptSig is non-empty)
             sequence: 0xffffffff,
         }]
         .into(),
@@ -131,7 +131,7 @@ fn test_template_hash_multiple_outputs() {
 
 #[test]
 fn test_template_hash_script_sig_independence() {
-    // Create two transactions with different scriptSigs but same structure
+    // BIP119 commits to scriptSigs when any input scriptSig is non-empty.
     let tx1 = Transaction {
         version: 1,
         inputs: vec![TransactionInput {
@@ -1204,7 +1204,7 @@ fn test_template_hash_output_script_dependency() {
 
 #[test]
 fn test_template_hash_prevout_dependency() {
-    // Different prevouts should produce different hashes
+    // BIP119 does not commit to prevouts.
     let tx1 = Transaction {
         version: 1,
         inputs: vec![TransactionInput {
@@ -1254,7 +1254,7 @@ fn test_template_hash_prevout_dependency() {
 
 #[test]
 fn test_template_hash_prevout_index_dependency() {
-    // Different prevout indices should produce different hashes
+    // BIP119 does not commit to prevout indices.
     let tx1 = Transaction {
         version: 1,
         inputs: vec![TransactionInput {
@@ -1501,7 +1501,7 @@ fn test_template_hash_max_values() {
 
 #[test]
 fn test_ctv_multiple_ctv_in_script() {
-    // Test script with multiple CTV opcodes (should work, but second one will fail)
+    // Two CTV opcodes reuse the same stack hash.
     let tx = Transaction {
         version: 1,
         inputs: vec![TransactionInput {
