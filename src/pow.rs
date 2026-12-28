@@ -21,10 +21,9 @@ use sha2::{Digest, Sha256};
 /// 7. Compress result back to compact bits format
 /// 8. Clamp to MAX_TARGET
 ///
-/// **Known Issue (Bitcoin Compatibility)**: This function measures time for (n-1) intervals
-/// when given n blocks, but compares against n intervals. Standard implementation
-/// behavior exactly for consensus compatibility. For corrected behavior, use
-/// `get_next_work_required_corrected()`.
+/// **Known issue, kept:** the divisor is the full period, not the number of intervals in the slice.
+///
+/// Decision: docs/decisions/retarget-period-timespan.md
 ///
 /// For block header h and previous headers prev:
 /// - prev[0] is the first block of the adjustment period
@@ -132,8 +131,8 @@ fn get_next_work_required_internal(
         ));
     }
 
-    // Core's 256-bit product drops the high bits. The quotient is that wrapped product
-    // divided by the expected timespan.
+    // The product keeps the low 256 bits. The high carry is discarded.
+    // Decision: docs/decisions/retarget-product-wraps.md
     let multiplied_target = old_target.wrapping_mul_u64(clamped_timespan);
 
     // Runtime assertion: Multiplied target must be >= old target (timespan >= expected_time/4)
@@ -224,6 +223,8 @@ fn pow_params(network: Network) -> PowParams {
             enforce_bip94: true,
         },
         Network::Signet => PowParams {
+            // Not MAX_TARGET. Genesis and the height-0 template use this ceiling.
+            // Decision: docs/decisions/signet-pow-limit.md
             limit_bits: 0x1e0377ae,
             interval: DIFFICULTY_ADJUSTMENT_INTERVAL,
             timespan: mainnet_timespan,
@@ -233,6 +234,8 @@ fn pow_params(network: Network) -> PowParams {
             enforce_bip94: false,
         },
         Network::Regtest => PowParams {
+            // On a boundary the parent bits are the requirement. The 144-block interval is the walk stop.
+            // Decision: docs/decisions/regtest-no-retarget.md
             limit_bits: 0x207fffff,
             interval: 144,
             timespan: 24 * 60 * 60,
@@ -317,6 +320,8 @@ fn required_bits(
         )
     })?;
 
+    // A min-difficulty header is not the difficulty the next block inherits.
+    // Decision: docs/decisions/min-difficulty-walk.md
     if params.interval == 0 || height % params.interval != 0 {
         if params.allow_min_difficulty {
             let limit_time = parent_time.saturating_add(params.spacing.saturating_mul(2));
@@ -387,11 +392,14 @@ fn retarget_bits(
     } as u64;
 
     let old = expand_target(prev_bits)?;
+    // A zero target is Ok(0), not an error. Connect compares header bits to it.
+    // Decision: docs/decisions/retarget-zero-target.md
     if old.is_zero() {
         return Ok(0);
     }
     let limit = expand_target(limit_bits)?;
-    // Same 256-bit wrap as `get_next_work_required` and Core.
+    // The product keeps the low 256 bits. The high carry is discarded.
+    // Decision: docs/decisions/retarget-product-wraps.md
     let product = old.wrapping_mul_u64(span);
     let new_target = product.div_u64(timespan);
     if new_target.is_zero() {
@@ -632,7 +640,8 @@ impl U256 {
         let mut quotient = U256::zero();
         let mut remainder = U256::zero();
         for bit in (0..256).rev() {
-            // shl drops bit 255. That bit is the 2^256 place of the shifted remainder.
+            // shl drops bit 255. Save it; a set carry exceeds any 256-bit divisor.
+            // Decision: docs/decisions/chainwork-div-carry.md
             let carry = remainder.bit(255);
             remainder = remainder.shl(1);
             if self.bit(bit) {
@@ -640,8 +649,6 @@ impl U256 {
                     .checked_add(U256::one())
                     .unwrap_or(U256([u64::MAX; 4]));
             }
-            // A carry means the full remainder is 2^256 + low, so it exceeds any divisor.
-            // sub drops the final borrow, which is that 2^256 place.
             if carry || remainder >= divisor {
                 remainder = remainder.sub(divisor);
                 quotient = quotient.with_bit_set(bit);
@@ -818,12 +825,12 @@ impl U256 {
         result
     }
 
-    /// Divide U256 by u64 (integer division)
+    /// A zero divisor returns the all-ones value, not zero.
     ///
-    /// Mathematical invariants:
-    /// - Result <= self (division never increases value)
+    /// Decision: docs/decisions/div-u64-zero-is-max.md
+    ///
+    /// - Result <= self when the divisor is positive
     /// - If rhs > 0, then result * rhs + remainder = self
-    /// - Division by zero returns max value (error indicator)
     fn div_u64(&self, rhs: u64) -> Self {
         if rhs == 0 {
             // Division by zero - return max value as error indicator
@@ -976,6 +983,9 @@ impl Ord for U256 {
 ///
 /// Used by getblockchaininfo, getmininginfo RPC for display. Formula: difficulty = MAX_TARGET / target
 /// where MAX_TARGET = 0x00000000FFFF0000000000000000000000000000000000000000000000000000 (genesis).
+/// A zero target and any ratio below 1 display as 1.
+///
+/// Decision: docs/decisions/difficulty-display-floor.md
 pub fn difficulty_from_bits(bits: Natural) -> Result<f64> {
     let target = expand_target(bits)?;
     if target.is_zero() {
@@ -1037,7 +1047,8 @@ pub fn expand_target(bits: Natural) -> Result<U256> {
     // }
 
     let exponent = (bits >> 24) as u8;
-    // SetCompact uses a 23-bit mantissa (Orange Paper §11.3).
+    // 23-bit mantissa. Bit 0x00800000 is the sign, not magnitude.
+    // Decision: docs/decisions/compact-mantissa-23.md
     let mantissa = bits & 0x007fffff;
 
     // Core overflow: the shifted mantissa does not fit in 256 bits.
@@ -1130,9 +1141,10 @@ pub fn proof_equivalent_time(to_work: U256, from_work: U256, tip_proof: U256, sp
     sign * quotient.0[0] as i64
 }
 
-/// True when `from_work` is strictly more than two weeks of proof-equivalent time
-/// behind `to_work`, using the tip header's compact bits as `GetBlockProof`.
-/// Equal to two weeks is false: Core's check is `<= TWO_WEEKS`.
+/// Buried only when the proof-equivalent age is strictly greater than two weeks.
+/// A proof error or a zero tip proof is not buried.
+///
+/// Decision: docs/decisions/buried-strict-two-weeks.md
 pub fn buried_past_two_weeks(to_work: U256, from_work: U256, tip_bits: Natural) -> bool {
     let Ok(tip_proof) = get_block_proof(tip_bits) else {
         return false;
@@ -1173,7 +1185,9 @@ pub fn buried_past_two_weeks(to_work: U256, from_work: U256, tip_bits: Natural) 
 pub(crate) fn compress_target(target: &U256) -> Result<Natural> {
     // Handle zero target
     if target.is_zero() {
-        return Ok(0x1d000000); // Zero target with exponent 29 (0x1d)
+        // Exponent 0x1d, zero mantissa. Not compact 0.
+        // Decision: docs/decisions/compress-zero-exponent.md
+        return Ok(0x1d000000);
     }
 
     // Find the highest set bit to determine size in bytes

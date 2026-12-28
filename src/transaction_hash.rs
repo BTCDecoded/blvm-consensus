@@ -247,12 +247,9 @@ pub struct SighashCacheKey {
 pub type SighashMidstateCache =
     std::sync::Arc<std::sync::Mutex<FxHashMap<SighashCacheKey, [u8; 32]>>>;
 
-/// Default per-thread capacity for `SIGHASH_MIDSTATE_CACHE`.
+/// Per-thread midstate cache. Default 4,096. The key includes `tx_id`, so a hit stays inside one transaction.
 ///
-/// `SighashCacheKey` includes `tx_id`, so entries can only hit within the same transaction
-/// (for example, legacy multisig or multi-check scripts). Keeping 1M historical entries per
-/// worker thread previously burned ~220 MiB/thread (~5.3 GiB on 24 threads, ~1.8 GiB on 8
-/// threads) of invisible, un-evictable RAM during IBD for ~0% cross-block hit rate.
+/// Decision: docs/decisions/sighash-midstate-cap.md
 #[cfg(feature = "production")]
 pub(crate) const DEFAULT_SIGHASH_MIDSTATE_CACHE_SIZE: usize = 4_096;
 
@@ -334,11 +331,9 @@ fn legacy_sighash_tx_id(tx: &Transaction) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// Default per-thread capacity for `SIGHASH_CACHE`.
+/// Per-thread cache of the second SHA256. Default 4,096. A much larger map misses L3.
 ///
-/// Caches only the final 32-byte SHA256 step (`first_hash -> double-SHA256`). Keeping 256k
-/// entries per thread previously burned ~30 MiB/thread (~750–980 MiB on 24–32 threads) of
-/// un-evictable TLS RAM and caused L3 misses slower than recomputing SHA256.
+/// Decision: docs/decisions/sighash-final-cache-cap.md
 #[cfg(feature = "production")]
 pub(crate) const DEFAULT_SIGHASH_CACHE_SIZE: usize = 4_096;
 
@@ -397,13 +392,10 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// SIGHASH types for transaction signature verification
+/// Wraps the raw sighash byte. Bases other than NONE (`2`) and SINGLE (`3`) use ALL.
+/// The block mask does not set STRICTENC.
 ///
-/// Wraps the raw sighash byte from the signature. The preimage stores that byte.
-/// A block accepts every byte at every height. The base type is `byte & 0x1f`:
-/// NONE is 2, SINGLE is 3, and every other base has ALL behavior. ANYONECANPAY
-/// is bit 7. STRICTENC, which rejects an undefined type, is relay policy.
-/// BIP66 adds DERSIG. It does not add STRICTENC.
+/// Decision: docs/decisions/sighash-undefined-is-all.md
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SighashType(pub u8);
 
@@ -827,9 +819,7 @@ pub fn calculate_transaction_sighash_single_input(
     if input_index >= tx.inputs.len() {
         return Err(crate::error::ConsensusError::InvalidInputIndex(input_index));
     }
-    // Pass script_code=Some directly — avoids building SmallVec of N refs and Vec of N
-    // prevout_values. Legacy sighash doesn't use prevout_values, and the fast-path helpers
-    // + build_preimage_and_hash only access script_code for the signing input.
+    // script_code is Some, so the prevout slices stay empty.
     #[cfg(feature = "production")]
     return calculate_transaction_sighash_with_script_code(
         tx,
@@ -887,9 +877,8 @@ pub fn calculate_transaction_sighash_with_script_code(
         return Err(crate::error::ConsensusError::InvalidInputIndex(input_index));
     }
 
-    // When script_code is provided, prevout_script_pubkeys/prevout_values aren't needed
-    // for legacy sighash (only the signing input's scriptCode matters, and prevout_values
-    // aren't part of the legacy preimage). Skip validation to allow empty slices.
+    // Legacy sighash ignores prevout amounts. A provided script code may use empty slices.
+    // Decision: docs/decisions/sighash-script-code-slices.md
     if script_code.is_none()
         && (prevout_values.len() != tx.inputs.len()
             || prevout_script_pubkeys.len() != tx.inputs.len())

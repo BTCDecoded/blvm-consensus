@@ -613,27 +613,17 @@ mod tx_id_pool {
     }
 }
 
-/// Compute `{ Hash(tx) : tx ∈ block.transactions }` for ComputeMerkleRoot (Orange Paper §8.4.1).
+/// Spec-lock transaction ids: a direct map of `calculate_tx_id`.
 ///
-/// **Spec reference:** sequential `calculate_tx_id` only (no `rayon`, no `&mut Vec`, no `cfg` in the
-/// body). blvm-spec-lock Z3 translates this for determinism/`ensures`. Optimized paths in
-/// [`compute_block_tx_ids_into`] are tested to match this result.
+/// Decision: docs/decisions/spec-txid-map.md
 #[cfg_attr(feature = "spec-lock", spec_locked("8.4.1", "ComputeMerkleRoot"))]
 pub fn compute_block_tx_ids_spec(block: &Block) -> Vec<Hash> {
     block.transactions.iter().map(calculate_tx_id).collect()
 }
 
-/// Compute transaction IDs for a block (extracted for reuse).
-/// Produces {Hash(tx) : tx ∈ block.transactions} for ComputeMerkleRoot input (Orange Paper 8.4.1).
-/// Public so node layer can compute once and share between collect_gaps and connect_block_ibd (#21).
+/// Transaction ids for one block, hashed on the calling thread. Not `par_iter`.
 ///
-/// Tx-id computation is **always serial**. The previous `par_iter` path looked
-/// fast in isolation but was disastrous in the IBD pipeline: the coordinator + N validation
-/// workers each push hashing work into the shared rayon pool, oversubscribing the CPU and
-/// stalling worker threads at ≪10% utilisation while the rayon pool burns ~5 cores spinning
-/// on coordination overhead. Serial double-SHA256 over ~3000 short txs is ~500 µs/block —
-/// well below the BPS budget — and the freed cores translate directly into block-level
-/// parallelism (per-block work stays on one thread; cross-block work is N-way).
+/// Decision: docs/decisions/serial-txid-hash.md
 pub fn compute_block_tx_ids_into(block: &Block, out: &mut Vec<Hash>) {
     out.clear();
     out.reserve(block.transactions.len());

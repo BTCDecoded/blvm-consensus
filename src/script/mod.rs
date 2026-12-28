@@ -360,6 +360,7 @@ pub enum SigVersion {
 impl SigVersion {
     /// True for BIP-342 tapscript and tapscript-like P2MR Delving leaf versions (`0xc0`, `0xc2`, `0xc4`).
     #[inline]
+    /// True for BIP-342 tapscript and tapscript-like leaf versions (`0xc0`, `0xc2`, `0xc4`).
     pub const fn is_tapscript_like(self) -> bool {
         match self {
             SigVersion::Tapscript | SigVersion::TapscriptC2 => true,
@@ -2870,6 +2871,9 @@ pub(crate) fn verify_p2wpkh_in_p2sh_inline_ref(
         return Ok(false);
     }
 
+    // Witness length 2 is also P2WSH-in-P2SH. Claim nested P2WPKH only when
+    // the redeem is a 22-byte v0 program. Any other redeem is None, not Ok(false).
+    // Decision: docs/decisions/nested-p2wpkh-miss.md
     if witness.len() != 2 {
         return Ok(false);
     }
@@ -4214,8 +4218,10 @@ pub(crate) fn verify_script_with_context_full_ref(
             !fast_paths_disabled() && flags & flags::SCRIPT_VERIFY_MINIMALDATA == 0;
         #[cfg(not(feature = "production"))]
         let run_fast_paths = flags & flags::SCRIPT_VERIFY_MINIMALDATA == 0;
-        // A non-empty witness is not a P2SH-multisig spend. The check below
-        // this block rejects it; this fast path must not return first.
+        // A non-empty witness is not a P2SH-multisig spend. This fast path
+        // does not see the witness, so it must not return before the
+        // accepts_witness reject below.
+        // Decision: docs/decisions/p2sh-multisig-witness-gate.md
         let witness_blocks_legacy = (flags & flags::SCRIPT_VERIFY_WITNESS) != 0
             && witness.is_some_and(|w| !crate::witness::witness_stack_is_null_ref(w));
         if run_fast_paths && !witness_blocks_legacy {

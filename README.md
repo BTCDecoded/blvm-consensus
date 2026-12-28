@@ -5,7 +5,8 @@ Orange Paper–aligned Bitcoin consensus in Rust: deterministic validation, **`#
 **Crate:** [`blvm-consensus`](https://crates.io/crates/blvm-consensus) · [docs.rs](https://docs.rs/blvm-consensus)
 
 > **Documentation:** [docs.btcdecoded.org/blvm](https://docs.btcdecoded.org/blvm/) · Sources: [blvm-docs](https://github.com/BTCDecoded/blvm-docs).  
-> **Ecosystem status:** [SYSTEM_STATUS.md](https://github.com/BTCDecoded/.github/blob/main/SYSTEM_STATUS.md) (BTCDecoded org).
+> **Ecosystem status:** [SYSTEM_STATUS.md](https://github.com/BTCDecoded/.github/blob/main/SYSTEM_STATUS.md) (BTCDecoded org).  
+> Comment decisions: [docs/decisions/README.md](docs/decisions/README.md).
 
 [![crates.io](https://img.shields.io/crates/v/blvm-consensus.svg)](https://crates.io/crates/blvm-consensus)
 [![docs.rs](https://docs.rs/blvm-consensus/badge.svg)](https://docs.rs/blvm-consensus)

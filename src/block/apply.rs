@@ -11,11 +11,11 @@ use crate::types::{Hash, Natural, OutPoint, Transaction, UTXO, UtxoSet};
 #[cfg(feature = "spec-lock")]
 use blvm_spec_lock::spec_locked;
 
-/// Remove every output of `txid` before a BIP30 exception coinbase is inserted.
+/// Remove every unspent output of `txid` before a BIP30 repeat coinbase is inserted.
 ///
-/// The two historical repeats replace the earlier coinbase. Outputs the new
-/// coinbase does not recreate must not stay spendable. The bip30 index is
-/// cleared so the following insert records only the new outputs.
+/// An output the new coinbase does not recreate must not stay spendable.
+///
+/// Decision: docs/decisions/bip30-repeat-removal.md
 pub(crate) fn take_outputs_for_txid(
     utxo_set: &mut UtxoSet,
     txid: Hash,
@@ -42,11 +42,10 @@ pub(crate) fn take_outputs_for_txid(
     undo
 }
 
-/// Inserts every output.
+/// Inserts every output, including a script that begins with `OP_RETURN`
+/// or is longer than 10,000 bytes.
 ///
-/// The paper's set leaves out an output whose script begins with `OP_RETURN`
-/// or is longer than 10,000 bytes. This function does not. That superset is
-/// SPEC_CORE_DELTA D-11.
+/// Decision: docs/decisions/apply-inserts-every-output.md
 ///
 /// This function computes the transaction ID internally.
 /// For batch operations, use `apply_transaction_with_id` instead.

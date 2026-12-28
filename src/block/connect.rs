@@ -21,10 +21,10 @@ use super::{
     script_cache::get_block_script_verify_flags_core,
 };
 
-/// Script checks skip only below the assume-valid height, on that block's chain,
-/// with chainwork high enough, a hash set, and more than two weeks of
-/// proof-equivalent time behind the best header. The helper does not store the flag.
-/// Height alone does not skip.
+/// Script checks skip only when height, chainwork, the hash, the chain pin,
+/// and the two-week burial all hold. Height alone does not skip.
+///
+/// Decision: docs/decisions/assume-valid-skip.md
 pub(crate) fn assume_valid_skips_signatures(
     height: u64,
     assume_valid_height: u64,
@@ -93,9 +93,8 @@ fn invalid_block_result<'a>(
     crate::reorganization::BlockUndoLog,
     Option<UtxoDelta>,
 )> {
-    // Return the **unchanged** UTXO set: every call site is before base `utxo_set` mutations
-    // (overlay validates against an immutable view). Avoids emptying the set, which would force
-    // callers like differential tests to clone or lose chain state after an invalid verdict.
+    // Return the same UTXO set. The overlay has not written it, and the undo is empty.
+    // Decision: docs/decisions/invalid-keeps-utxo.md
     Ok((
         ValidationResult::Invalid(msg.into()),
         utxo_set,
@@ -401,12 +400,12 @@ fn try_precompute_p2pkh_hash160(script_sig: &[u8]) -> Option<[u8; 20]> {
     Some(ripemd::Ripemd160::digest(sha256_hash).into())
 }
 
-/// Per-input legacy P2PKH sighash precompute for IBD.
-/// - All inputs plain P2PKH SIGHASH_ALL (0x01 or legacy 0x00): forward-midstate batch.
-/// - Mixed txs: fill eligible P2PKH ALL slots only (was all-or-nothing → total miss).
-/// - Single-input: leave None (worker path; avoid serializing the common case).
+/// Legacy P2PKH sighash slots for IBD.
 ///
-/// Note: midstate-on-mixed + n==1 precompute REVERT S10 184 vs champ 197.9 (2026-07-31).
+/// Fewer than two inputs, or a prevout slice of the wrong length, leaves every slot `None`.
+/// A mixed transaction still fills plain P2PKH `SIGHASH_ALL` slots.
+///
+/// Decision: docs/decisions/legacy-sighash-slot-fill.md
 #[cfg(feature = "production")]
 fn try_batch_precompute_sighashes_ibd(
     tx: blvm_primitives::TxRef<'_>,
@@ -645,9 +644,9 @@ fn validate_production_transactions<'a, 'b>(
         // NOTE: Undo entries are created when applying to real UTXO set, not during validation
 
         // prevout_script_pubkeys: per-tx allocation required (refs into overlay; must not outlive overlay mutation)
-        // Block-level signature collectors. Single Mutex preserves collection order (tx0_in0, tx0_in1, ...)
-        // so batch result indices match script order. Per-thread collectors broke ordering and caused
-        // false "invalid signature" at e.g. block 164676 (see docs/IBD_BATCH_SPEED_PLAN.md §11).
+        // Block-level signature collectors. Script order is the stored index
+        // `ecdsa_index_base + input_idx`, not the slot the row was written into.
+        // Decision: docs/decisions/batch-sig-order.md
         #[cfg(feature = "production")]
         use std::sync::Arc;
         #[cfg(feature = "profile")]
@@ -713,8 +712,8 @@ fn validate_production_transactions<'a, 'b>(
             total_tx_structure_time += structure_start.elapsed();
         }
 
-        // Per-input ECDSA counters for composite index (base << 16) | sub so batch sort order
-        // is deterministic under parallel script verification (see docs/IBD_BATCH_SPEED_PLAN.md §11).
+        // Stored batch index is `ecdsa_index_base + input_idx`. These counters are not that index.
+        // Decision: docs/decisions/batch-sig-order.md
         #[cfg(feature = "production")]
         let total_ecdsa_inputs: usize = if skip_signatures {
             0
@@ -1303,20 +1302,12 @@ fn validate_production_transactions<'a, 'b>(
                     None
                 };
 
-                // Below 32 inputs, `use_serial_path` stays on.
+                // Calling thread unless IBD, collect threads >= 2, and at least 32 inputs.
+                // Decision: docs/decisions/ibd-serial-script-checks.md
                 const SMALL_BLOCK_THRESHOLD: usize = 32;
                 let precomputed_sighashes_arc = Arc::new(precomputed_sighashes);
                 let precomputed_p2pkh_hashes_arc = Arc::new(precomputed_p2pkh_hashes);
 
-                // IBD mode: caller already runs N blocks in parallel across N worker
-                // threads, so per-block rayon par_iter just contends for the same global
-                // pool — block-level parallelism wins over within-block parallelism. We
-                // STILL want the inline P2PK / P2PKH fast paths the rayon closure has, so
-                // we share the same closure body across both paths via `process_check`
-                // and dispatch on a runtime flag.
-                // IBD default: serial per block (N-block parallelism). Opt-in
-                // BLVM_ECDSA_COLLECT_THREADS≥2 uses a dedicated pool for within-block
-                // collect (host binder @400k; not global SCRIPT_THREADS).
                 let ecdsa_collect_n = crate::ecdsa_timers::collect_threads();
                 let use_serial_path =
                     (ibd_mode && ecdsa_collect_n < 2) || total_inputs < SMALL_BLOCK_THRESHOLD;
@@ -1428,10 +1419,9 @@ fn validate_production_transactions<'a, 'b>(
                                 return out;
                             }
 
-                            // P2PKH fast path: OP_DUP OP_HASH160 <20> ... OP_EQUALVERIFY OP_CHECKSIG
-                            // Gate: script_sig must parse as exactly <sig> <pubkey> (2 pushes).
-                            // Non-standard script_sigs (e.g. OP_0 <sig> <pubkey>) fall through to
-                            // the full interpreter which handles them correctly.
+                            // P2PKH fast path only when the scriptSig is exactly two data pushes.
+                            // Any other scriptSig falls through. It is not rejected here.
+                            // Decision: docs/decisions/p2pkh-two-push-gate.md
                             if !unexpected_witness
                                 && spk_len == 25
                                 && script_pubkey[0] == OP_DUP
@@ -1495,8 +1485,9 @@ fn validate_production_transactions<'a, 'b>(
                                 return out;
                             }
 
-                            // Nested P2WPKH-in-P2SH IBD arm (default-on; BLVM_P2WPKH_IBD_ARM=0 disables).
-                            // Must require 22-byte P2WPKH redeem: P2WSH-in-P2SH also has wit.len()==2.
+                            // Nested P2WPKH only for a 23-byte push-22 scriptSig and a witness of length 2.
+                            // Any other witness length falls through. It is not rejected here.
+                            // Decision: docs/decisions/ibd-nested-p2wpkh-arm.md
                             if p2wpkh_ibd_arm_enabled()
                                 && session.activation.is_fork_active(ForkId::SegWit, height)
                                 && (flags & crate::script::flags::SCRIPT_VERIFY_P2SH) != 0
@@ -1586,7 +1577,8 @@ fn validate_production_transactions<'a, 'b>(
                                     let collect = session.ecdsa_collector.as_ref().map(|col| {
                                         (col.as_ref(), ctx.ecdsa_index_base + c.input_idx)
                                     });
-                                    // Never use legacy precomputed_sighashes for BIP143 P2WPKH.
+                                    // BIP143 must not read the legacy P2PKH sighash table.
+                                    // Decision: docs/decisions/p2wpkh-skips-legacy-sighash.md
                                     let pre_sighash = None;
                                     let (pv_base, pv_count) = ctx.prevout_values_range;
                                     let prevout_slice =
@@ -3062,9 +3054,9 @@ pub(crate) fn connect_block_inner<'a>(
         );
     }
 
-    // Empty `witnesses` means "no witness stacks" from legacy/non-witness callers.
-    // Expand to one empty stack per input so weight, script checks, and witness
-    // commitment logic all use `witnesses.len() == block.transactions.len()`.
+    // An empty witness matrix becomes one empty stack per input. A non-empty
+    // matrix of the wrong length was already rejected above.
+    // Decision: docs/decisions/legacy-empty-witness-rows.md
     let witness_row_fallback: Option<Vec<Vec<Witness>>> =
         if witnesses.is_empty() && !block.transactions.is_empty() {
             Some(
@@ -3180,6 +3172,8 @@ pub(crate) fn connect_block_inner_ref<'a>(
     }
 
     if let Some(lookup) = context.difficulty_ancestor.as_ref() {
+        // Absent callback skips this check. Ok(None) is not a bits failure.
+        // Decision: docs/decisions/difficulty-ancestor-bits.md
         match crate::pow::custom_signet_next_required_bits(
             network,
             height,
@@ -4122,9 +4116,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
                     }
                 }
                 if collect_undo {
-                    // The scratch set does not hold the spent coins. Read them from the
-                    // view the block was validated against. A miss is an error: an empty
-                    // log would disconnect as a success and restore nothing.
+                    // Spent coins are read from the validation view. A miss is an error.
                     let base: &dyn crate::utxo_overlay::UtxoLookup = match ibd_utxo_lookup {
                         Some(lookup) => lookup,
                         None => &utxo_set,

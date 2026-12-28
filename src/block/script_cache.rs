@@ -198,14 +198,10 @@ pub fn script_flag_exceptions_lookup(block_hash: &Hash, network: Network) -> Opt
     }
 }
 
-/// Block-level script verify flags: start from `SCRIPT_VERIFY_P2SH |
-/// SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_TAPROOT`, replace with the script-flag exception entry
-/// when present, then OR buried deployments (BIP66, BIP65, CSV, BIP147-at-SegWit). Same **block-level**
-/// bitmask is passed to script checks for every non-coinbase transaction.
+/// Block-level script flags. An exception replaces the base mask. Buried forks are ORed after that.
+/// Connect uses this, not the per-transaction paper function.
 ///
-/// This is **not** the Orange Paper §5.2.6 piecewise `GetBlockScriptFlags` (exception vs per-tx
-/// `CalculateScriptFlags`); use [`get_block_script_flags`] for that formulation. `connect_block`
-/// uses this function for production mainnet block validation.
+/// Decision: docs/decisions/block-script-flags-not-paper.md
 pub fn get_block_script_verify_flags_core(
     block_hash: &Hash,
     height: u64,
@@ -444,9 +440,9 @@ pub(super) fn merge_overlay_changes_to_cache(
 
 /// Undo log for an overlay that was not merged into the scratch UTXO set.
 ///
-/// Spent coins are read from `base`, the view the block was validated against.
-/// A spent coin that `base` cannot return is an error. An empty log would let a
-/// later disconnect succeed and restore nothing.
+/// Spent coins are read from `base`. A spent coin `base` cannot return is an error.
+///
+/// Decision: docs/decisions/undo-from-base-view.md
 #[cfg(feature = "production")]
 pub(super) fn undo_log_from_overlay(
     additions: &FxHashMap<OutPoint, std::sync::Arc<UTXO>>,
