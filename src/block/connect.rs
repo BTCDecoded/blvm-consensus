@@ -138,7 +138,7 @@ fn enforce_tx_finality(
 /// confirmation height. A time lock counts 512-second units from the median
 /// time of the block before that confirmation. A missing coin returns an error
 /// before that transaction's outputs are recorded. A time lock with no median
-/// time is rejected.
+/// time is rejected. `missing_mtp` receives the height whose median time was absent.
 fn enforce_relative_locks(
     block: blvm_primitives::BlockRef<'_>,
     height: Natural,
@@ -146,6 +146,7 @@ fn enforce_relative_locks(
     utxo_set: &UtxoSet,
     ibd_utxo_lookup: Option<&dyn crate::utxo_overlay::UtxoLookup>,
     context: &BlockValidationContext,
+    missing_mtp: &mut Option<u64>,
 ) -> std::result::Result<(), String> {
     if !context.is_fork_active(ForkId::Bip112, height) {
         return Ok(());
@@ -217,6 +218,7 @@ fn enforce_relative_locks(
                         found
                     };
                     let Some(mtp) = mtp else {
+                        *missing_mtp = Some(prior);
                         return Err(format!(
                             "relative lock time unavailable for transaction {i}"
                         ));
@@ -3174,11 +3176,24 @@ pub(crate) fn connect_block_inner_ref<'a>(
     if let Some(lookup) = context.difficulty_ancestor.as_ref() {
         // Absent callback skips this check. Ok(None) is not a bits failure.
         // Decision: docs/decisions/difficulty-ancestor-bits.md
+        let missed = std::cell::Cell::new(None);
+        let recording = |h: u64| {
+            let found = lookup(h);
+            if found.is_none() {
+                missed.set(Some(h));
+            }
+            found
+        };
+        let ancestor: &dyn Fn(u64) -> Option<(u64, u64)> = if context.strict_lookups {
+            &recording
+        } else {
+            lookup.as_ref()
+        };
         match crate::pow::custom_signet_next_required_bits(
             network,
             height,
             block.header().timestamp,
-            lookup.as_ref(),
+            ancestor,
             crate::pow::signet_target_spacing(network, context.signet_challenge.as_deref()),
         ) {
             Ok(None) => {}
@@ -3195,6 +3210,12 @@ pub(crate) fn connect_block_inner_ref<'a>(
                 );
             }
             Err(err) => {
+                // Decision: docs/decisions/strict-connect-context.md
+                if let Some(h) = missed.get() {
+                    return Err(crate::error::ConsensusError::ContextUnavailable(
+                        format!("no ancestor header at height {h} for difficulty").into(),
+                    ));
+                }
                 return invalid_block_result(
                     utxo_set,
                     &[],
@@ -3205,7 +3226,13 @@ pub(crate) fn connect_block_inner_ref<'a>(
         // BIP94: first block of a difficulty period cannot be more than 600s
         // before its parent. Genesis is not a retarget.
         if network == crate::types::Network::Testnet4 && height > 0 && height % 2016 == 0 {
-            if let Some((_, parent_time)) = lookup.as_ref()(height - 1) {
+            let parent = lookup.as_ref()(height - 1);
+            if parent.is_none() && context.strict_lookups {
+                return Err(crate::error::ConsensusError::ContextUnavailable(
+                    format!("no ancestor header at height {} for BIP94", height - 1).into(),
+                ));
+            }
+            if let Some((_, parent_time)) = parent {
                 const MAX_TIMEWARP: u64 = 600;
                 if block.header().timestamp < parent_time.saturating_sub(MAX_TIMEWARP) {
                     return invalid_block_result(
@@ -3348,6 +3375,13 @@ pub(crate) fn connect_block_inner_ref<'a>(
         height,
         context.bip34_hash_matches,
     );
+    // With no index, coins behind the lookup count too. A supplied index stays authoritative.
+    // Decision: docs/decisions/bip30-lookup.md
+    let bip30_lookup = if bip30_index.is_none() && !skip_bip30_lookup {
+        ibd_utxo_lookup
+    } else {
+        None
+    };
     let bip30_result = crate::bip_validation::check_bip30_ref(
         block,
         &utxo_set,
@@ -3356,6 +3390,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
         context,
         tx_ids.first(),
         skip_bip30_lookup,
+        bip30_lookup,
     )?;
     #[cfg(any(debug_assertions, feature = "runtime-invariants"))]
     debug_assert!(
@@ -3424,9 +3459,24 @@ pub(crate) fn connect_block_inner_ref<'a>(
     // verified ancestors of that block — never a checkpoint. A block at `assume_valid_height`
     // with a different hash must still be validated normally (matching Bitcoin Core ConnectBlock).
 
-    if let Err(msg) =
-        enforce_relative_locks(block, height, tx_ids, &utxo_set, ibd_utxo_lookup, context)
-    {
+    let mut missing_mtp = None;
+    if let Err(msg) = enforce_relative_locks(
+        block,
+        height,
+        tx_ids,
+        &utxo_set,
+        ibd_utxo_lookup,
+        context,
+        &mut missing_mtp,
+    ) {
+        // Decision: docs/decisions/strict-connect-context.md
+        if context.strict_lookups
+            && let Some(h) = missing_mtp
+        {
+            return Err(crate::error::ConsensusError::ContextUnavailable(
+                format!("no median time at height {h} for a relative lock").into(),
+            ));
+        }
         return invalid_block_result(utxo_set, tx_ids, msg);
     }
 

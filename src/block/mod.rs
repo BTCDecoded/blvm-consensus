@@ -139,10 +139,13 @@ pub fn get_assume_valid_height() -> u64 {
 ///
 /// * `block` - The block to validate and connect
 /// * `witnesses` - Witness data for each transaction in the block (one Witness per transaction)
-/// * `utxo_set` - Current UTXO set (will be modified)
+/// * `utxo_set` - Current UTXO set (will be modified). It must be the full set, or hold the
+///   coins this block spends plus any live coins at the outpoints this block creates. BIP30
+///   scans only this set, so a duplicate txid whose live coin is left out is accepted.
 /// * `height` - Current block height
 /// * `context` - Block validation context (time, network, fork activation, BIP54 boundary). Build with
 ///   `BlockValidationContext::from_connect_block_ibd_args`, `from_time_context_and_network`, or `for_network`.
+///   Callers outside the node should use [`BlockValidationContext::strict`].
 ///
 /// ConnectBlock: Validate and apply a block to the UTXO set.
 #[track_caller]
@@ -448,6 +451,9 @@ pub struct BlockValidationContext {
     /// The chain's height-in-coinbase activation block is the known one.
     /// Connect then skips the duplicate-txid lookup inside that window.
     pub bip34_hash_matches: bool,
+    /// Set only by [`Self::strict`]. A lookup that returns `None` is then
+    /// [`crate::error::ConsensusError::ContextUnavailable`] instead of an invalid block.
+    pub(crate) strict_lookups: bool,
 }
 
 /// Median time of one ancestor block, keyed by that block's height.
@@ -459,7 +465,144 @@ pub type SequencePrevMtp = std::sync::Arc<dyn Fn(u64) -> Option<u64> + Send + Sy
 /// to equal [`crate::pow::next_required_bits`]. `None` skips that check.
 pub type DifficultyAncestor = std::sync::Arc<dyn Fn(u64) -> Option<(u64, u64)> + Send + Sync>;
 
+/// Inputs for [`BlockValidationContext::strict`], for one block at `height`.
+///
+/// There is no `Default`. Every field, including each `Option`, is written by the caller.
+#[derive(Clone)]
+pub struct StrictConnectInputs {
+    /// Height of the block this context is for. Pass the same height to `connect_block`.
+    pub height: Natural,
+    /// Network whose rules apply.
+    pub network: Network,
+    /// Adjusted network time in Unix seconds. Must be nonzero.
+    pub network_time: u64,
+    /// Median time of up to 11 ancestors ending at `height - 1`. Must be nonzero above
+    /// height 0. Use 0 at height 0.
+    pub median_time_past: u64,
+    /// Compact bits and timestamp of an ancestor. Must answer for `height - 1`, and for
+    /// older heights on a retarget or a min-difficulty walk.
+    pub difficulty_ancestor: DifficultyAncestor,
+    /// Median time of the block at the given height, for time-based relative locks.
+    pub sequence_prev_mtp: SequencePrevMtp,
+    /// True only when this chain's BIP34 activation block is the known one
+    /// ([`crate::bip_validation::is_known_bip34_block`]). `false` always runs BIP30.
+    pub bip34_hash_matches: bool,
+    /// Custom signet challenge. `None` uses the default challenge.
+    pub signet_challenge: Option<ByteString>,
+    /// BIP54 activation height. `None` uses the network constant.
+    pub bip54_activation_override: Option<u64>,
+    /// BIP54 boundary timestamps. Required when BIP54 is active and `height % 2016` is 0 or 2015.
+    pub bip54_boundary: Option<Bip54BoundaryTimestamps>,
+}
+
 impl BlockValidationContext {
+    /// Build a context in which every chain-dependent check in [`connect_block`] is on.
+    ///
+    /// The other constructors leave `time_context`, `difficulty_ancestor`, and
+    /// `sequence_prev_mtp` unset. Unset, the first two skip their checks and the third
+    /// rejects a valid time-based relative lock. This constructor always sets all three.
+    ///
+    /// The context is for the single block at `inputs.height`. Apply Hashcover, Hashstone,
+    /// PANIC, and Delving P2MR overrides afterwards with the `with_*_activation` methods.
+    ///
+    /// # Lookup failures
+    ///
+    /// When either lookup returns `None` for a height that `connect_block` or one of its
+    /// IBD variants needs, that call returns
+    /// `Err(`[`crate::error::ConsensusError::ContextUnavailable`]`)`. The block has not
+    /// been judged and can be tried again. Contexts from the other constructors report
+    /// the same miss as [`ValidationResult::Invalid`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `network_time` is 0, when above height 0 `median_time_past`
+    /// is 0 or `difficulty_ancestor` has no entry for `height - 1`, or when BIP54 is active
+    /// at a height where [`crate::bip_validation::check_bip54_timewarp`] needs a boundary
+    /// and none was given.
+    ///
+    /// # Left to the caller
+    ///
+    /// `connect_block` does not check that the block extends its parent. The caller must
+    /// check that with [`validate_prev_block_hash`] before connecting. The caller also
+    /// supplies a UTXO set that satisfies the requirement on [`connect_block`].
+    ///
+    /// Decision: docs/decisions/strict-connect-context.md
+    pub fn strict(inputs: StrictConnectInputs) -> Result<Self> {
+        use crate::error::ConsensusError;
+
+        let StrictConnectInputs {
+            height,
+            network,
+            network_time,
+            median_time_past,
+            difficulty_ancestor,
+            sequence_prev_mtp,
+            bip34_hash_matches,
+            signet_challenge,
+            bip54_activation_override,
+            bip54_boundary,
+        } = inputs;
+
+        if network_time == 0 {
+            return Err(ConsensusError::BlockValidation(
+                "strict context: network_time is 0".into(),
+            ));
+        }
+        if let Some(parent) = height.checked_sub(1) {
+            if median_time_past == 0 {
+                return Err(ConsensusError::BlockValidation(
+                    format!("strict context: median_time_past is 0 at height {height}").into(),
+                ));
+            }
+            if difficulty_ancestor(parent).is_none() {
+                return Err(ConsensusError::ContextUnavailable(
+                    format!("strict context: difficulty_ancestor has no entry at height {parent}")
+                        .into(),
+                ));
+            }
+        }
+
+        let activation = ForkActivationTable::from_network_and_bip54_override(
+            network,
+            bip54_activation_override,
+        );
+        if bip54_boundary.is_none() && activation.is_fork_active(ForkId::Bip54, height) {
+            // With no boundary, the check fails exactly at the heights that need one.
+            let probe = BlockHeader {
+                version: 0,
+                prev_block_hash: [0; 32],
+                merkle_root: [0; 32],
+                timestamp: 0,
+                bits: 0,
+                nonce: 0,
+            };
+            if !crate::bip_validation::check_bip54_timewarp(&probe, height, None, true) {
+                return Err(ConsensusError::BlockValidation(
+                    format!("strict context: bip54_boundary is required at height {height}").into(),
+                ));
+            }
+        }
+
+        // Every field is named so that a new field fails to compile here.
+        Ok(Self {
+            time_context: Some(TimeContext {
+                network_time,
+                median_time_past,
+            }),
+            network_time,
+            network,
+            activation,
+            bip54_boundary,
+            signet_challenge,
+            // Optional IBD allocation cache. It does not affect validity.
+            ibd_block_outputs: None,
+            sequence_prev_mtp: Some(sequence_prev_mtp),
+            difficulty_ancestor: Some(difficulty_ancestor),
+            bip34_hash_matches,
+            strict_lookups: true,
+        })
+    }
+
     /// Build context from the same inputs as `connect_block_ibd` (for migration).
     pub fn from_connect_block_ibd_args<H: AsRef<BlockHeader>>(
         recent_headers: Option<&[H]>,
@@ -484,6 +627,7 @@ impl BlockValidationContext {
             sequence_prev_mtp: None,
             difficulty_ancestor: None,
             bip34_hash_matches: false,
+            strict_lookups: false,
         }
     }
 
@@ -506,6 +650,7 @@ impl BlockValidationContext {
             sequence_prev_mtp: None,
             difficulty_ancestor: None,
             bip34_hash_matches: false,
+            strict_lookups: false,
         }
     }
 
