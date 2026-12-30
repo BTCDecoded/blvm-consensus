@@ -729,6 +729,10 @@ fn find_common_ancestor(
 /// This is the inverse operation of `connect_block`.
 /// Orange Paper 11.3.1: DisconnectBlock applies undo log to reverse ConnectBlock.
 ///
+/// `undo_log` must be the log `connect_block` returned for this same block, and `utxo_set`
+/// must be the state right after that block. This function applies the log as given and
+/// does not verify that the log belongs to `block`.
+///
 /// # Arguments
 ///
 /// * `block` - The block to disconnect (used for validation, undo_log contains the actual changes)
@@ -736,7 +740,7 @@ fn find_common_ancestor(
 /// * `utxo_set` - Current UTXO set (will be modified)
 /// * `_height` - Block height (for potential future use)
 #[cfg_attr(feature = "spec-lock", spec_locked("11.3.1", "DisconnectBlock"))]
-fn disconnect_block(
+pub fn disconnect_block(
     _block: &Block,
     undo_log: &BlockUndoLog,
     mut utxo_set: UtxoSet,

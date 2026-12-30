@@ -3348,6 +3348,13 @@ pub(crate) fn connect_block_inner_ref<'a>(
         height,
         context.bip34_hash_matches,
     );
+    // With no index, coins behind the lookup count too. A supplied index stays authoritative.
+    // Decision: docs/decisions/bip30-lookup.md
+    let bip30_lookup = if bip30_index.is_none() && !skip_bip30_lookup {
+        ibd_utxo_lookup
+    } else {
+        None
+    };
     let bip30_result = crate::bip_validation::check_bip30_ref(
         block,
         &utxo_set,
@@ -3356,6 +3363,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
         context,
         tx_ids.first(),
         skip_bip30_lookup,
+        bip30_lookup,
     )?;
     #[cfg(any(debug_assertions, feature = "runtime-invariants"))]
     debug_assert!(

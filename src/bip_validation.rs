@@ -390,6 +390,12 @@ pub fn check_bip54_coinbase(coinbase: &Transaction, height: Natural) -> bool {
     true
 }
 
+/// [`check_bip30`] over a borrowed block.
+///
+/// With no index, `lookup` is also asked for each outpoint this block creates.
+/// The activation, exemption, and skip gates above that apply to both.
+/// Decision: docs/decisions/bip30-lookup.md
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_bip30_ref(
     block: blvm_primitives::BlockRef<'_>,
     utxo_set: &UtxoSet,
@@ -398,6 +404,7 @@ pub(crate) fn check_bip30_ref(
     activation: &impl IsForkActive,
     coinbase_txid: Option<&Hash>,
     skip_lookup: bool,
+    lookup: Option<&dyn crate::utxo_overlay::UtxoLookup>,
 ) -> Result<bool> {
     if !activation.is_fork_active(ForkId::Bip30, height) {
         return Ok(true);
@@ -432,6 +439,17 @@ pub(crate) fn check_bip30_ref(
         for (outpoint, _utxo) in utxo_set.iter() {
             if outpoint.hash == txid {
                 return Ok(false);
+            }
+        }
+        if let Some(lookup) = lookup {
+            for n in 0..tx.output_count() {
+                let created = OutPoint {
+                    hash: txid,
+                    index: n as u32,
+                };
+                if lookup.contains_key(&created) {
+                    return Ok(false);
+                }
             }
         }
     }

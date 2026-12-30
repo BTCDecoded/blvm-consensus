@@ -447,3 +447,45 @@ fn test_bip147_null_dummy() {
     .unwrap();
     assert!(result, "BIP147 should pass before activation");
 }
+
+#[test]
+fn bip30_lookup_keeps_the_two_historical_exemptions() {
+    struct AllLive;
+    impl crate::utxo_overlay::UtxoLookup for AllLive {
+        fn get(&self, _: &OutPoint) -> Option<&UTXO> {
+            None
+        }
+        fn contains_key(&self, _: &OutPoint) -> bool {
+            true
+        }
+        fn len(&self) -> usize {
+            1
+        }
+    }
+    let activation = crate::activation::ForkActivationTable::from_network(Network::Mainnet);
+    let check = |raw: &str, height: u64, skip: bool| {
+        let mut block = crate::block::genesis_block(Network::Mainnet);
+        block.header =
+            crate::serialization::block::deserialize_block_header(&hex::decode(raw).unwrap())
+                .unwrap();
+        let witnesses = vec![vec![Vec::new()]];
+        check_bip30_ref(
+            blvm_primitives::BlockRef::from_owned(&block, &witnesses),
+            &UtxoSet::default(),
+            None,
+            height,
+            &activation,
+            None,
+            skip,
+            Some(&AllLive),
+        )
+        .unwrap()
+    };
+    let h91842 = "0100000020114beba985ecbf1351bf5f4d5495105dc2ca94f5bdbcac921e0a00000000009985d82954e10f2233a08905dc7b490eb444660c8759e324c7dfa3d28779d2d5f34ee04c56720e1b021838e1";
+    let h91880 = "01000000f3f32d77f94d5e971e202afa4a633056b2b14dda3f4abf569609040000000000e90f74856c0ed42ab7eea359487079e3f76e4076f91250fab8431f6241f56b2f8380e04c56720e1b1c467e89";
+    assert!(check(h91842, 91_842, false));
+    assert!(check(h91880, 91_880, false));
+    assert!(!check(h91842, 91_880, false));
+    assert!(!check(h91880, 91_842, false));
+    assert!(check(h91842, 300_000, true));
+}

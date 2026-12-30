@@ -42,3 +42,5 @@
 | regtest-genesis-witness | Regtest SegWit, BIP147, and Taproot are active at height 0 | `ForkActivationTable` |
 | hashcover-regtest-height-one | Regtest Hashcover starts at height 1; other networks stay disabled | `default_hashcover_activation` |
 | hashstone-panic-default-off | Hashstone, PANIC, and Delving P2MR start disabled | `default_hashstone_activation` |
+| strict-connect-context | The strict constructor always sets the chain-dependent checks | `BlockValidationContext::strict` |
+| bip30-lookup | With no index, BIP30 also probes the UTXO lookup | `check_bip30_ref` |
