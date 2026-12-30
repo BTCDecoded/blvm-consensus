@@ -451,6 +451,9 @@ pub struct BlockValidationContext {
     /// The chain's height-in-coinbase activation block is the known one.
     /// Connect then skips the duplicate-txid lookup inside that window.
     pub bip34_hash_matches: bool,
+    /// Set only by [`Self::strict`]. A lookup that returns `None` is then
+    /// [`crate::error::ConsensusError::ContextUnavailable`] instead of an invalid block.
+    pub(crate) strict_lookups: bool,
 }
 
 /// Median time of one ancestor block, keyed by that block's height.
@@ -502,6 +505,14 @@ impl BlockValidationContext {
     /// The context is for the single block at `inputs.height`. Apply Hashcover, Hashstone,
     /// PANIC, and Delving P2MR overrides afterwards with the `with_*_activation` methods.
     ///
+    /// # Lookup failures
+    ///
+    /// When either lookup returns `None` for a height that `connect_block` or one of its
+    /// IBD variants needs, that call returns
+    /// `Err(`[`crate::error::ConsensusError::ContextUnavailable`]`)`. The block has not
+    /// been judged and can be tried again. Contexts from the other constructors report
+    /// the same miss as [`ValidationResult::Invalid`].
+    ///
     /// # Errors
     ///
     /// Returns an error when `network_time` is 0, when above height 0 `median_time_past`
@@ -544,7 +555,7 @@ impl BlockValidationContext {
                 ));
             }
             if difficulty_ancestor(parent).is_none() {
-                return Err(ConsensusError::BlockValidation(
+                return Err(ConsensusError::ContextUnavailable(
                     format!("strict context: difficulty_ancestor has no entry at height {parent}")
                         .into(),
                 ));
@@ -588,6 +599,7 @@ impl BlockValidationContext {
             sequence_prev_mtp: Some(sequence_prev_mtp),
             difficulty_ancestor: Some(difficulty_ancestor),
             bip34_hash_matches,
+            strict_lookups: true,
         })
     }
 
@@ -615,6 +627,7 @@ impl BlockValidationContext {
             sequence_prev_mtp: None,
             difficulty_ancestor: None,
             bip34_hash_matches: false,
+            strict_lookups: false,
         }
     }
 
@@ -637,6 +650,7 @@ impl BlockValidationContext {
             sequence_prev_mtp: None,
             difficulty_ancestor: None,
             bip34_hash_matches: false,
+            strict_lookups: false,
         }
     }
 

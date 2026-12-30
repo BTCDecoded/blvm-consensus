@@ -320,3 +320,259 @@ fn connect_then_disconnect_restores_after_same_block_spend() {
     let after = round_trip(&b, 20, funded(prevout));
     assert!(!after.contains_key(&inner));
 }
+
+// Lookup failures.
+
+type Outcome = blvm_consensus::error::Result<ValidationResult>;
+
+const MAINNET_BITS: u64 = 0x1d00_ffff;
+
+/// `connect_block` and every IBD variant on the same inputs.
+fn connect_every_way(
+    block: &Block,
+    utxos: &UtxoSet,
+    height: u64,
+    ctx: &BlockValidationContext,
+) -> Vec<Outcome> {
+    use blvm_consensus::block::{
+        connect_block_ibd, connect_block_ibd_flat, connect_block_ibd_flat_with_undo,
+        connect_block_ibd_with_undo,
+    };
+    let w = witnesses(block);
+    let wire =
+        blvm_consensus::serialization::block::serialize_block_with_witnesses(block, &w, true);
+    let flat = Arc::new(blvm_primitives::FlatBlock::parse(Arc::from(wire)).unwrap());
+    let shared = || Some(Arc::new(block.clone()));
+    vec![
+        connect_block(block, &w, utxos.clone(), height, ctx).map(|r| r.0),
+        connect_block_ibd(
+            block,
+            &w,
+            utxos.clone(),
+            height,
+            ctx,
+            None,
+            None,
+            shared(),
+            None,
+            None,
+        )
+        .map(|r| r.0),
+        connect_block_ibd_with_undo(
+            block,
+            &w,
+            UtxoSet::default(),
+            height,
+            ctx,
+            None,
+            None,
+            shared(),
+            None,
+            None,
+            Some(utxos),
+            false,
+            false,
+        )
+        .map(|r| r.0),
+        connect_block_ibd_flat_with_undo(
+            &flat,
+            UtxoSet::default(),
+            height,
+            ctx,
+            None,
+            None,
+            None,
+            Some(utxos),
+            false,
+            false,
+        )
+        .map(|r| r.0),
+        connect_block_ibd_flat(
+            &flat,
+            UtxoSet::default(),
+            height,
+            ctx,
+            None,
+            None,
+            None,
+            Some(utxos),
+            false,
+            false,
+        )
+        .map(|r| r.0),
+    ]
+}
+
+fn legacy(inputs: StrictConnectInputs) -> BlockValidationContext {
+    let mut ctx = BlockValidationContext::from_time_context_and_network(
+        Some(blvm_consensus::types::TimeContext {
+            network_time: inputs.network_time,
+            median_time_past: inputs.median_time_past,
+        }),
+        inputs.network,
+        None,
+    );
+    ctx.difficulty_ancestor = Some(inputs.difficulty_ancestor);
+    ctx.sequence_prev_mtp = Some(inputs.sequence_prev_mtp);
+    ctx
+}
+
+struct MissCase {
+    inputs: StrictConnectInputs,
+    block: Block,
+    utxos: UtxoSet,
+    legacy_text: String,
+}
+
+fn ancestor_miss(network: Network, height: u64, bits: u64, missing: u64) -> MissCase {
+    let mut i = inputs(network, height, bits);
+    i.difficulty_ancestor = Arc::new(move |h| (h != missing).then_some((bits, MTP)));
+    let mut b = block(vec![coinbase(height)], MTP + 1);
+    b.header.bits = bits;
+    MissCase {
+        inputs: i,
+        block: b,
+        utxos: UtxoSet::default(),
+        legacy_text: format!(
+            "Difficulty check failed: Invalid proof of work: missing ancestor header at height {missing} for difficulty"
+        ),
+    }
+}
+
+fn parent_miss() -> MissCase {
+    ancestor_miss(Network::Regtest, 20, REGTEST_BITS, 19)
+}
+
+fn retarget_miss() -> MissCase {
+    ancestor_miss(Network::Mainnet, 4032, MAINNET_BITS, 2016)
+}
+
+fn walk_miss() -> MissCase {
+    ancestor_miss(Network::Testnet, 100, MAINNET_BITS, 95)
+}
+
+fn lock_time_miss() -> MissCase {
+    let prevout = OutPoint {
+        hash: [0x42; 32],
+        index: 0,
+    };
+    let mut tx = spend(prevout, &[9_000]);
+    tx.version = 2;
+    let mut ins = tx.inputs.to_vec();
+    ins[0].sequence = 0x0040_0000;
+    tx.inputs = ins.into();
+    let mut i = regtest(20);
+    i.sequence_prev_mtp = Arc::new(|_| None);
+    MissCase {
+        inputs: i,
+        block: block(vec![coinbase(20), tx], MTP + 1),
+        utxos: funded(prevout),
+        legacy_text: "relative lock time unavailable for transaction 1".into(),
+    }
+}
+
+fn assert_unavailable(case: MissCase) {
+    let height = case.inputs.height;
+    // The constructor itself needs the parent, so the lookup fails afterwards.
+    let mut i = case.inputs.clone();
+    i.difficulty_ancestor = Arc::new(|_| Some((MAINNET_BITS, MTP)));
+    let mut ctx = strict(i);
+    ctx.difficulty_ancestor = Some(case.inputs.difficulty_ancestor);
+    for outcome in connect_every_way(&case.block, &case.utxos, height, &ctx) {
+        assert!(
+            matches!(
+                outcome,
+                Err(blvm_consensus::ConsensusError::ContextUnavailable(_))
+            ),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn strict_parent_miss_is_an_error() {
+    assert_unavailable(parent_miss());
+}
+
+#[test]
+fn strict_retarget_miss_is_an_error() {
+    assert_unavailable(retarget_miss());
+}
+
+#[test]
+fn strict_min_difficulty_walk_miss_is_an_error() {
+    assert_unavailable(walk_miss());
+}
+
+#[test]
+fn strict_lock_time_miss_is_an_error() {
+    assert_unavailable(lock_time_miss());
+}
+
+#[test]
+fn strict_bip94_parent_miss_is_an_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let case = ancestor_miss(Network::Testnet4, 4032, MAINNET_BITS, 0);
+    let mut ctx = strict(inputs(Network::Testnet4, 4032, MAINNET_BITS));
+    // The required-bits read succeeds and the BIP94 read of the same parent fails.
+    let reads = AtomicUsize::new(0);
+    ctx.difficulty_ancestor = Some(Arc::new(move |h| {
+        if h == 2016 {
+            return Some((MAINNET_BITS, MTP - 2016 * 600));
+        }
+        (reads.fetch_add(1, Ordering::SeqCst) == 0).then_some((MAINNET_BITS, MTP))
+    }));
+    let outcome = connect_block(
+        &case.block,
+        &witnesses(&case.block),
+        UtxoSet::default(),
+        4032,
+        &ctx,
+    )
+    .map(|r| r.0);
+    assert!(
+        matches!(
+            outcome,
+            Err(blvm_consensus::ConsensusError::ContextUnavailable(_))
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn legacy_lookup_misses_keep_their_verdict_and_text() {
+    for case in [
+        parent_miss(),
+        retarget_miss(),
+        walk_miss(),
+        lock_time_miss(),
+    ] {
+        let height = case.inputs.height;
+        let ctx = legacy(case.inputs);
+        for outcome in connect_every_way(&case.block, &case.utxos, height, &ctx) {
+            assert_eq!(
+                outcome.unwrap(),
+                ValidationResult::Invalid(case.legacy_text.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_wrong_bits_stay_invalid() {
+    let ctx = strict(inputs(Network::Mainnet, 100, MAINNET_BITS));
+    let b = block(vec![coinbase(100)], MTP + 1);
+    for outcome in connect_every_way(&b, &UtxoSet::default(), 100, &ctx) {
+        assert_invalid(outcome.unwrap(), "do not match required work");
+    }
+}
+
+#[test]
+fn strict_unelapsed_lock_stays_invalid() {
+    let mut case = lock_time_miss();
+    case.inputs.sequence_prev_mtp = Arc::new(|_| Some(MTP + 10));
+    let ctx = strict(case.inputs);
+    for outcome in connect_every_way(&case.block, &case.utxos, 20, &ctx) {
+        assert_invalid(outcome.unwrap(), "relative lock not satisfied");
+    }
+}
