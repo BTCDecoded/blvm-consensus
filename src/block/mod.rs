@@ -10,7 +10,7 @@ mod connect;
 mod header;
 mod script_cache;
 pub use apply::{apply_transaction, calculate_tx_id};
-pub use header::{block_header_hash, validate_prev_block_hash};
+pub use header::{block_header_hash, validate_block_header, validate_prev_block_hash};
 
 /// Genesis block for `network`. The coinbase is not added to the UTXO set on connect.
 pub fn genesis_block(network: Network) -> Block {
