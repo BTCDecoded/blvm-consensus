@@ -7831,8 +7831,8 @@ fn eval_checksig_tapscript_c2(
     use crate::constants::{SHRINCS_PUBKEY_SIZE, SHRINCS_STATELESS_INDICATOR};
     const VALIDATION_WEIGHT_PER_SIGOP: i64 = 50;
     const VALIDATION_WEIGHT_P521: i64 = 201;
-    const VALIDATION_WEIGHT_SHRINCS_STATEFUL_C2: i64 = 160;
-    const VALIDATION_WEIGHT_SHRINCS_STATELESS_C2: i64 = 750;
+    const VALIDATION_WEIGHT_SHRINCS_STATEFUL_C2: i64 = 250;
+    const VALIDATION_WEIGHT_SHRINCS_STATELESS_C2: i64 = 1000;
 
     if pubkey_bytes.is_empty() {
         return Err(script_fail(

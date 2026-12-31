@@ -86,7 +86,7 @@ fn official_p521_schnorr_vectors() {
         }
         count += 1;
     }
-    assert_eq!(count, 19, "expected 19 schnorr vectors");
+    assert_eq!(count, 23, "expected 23 schnorr vectors");
 }
 
 #[derive(Deserialize)]
