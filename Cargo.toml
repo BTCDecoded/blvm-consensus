@@ -48,7 +48,7 @@ sha1 = "=0.10.6"
 bitcoin_hashes = "=0.11.0"
 
 # Non-consensus-critical utilities - EXACT VERSIONS for supply chain security
-serde = { version = "=1.0.228", features = ["derive"] }  # Updated for iroh 0.95 compatibility
+serde = { version = "=1.0.228", features = ["derive"] }
 # Hex encoding (for RPC communication)
 hex = "=0.4.3"
 # Fast hash map for UTXO lookups (2-3x faster than std HashMap for fixed-size keys)
