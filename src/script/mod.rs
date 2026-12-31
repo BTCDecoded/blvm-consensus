@@ -597,7 +597,7 @@ fn pop_if_condition(
     minimal_message: &'static str,
 ) -> Result<bool> {
     let condition_bytes = stack.pop().unwrap();
-    let condition = cast_to_bool(&condition_bytes);
+    let condition = condition_bytes.is_true();
     let enforce_minimal_if = sigversion.is_tapscript_like()
         || (sigversion == SigVersion::WitnessV0 && flags & flags::SCRIPT_VERIFY_MINIMALIF != 0);
     if enforce_minimal_if && !control_flow::is_minimal_if_condition(&condition_bytes) {
@@ -901,7 +901,7 @@ fn apply_p2sh_redeem(
     if !is_p2sh {
         return Ok(true);
     }
-    if stack.is_empty() || !cast_to_bool(&stack[stack.len() - 1]) {
+    if stack.is_empty() || !stack[stack.len() - 1].is_true() {
         return Ok(false);
     }
     stack.pop();
@@ -999,7 +999,7 @@ pub fn verify_script(
                     }
                     false
                 } else {
-                    let res = !stack.is_empty() && cast_to_bool(&stack[stack.len() - 1]);
+                    let res = !stack.is_empty() && stack[stack.len() - 1].is_true();
                     if !is_caching_disabled() {
                         let mut cache = get_script_cache()
                             .write()
@@ -1009,7 +1009,7 @@ pub fn verify_script(
                     res
                 }
             } else {
-                let res = !stack.is_empty() && cast_to_bool(&stack[stack.len() - 1]);
+                let res = !stack.is_empty() && stack[stack.len() - 1].is_true();
                 if !is_caching_disabled() {
                     let mut cache = get_script_cache()
                         .write()
@@ -1052,7 +1052,7 @@ pub fn verify_script(
         }
 
         // Final validation: top of stack must be truthy (CastToBool on stack.back()).
-        Ok(!stack.is_empty() && cast_to_bool(&stack[stack.len() - 1]))
+        Ok(!stack.is_empty() && stack[stack.len() - 1].is_true())
     }
 }
 
@@ -2590,7 +2590,7 @@ fn try_verify_p2sh_fast_path(
     // is one truthy item, and only when that policy flag is set.
     let result = match result {
         Ok(true) => {
-            let top_true = !stack.is_empty() && cast_to_bool(stack.last().expect("redeem stack"));
+            let top_true = !stack.is_empty() && stack.last().expect("redeem stack").is_true();
             let ok = if flags & flags::SCRIPT_VERIFY_CLEANSTACK != 0 {
                 stack.len() == 1 && top_true
             } else {
@@ -4811,7 +4811,7 @@ pub(crate) fn verify_script_with_context_full_ref(
 
         // Verify top element is non-zero (OP_EQUAL returned 1 = hash matched)
         let top = stack.last().expect("Stack is not empty");
-        if !cast_to_bool(top) {
+        if !top.is_true() {
             return Ok(false); // Hash didn't match or scriptPubkey failed
         }
 
@@ -5061,10 +5061,10 @@ pub(crate) fn verify_script_with_context_full_ref(
                 "Stack size must be exactly one after execution",
             ));
         }
-        return Ok(cast_to_bool(&stack[0]));
+        return Ok(stack[0].is_true());
     }
     // Legacy: stack non-empty, top element is truthy
-    Ok(!stack.is_empty() && cast_to_bool(stack.last().expect("Stack is not empty")))
+    Ok(!stack.is_empty() && stack.last().expect("Stack is not empty").is_true())
 }
 
 /// EvalScript with full context including block height, median time-past, and network
@@ -5394,7 +5394,7 @@ fn eval_script_with_context_full_inner(
         if opcode == OP_VERIFY {
             if !in_false_branch {
                 if let Some(item) = stack.pop() {
-                    if !cast_to_bool(&item) {
+                    if !item.is_true() {
                         return Ok(false);
                     }
                 } else {
@@ -5735,7 +5735,7 @@ fn eval_script_with_context_full_inner(
     // Witness v0 and tapscript require exactly one truthy stack element.
     // OP_SUCCESS returns above this. Base scripts leave the check to VerifyScript.
     if sigversion == SigVersion::WitnessV0 || sigversion.is_tapscript_like() {
-        let clean = stack.len() == 1 && cast_to_bool(&stack[0]);
+        let clean = stack.len() == 1 && stack[0].is_true();
         return Ok(clean);
     }
     Ok(true)
@@ -6126,7 +6126,7 @@ fn execute_opcode(
         // OP_VERIFY - check if top stack item is non-zero
         OP_VERIFY => {
             if let Some(item) = stack.pop() {
-                Ok(cast_to_bool(&item))
+                Ok(item.is_true())
             } else {
                 Ok(false)
             }
@@ -6157,7 +6157,7 @@ fn execute_opcode(
         // OP_IFDUP - duplicate top stack item if it's non-zero
         OP_IFDUP => {
             if let Some(item) = stack.last().cloned() {
-                if cast_to_bool(&item) {
+                if item.is_true() {
                     stack.push(item);
                 }
                 Ok(true)
@@ -9372,7 +9372,7 @@ fn execute_opcode_with_context_full(
             }
             // VERIFY: check top of stack is truthy, then pop it
             if let Some(top) = stack.pop() {
-                if !cast_to_bool(&top) {
+                if !top.is_true() {
                     return Ok(false);
                 }
                 Ok(true)
