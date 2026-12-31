@@ -4,11 +4,11 @@
 
 use crate::crypto::OptimizedSha256;
 use crate::error::{ConsensusError, Result, ScriptErrorCode};
+#[cfg(feature = "production")]
 use crate::opcodes::{OP_HASH160, OP_HASH256};
 use crate::types::Network;
 use digest::Digest;
 use ripemd::Ripemd160;
-use sha1::Sha1;
 
 use super::SigVersion;
 use super::signature;
@@ -100,7 +100,7 @@ fn cache_key_from_first_sha(first_sha: &[u8; 32], op_hash160: bool) -> [u8; 32] 
 /// OP_RIPEMD160 - RIPEMD160(x)
 pub(crate) fn op_ripemd160(stack: &mut Vec<StackElement>) -> Result<bool> {
     if let Some(item) = stack.pop() {
-        let hash = Ripemd160::digest(&item);
+        let hash = item.ripemd160();
         stack.push(to_stack_element(&hash));
         Ok(true)
     } else {
@@ -111,7 +111,7 @@ pub(crate) fn op_ripemd160(stack: &mut Vec<StackElement>) -> Result<bool> {
 /// OP_SHA1 - SHA1(x)
 pub(crate) fn op_sha1(stack: &mut Vec<StackElement>) -> Result<bool> {
     if let Some(item) = stack.pop() {
-        let hash = Sha1::digest(&item);
+        let hash = item.sha1();
         stack.push(to_stack_element(&hash));
         Ok(true)
     } else {
@@ -122,7 +122,7 @@ pub(crate) fn op_sha1(stack: &mut Vec<StackElement>) -> Result<bool> {
 /// OP_SHA256 - SHA256(x)
 pub(crate) fn op_sha256(stack: &mut Vec<StackElement>) -> Result<bool> {
     if let Some(item) = stack.pop() {
-        let hash = OptimizedSha256::new().hash(&item);
+        let hash = item.sha256();
         stack.push(to_stack_element(&hash));
         Ok(true)
     } else {
@@ -135,14 +135,13 @@ pub(crate) fn op_sha256(stack: &mut Vec<StackElement>) -> Result<bool> {
 /// Production: pubkeys (33/65 bytes) skip cache to avoid alloc and lock contention.
 pub(crate) fn op_hash160(stack: &mut Vec<StackElement>) -> Result<bool> {
     if let Some(item) = stack.pop() {
+        let sha256_hash = item.sha256();
         #[cfg(feature = "production")]
         {
             if item.len() == 33 || item.len() == 65 {
-                let sha256_hash = OptimizedSha256::new().hash(&item);
                 let ripemd160_hash = Ripemd160::digest(sha256_hash);
                 stack.push(to_stack_element(&ripemd160_hash));
             } else if !is_hash_caching_disabled() {
-                let sha256_hash = OptimizedSha256::new().hash(&item);
                 let cache_key = cache_key_from_first_sha(&sha256_hash, true);
                 let hit = with_hash_cache(|c| {
                     c.peek(&cache_key)
@@ -157,14 +156,12 @@ pub(crate) fn op_hash160(stack: &mut Vec<StackElement>) -> Result<bool> {
                 stack.push(to_stack_element(&ripemd160_hash));
                 with_hash_cache(|c| c.put(cache_key, CachedHash::from_20(ripemd160_hash)));
             } else {
-                let sha256_hash = OptimizedSha256::new().hash(&item);
                 let ripemd160_hash = Ripemd160::digest(sha256_hash);
                 stack.push(to_stack_element(&ripemd160_hash));
             }
         }
         #[cfg(not(feature = "production"))]
         {
-            let sha256_hash = OptimizedSha256::new().hash(&item);
             let ripemd160_hash = Ripemd160::digest(sha256_hash);
             stack.push(to_stack_element(&ripemd160_hash));
         }
@@ -177,9 +174,9 @@ pub(crate) fn op_hash160(stack: &mut Vec<StackElement>) -> Result<bool> {
 /// OP_HASH256 - SHA256(SHA256(x))
 pub(crate) fn op_hash256(stack: &mut Vec<StackElement>) -> Result<bool> {
     if let Some(item) = stack.pop() {
+        let first = item.sha256();
         #[cfg(feature = "production")]
         {
-            let first = OptimizedSha256::new().hash(&item);
             let cache_key = if !is_hash_caching_disabled() {
                 let cache_key = cache_key_from_first_sha(&first, false);
                 let hit = with_hash_cache(|c| {
@@ -203,7 +200,7 @@ pub(crate) fn op_hash256(stack: &mut Vec<StackElement>) -> Result<bool> {
         }
         #[cfg(not(feature = "production"))]
         {
-            let result = OptimizedSha256::new().hash256(&item);
+            let result = OptimizedSha256::new().hash(&first);
             stack.push(to_stack_element(&result));
         }
         Ok(true)
