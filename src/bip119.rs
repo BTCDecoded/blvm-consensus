@@ -242,6 +242,36 @@ pub fn is_ctv_script(script: &[u8]) -> bool {
     crate::bip_validation::script_contains_executable_opcode(script, OP_CHECKTEMPLATEVERIFY)
 }
 
+/// Bare CTV payment script length: `0x20 || hash32 || 0xb3`.
+pub const BARE_CTV_SCRIPT_LEN: usize = 34;
+
+/// Build the exact bare CTV script `0x20 || hash32 || 0xb3`.
+pub fn bare_ctv_script(template_hash: &Hash) -> Vec<u8> {
+    use crate::opcodes::OP_CHECKTEMPLATEVERIFY;
+    let mut script = Vec::with_capacity(BARE_CTV_SCRIPT_LEN);
+    script.push(0x20);
+    script.extend_from_slice(template_hash);
+    script.push(OP_CHECKTEMPLATEVERIFY);
+    script
+}
+
+/// Parse an exact 34-byte bare CTV script back to the template hash.
+///
+/// Any other length or byte is not a CTV payment output. Suffix matches and
+/// scripts that merely contain the opcode are rejected.
+pub fn parse_bare_ctv_script(script: &[u8]) -> Option<Hash> {
+    use crate::opcodes::OP_CHECKTEMPLATEVERIFY;
+    if script.len() != BARE_CTV_SCRIPT_LEN {
+        return None;
+    }
+    if script[0] != 0x20 || script[33] != OP_CHECKTEMPLATEVERIFY {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&script[1..33]);
+    Some(hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +540,40 @@ mod tests {
         // Script without CTV
         let script_without_ctv = vec![0x51, 0x87]; // OP_1, OP_EQUAL
         assert!(!is_ctv_script(&script_without_ctv));
+    }
+
+    #[test]
+    fn bare_ctv_script_round_trips_the_hash() {
+        let hash = [0x11u8; 32];
+        let script = bare_ctv_script(&hash);
+        assert_eq!(script.len(), BARE_CTV_SCRIPT_LEN);
+        assert_eq!(script[0], 0x20);
+        assert_eq!(&script[1..33], &hash);
+        assert_eq!(script[33], 0xb3);
+        assert_eq!(parse_bare_ctv_script(&script), Some(hash));
+    }
+
+    #[test]
+    fn parse_bare_ctv_script_rejects_suffix_only_and_contains_opcode() {
+        let hash = [0x22u8; 32];
+        let exact = bare_ctv_script(&hash);
+
+        let mut suffix_only = vec![0x51];
+        suffix_only.extend_from_slice(&exact);
+        assert_eq!(extract_template_hash_from_script(&suffix_only), Some(hash));
+        assert!(parse_bare_ctv_script(&suffix_only).is_none());
+
+        let mut contains_opcode = exact.clone();
+        contains_opcode.push(0x51);
+        assert!(is_ctv_script(&contains_opcode));
+        assert!(parse_bare_ctv_script(&contains_opcode).is_none());
+
+        let mut wrong_push = exact.clone();
+        wrong_push[0] = 0x21;
+        assert!(parse_bare_ctv_script(&wrong_push).is_none());
+
+        let mut wrong_opcode = exact;
+        wrong_opcode[33] = 0xb4;
+        assert!(parse_bare_ctv_script(&wrong_opcode).is_none());
     }
 }
