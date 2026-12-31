@@ -63,7 +63,7 @@ use blvm_spec_lock::spec_locked;
 #[allow(clippy::overly_complex_bool_expr, clippy::redundant_comparisons)] // Intentional tautological assertions for formal verification
 #[cfg_attr(feature = "spec-lock", spec_locked("5.3.1", "ValidBlockHeader"))]
 #[inline]
-pub(crate) fn validate_block_header(
+pub fn validate_block_header(
     header: &BlockHeader,
     time_context: Option<&TimeContext>,
 ) -> Result<bool> {

@@ -9,6 +9,7 @@
 //! - Merkle root != 0
 //! - Proof of work: hash < target
 
+use blvm_consensus::block::validate_block_header;
 use blvm_consensus::pow::{check_proof_of_work, expand_target};
 use blvm_consensus::types::*;
 use sha2::{Digest, Sha256};
@@ -253,4 +254,25 @@ fn test_proof_of_work_header_serialization() {
     let hash2 = Sha256::digest(hash1);
 
     assert_eq!(hash2.len(), 32, "Double SHA256 should produce 32-byte hash");
+}
+
+/// Public path: at height greater than 0 a header timestamp equal to MTP is invalid.
+#[test]
+fn public_validate_block_header_rejects_timestamp_equal_to_mtp() {
+    let header = create_valid_header();
+    let ctx = TimeContext {
+        network_time: header.timestamp + 1_000,
+        median_time_past: header.timestamp,
+    };
+    assert!(
+        !validate_block_header(&header, Some(&ctx)).unwrap(),
+        "timestamp equal to MTP must be rejected above height 0"
+    );
+
+    let mut later = header;
+    later.timestamp = ctx.median_time_past + 1;
+    assert!(
+        validate_block_header(&later, Some(&ctx)).unwrap(),
+        "timestamp strictly later than MTP must be accepted"
+    );
 }
