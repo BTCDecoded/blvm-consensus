@@ -301,6 +301,68 @@ pub fn get_block_script_flags(
 // Script-exec cache and overlay merge
 // ---------------------------------------------------------------------------
 
+/// Prevouts spent by `tx`, from the undo log or from an earlier output in the same block.
+#[cfg(all(feature = "production", feature = "rayon"))]
+fn prevouts_from_undo_owned(
+    block: &Block,
+    tx: &Transaction,
+    undo: &crate::reorganization::BlockUndoLog,
+) -> Option<(Vec<i64>, Vec<Vec<u8>>)> {
+    let mut values = Vec::with_capacity(tx.inputs.len());
+    let mut scripts = Vec::with_capacity(tx.inputs.len());
+    for input in &tx.inputs {
+        if let Some(prev) = undo.entries.iter().find_map(|entry| {
+            (entry.outpoint == input.prevout)
+                .then_some(entry.previous_utxo.as_ref())
+                .flatten()
+        }) {
+            values.push(prev.value);
+            scripts.push(prev.script_pubkey.as_ref().to_vec());
+            continue;
+        }
+        let created = block.transactions.iter().find_map(|candidate| {
+            let txid = super::calculate_tx_id(candidate);
+            (txid == input.prevout.hash)
+                .then(|| candidate.outputs.get(input.prevout.index as usize))
+                .flatten()
+        })?;
+        values.push(created.value);
+        scripts.push(created.script_pubkey.to_vec());
+    }
+    Some((values, scripts))
+}
+
+#[cfg(all(feature = "production", feature = "rayon"))]
+fn prevouts_from_undo_ref(
+    block: blvm_primitives::BlockRef<'_>,
+    tx: blvm_primitives::TxRef<'_>,
+    undo: &crate::reorganization::BlockUndoLog,
+) -> Option<(Vec<i64>, Vec<Vec<u8>>)> {
+    let mut values = Vec::with_capacity(tx.input_count());
+    let mut scripts = Vec::with_capacity(tx.input_count());
+    for input in tx.inputs() {
+        let prevout = input.prevout();
+        if let Some(prev) = undo.entries.iter().find_map(|entry| {
+            (entry.outpoint.hash == prevout.hash && entry.outpoint.index == prevout.index)
+                .then_some(entry.previous_utxo.as_ref())
+                .flatten()
+        }) {
+            values.push(prev.value);
+            scripts.push(prev.script_pubkey.as_ref().to_vec());
+            continue;
+        }
+        let created = block.txs().find_map(|candidate| {
+            let txid = candidate.tx_id();
+            (txid == prevout.hash)
+                .then(|| candidate.output(prevout.index as usize))
+                .flatten()
+        })?;
+        values.push(created.value());
+        scripts.push(created.script_pubkey().to_vec());
+    }
+    Some((values, scripts))
+}
+
 /// Insert script exec cache keys for all txs in block (call when block validation passes).
 #[cfg(all(feature = "production", feature = "rayon"))]
 #[allow(dead_code)]
@@ -309,6 +371,7 @@ pub(super) fn insert_script_exec_cache_for_block(
     witnesses: &[Vec<Witness>],
     height: u64,
     context: &BlockValidationContext,
+    undo: &crate::reorganization::BlockUndoLog,
 ) {
     if !crate::script_exec_cache::enabled() {
         return;
@@ -328,8 +391,17 @@ pub(super) fn insert_script_exec_cache_for_block(
         } else {
             (0..tx.inputs.len()).map(|_| Vec::new()).collect()
         };
-        let key =
-            crate::script_exec_cache::compute_key(tx, &witnesses_vec, block_script_verify_flags);
+        let Some((values, scripts)) = prevouts_from_undo_owned(block, tx, undo) else {
+            continue;
+        };
+        let script_refs: Vec<&[u8]> = scripts.iter().map(Vec::as_slice).collect();
+        let key = crate::script_exec_cache::compute_key(
+            tx,
+            &witnesses_vec,
+            block_script_verify_flags,
+            &values,
+            &script_refs,
+        );
         crate::script_exec_cache::insert(&key);
     }
 }
@@ -340,6 +412,7 @@ pub(super) fn insert_script_exec_cache_for_block_ref(
     block: blvm_primitives::BlockRef<'_>,
     height: u64,
     context: &BlockValidationContext,
+    undo: &crate::reorganization::BlockUndoLog,
 ) {
     if !crate::script_exec_cache::enabled() {
         return;
@@ -353,7 +426,16 @@ pub(super) fn insert_script_exec_cache_for_block_ref(
         if tx.is_coinbase() {
             continue;
         }
-        let key = crate::script_exec_cache::compute_key_ref(tx, block_script_verify_flags);
+        let Some((values, scripts)) = prevouts_from_undo_ref(block, tx, undo) else {
+            continue;
+        };
+        let script_refs: Vec<&[u8]> = scripts.iter().map(Vec::as_slice).collect();
+        let key = crate::script_exec_cache::compute_key_ref(
+            tx,
+            block_script_verify_flags,
+            &values,
+            &script_refs,
+        );
         crate::script_exec_cache::insert(&key);
     }
 }
