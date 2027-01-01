@@ -1158,7 +1158,18 @@ fn validate_production_transactions<'a, 'b>(
                     && crate::script_exec_cache::enabled()
                     && tx.witness_stack_count() == Some(tx.input_count())
                 {
-                    let key = crate::script_exec_cache::compute_key_ref(tx, flags);
+                    let prev_scripts: Vec<&[u8]> = (0..spi_count)
+                        .map(|j| {
+                            let (off, len) = spi[spi_base + j];
+                            &script_pubkey_vec[off..off + len]
+                        })
+                        .collect();
+                    let key = crate::script_exec_cache::compute_key_ref(
+                        tx,
+                        flags,
+                        &pv[pv_base..pv_base + pv_count],
+                        &prev_scripts,
+                    );
                     if crate::script_exec_cache::contains(&key) {
                         let n = tx.input_count();
                         let synthetic: Vec<_> = (0..n).map(|_| (tx_ctx_idx, true)).collect();
@@ -4190,7 +4201,9 @@ pub(crate) fn connect_block_inner_ref<'a>(
                 && !crate::block::skip_script_exec_cache()
                 && segwit_active
             {
-                script_cache::insert_script_exec_cache_for_block_ref(block, height, context);
+                script_cache::insert_script_exec_cache_for_block_ref(
+                    block, height, context, &undo_log,
+                );
             }
             let delta_out = if collect_delta {
                 Some(UtxoDelta {
@@ -4254,7 +4267,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
         && !crate::block::skip_script_exec_cache()
         && segwit_active
     {
-        script_cache::insert_script_exec_cache_for_block_ref(block, height, context);
+        script_cache::insert_script_exec_cache_for_block_ref(block, height, context, &undo_log);
     }
     #[cfg(feature = "profile")]
     profile_log!(
