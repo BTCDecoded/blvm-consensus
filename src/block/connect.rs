@@ -3436,7 +3436,7 @@ pub(crate) fn connect_block_inner_ref<'a>(
                 "BIP54: Coinbase must have nLockTime = height - 1 and nSequence != 0xffffffff",
             );
         }
-        for tx in block.txs().skip(1) {
+        for tx in block.txs() {
             if !crate::bip_validation::check_bip54_tx_stripped_size_ref(tx) {
                 return invalid_block_result(
                     utxo_set,

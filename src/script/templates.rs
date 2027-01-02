@@ -547,8 +547,8 @@ mod tests {
 
     #[test]
     fn op_success_unknown() {
-        // 0xba is OP_SUCCESS in tapscript (187..=254).
-        let mut script = vec![OP_0, OP_IF, 0xba, OP_ENDIF];
+        // 0xbb is OP_SUCCESS in tapscript (187..=254). 0xba is OP_CHECKSIGADD.
+        let mut script = vec![OP_0, OP_IF, 0xbb, OP_ENDIF];
         script.extend(push32_checksig([0x66; 32]));
         assert_eq!(scan(&script), ScriptTemplate::Unknown);
     }

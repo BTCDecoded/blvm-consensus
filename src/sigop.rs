@@ -449,20 +449,41 @@ pub fn get_transaction_sigop_count<U: UtxoLookup>(
     Ok(legacy.saturating_add(p2sh).saturating_add(witness))
 }
 
-/// BIP54 per-tx sigop count: legacy (accurate) + P2SH + witness.
-/// BIP54 sigop check (accurate GetSigOpCount with scriptSig for legacy).
+/// BIP54 per-tx sigop count: each input's scriptSig, the spent scriptPubKey, and
+/// the P2SH redeemScript. Witness sigops and the spending transaction's own
+/// outputs are not counted. `witnesses` and `flags` stay in the signature for
+/// callers; BIP54 does not use them.
 pub fn get_transaction_sigop_count_for_bip54<U: UtxoLookup>(
     tx: &Transaction,
     utxo_lookup: &U,
-    witnesses: Option<&[Witness]>,
-    flags: u32,
+    _witnesses: Option<&[Witness]>,
+    _flags: u32,
 ) -> Result<u64> {
-    let legacy = get_legacy_sigop_count_accurate(tx) as u64;
-    let p2sh = get_p2sh_sigop_count(tx, utxo_lookup)? as u64;
-    let witness = witnesses
-        .map(|w| count_witness_sigops(tx, w, utxo_lookup, flags))
-        .unwrap_or(Ok(0))?;
-    Ok(legacy.saturating_add(p2sh).saturating_add(witness))
+    use crate::transaction::is_coinbase;
+    if is_coinbase(tx) {
+        return Ok(0);
+    }
+    let mut count = 0u64;
+    for input in &tx.inputs {
+        count = count.saturating_add(count_sigops_in_script(&input.script_sig, true) as u64);
+        if let Some(utxo) = utxo_lookup.get(&input.prevout) {
+            count = count.saturating_add(bip54_prevout_sigops(
+                utxo.script_pubkey.as_ref(),
+                input.script_sig.as_ref(),
+            ));
+        }
+    }
+    Ok(count)
+}
+
+fn bip54_prevout_sigops(script_pubkey: &[u8], script_sig: &[u8]) -> u64 {
+    if is_pay_to_script_hash(script_pubkey) {
+        extract_redeem_script_from_scriptsig(script_sig)
+            .map(|redeem| count_sigops_in_script_slice(redeem, true) as u64)
+            .unwrap_or(0)
+    } else {
+        count_sigops_in_script_slice(script_pubkey, true) as u64
+    }
 }
 
 /// Get total transaction sigop cost
@@ -629,17 +650,6 @@ pub(crate) fn get_legacy_sigop_count_ref(tx: blvm_primitives::TxRef<'_>) -> u32 
     count
 }
 
-pub(crate) fn get_legacy_sigop_count_accurate_ref(tx: blvm_primitives::TxRef<'_>) -> u32 {
-    let mut count = 0u32;
-    for input in tx.inputs() {
-        count = count.saturating_add(count_sigops_in_script_slice(input.script_sig(), true));
-    }
-    for output in tx.outputs() {
-        count = count.saturating_add(count_sigops_in_script_slice(output.script_pubkey(), true));
-    }
-    count
-}
-
 pub(crate) fn get_p2sh_sigop_count_ref<U: UtxoLookup>(
     tx: blvm_primitives::TxRef<'_>,
     utxo_lookup: &U,
@@ -687,16 +697,22 @@ pub(crate) fn count_witness_sigops_ref<U: UtxoLookup>(
 pub(crate) fn get_transaction_sigop_count_for_bip54_ref<U: UtxoLookup>(
     tx: blvm_primitives::TxRef<'_>,
     utxo_lookup: &U,
-    flags: u32,
+    _flags: u32,
 ) -> Result<u64> {
-    let legacy = get_legacy_sigop_count_accurate_ref(tx) as u64;
-    let p2sh = get_p2sh_sigop_count_ref(tx, utxo_lookup)? as u64;
-    let witness = if tx.witness_stack_count().is_some() {
-        count_witness_sigops_ref(tx, utxo_lookup, flags)?
-    } else {
-        0
-    };
-    Ok(legacy.saturating_add(p2sh).saturating_add(witness))
+    if tx.is_coinbase() {
+        return Ok(0);
+    }
+    let mut count = 0u64;
+    for input in tx.inputs() {
+        count = count.saturating_add(count_sigops_in_script_slice(input.script_sig(), true) as u64);
+        if let Some(utxo) = utxo_lookup.get(&input.prevout()) {
+            count = count.saturating_add(bip54_prevout_sigops(
+                utxo.script_pubkey.as_ref(),
+                input.script_sig(),
+            ));
+        }
+    }
+    Ok(count)
 }
 
 pub(crate) fn get_transaction_sigop_cost_with_utxos_ref(

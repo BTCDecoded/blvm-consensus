@@ -1296,20 +1296,66 @@ fn test_connect_rejects_bip54_64_byte_tx() {
 }
 
 #[test]
+fn test_connect_rejects_bip54_64_byte_coinbase() {
+    let activation = 100u64;
+    let height = 500u64;
+    let mut script_sig = encode_bip34_height(height);
+    while script_sig.len() < 4 {
+        script_sig.push(0xff);
+    }
+    let coinbase = Transaction {
+        version: 2,
+        inputs: vec![TransactionInput {
+            prevout: OutPoint {
+                hash: [0; 32],
+                index: 0xffffffff,
+            },
+            script_sig,
+            sequence: 0xfffffffe,
+        }]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: coinbase_value(height, 0),
+            script_pubkey: vec![].into(),
+        }]
+        .into(),
+        lock_time: height - 1,
+    };
+    assert_eq!(
+        calculate_transaction_size(&coinbase),
+        64,
+        "BIP54 64-byte coinbase fixture must stay exactly 64 bytes stripped"
+    );
+    let mut block = block_with_txs(vec![coinbase], 1_231_006_505);
+    let ctx = ctx_bip54_active(activation);
+    let (result, _, _) = connect_with_ctx(&mut block, UtxoSet::default(), height, &ctx).unwrap();
+    assert!(
+        matches!(result, ValidationResult::Invalid(ref r) if r.contains("64 bytes")),
+        "expected BIP54 64-byte coinbase rejection, got {result:?}"
+    );
+}
+
+#[test]
 fn test_connect_rejects_bip54_sigop_limit() {
     let activation = 100u64;
     let height = 500u64;
     let mut utxo_set = UtxoSet::default();
-    seed_op1_utxo(&mut utxo_set, 0x54, 10_000, 0);
-
     let sigops = (BIP54_MAX_SIGOPS_PER_TX + 1) as usize;
+    utxo_set.insert(
+        OutPoint {
+            hash: [0x54; 32],
+            index: 0,
+        },
+        Arc::new(UTXO {
+            value: 10_000,
+            script_pubkey: high_sigop_scriptpubkey(sigops).into(),
+            height: 0,
+            is_coinbase: false,
+        }),
+    );
+
     let coinbase = coinbase_bip54_compliant(height, coinbase_value(height, 1_000));
-    let mut spend = spend_tx(0x54, 10_000, 8_000);
-    spend.outputs = vec![TransactionOutput {
-        value: 8_000,
-        script_pubkey: high_sigop_scriptpubkey(sigops).into(),
-    }]
-    .into();
+    let spend = spend_tx(0x54, 10_000, 8_000);
     let mut block = block_with_txs(vec![coinbase, spend], 1_231_006_505);
     let ctx = ctx_bip54_active(activation);
     let (result, _, _) = connect_with_ctx(&mut block, utxo_set, height, &ctx).unwrap();
@@ -1564,17 +1610,22 @@ fn test_connect_rejects_negative_output_value() {
 #[test]
 fn test_bip54_sigop_count_exceeds_limit() {
     let sigops = (BIP54_MAX_SIGOPS_PER_TX + 1) as usize;
-    let mut spend = spend_tx(0x54, 10_000, 8_000);
-    spend.outputs = vec![TransactionOutput {
-        value: 8_000,
-        script_pubkey: high_sigop_scriptpubkey(sigops).into(),
-    }]
-    .into();
+    let spend = spend_tx(0x54, 10_000, 8_000);
+    let mut utxos = UtxoSet::default();
+    utxos.insert(
+        OutPoint {
+            hash: [0x54; 32],
+            index: 0,
+        },
+        Arc::new(UTXO {
+            value: 10_000,
+            script_pubkey: high_sigop_scriptpubkey(sigops).into(),
+            height: 0,
+            is_coinbase: false,
+        }),
+    );
     let count = blvm_consensus::sigop::get_transaction_sigop_count_for_bip54(
-        &spend,
-        &UtxoSet::default(),
-        None,
-        0,
+        &spend, &utxos, None, 0,
     )
     .expect("sigop count");
     assert!(

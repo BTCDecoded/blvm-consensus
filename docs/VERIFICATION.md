@@ -28,7 +28,7 @@ A function is counted only when a semantic mutant of that function makes Z3 repo
 | `is_push_opcode` | `IsPushOpcode` | 2 / 2 (M81–M82) | 8-bit `<= 0x60` | `0x00` through `0x60` is the push set. No `#[spec_locked]` attribute. |
 | `is_op_success` | immediate success opcodes | 4 / 4 (M83–M86) | the script-section ranges, including `0x50`, `0x62`, and `0xbb..=0xfe` | `0x51` and `0xff` are not success opcodes. No `#[spec_locked]` attribute. |
 | `weight_to_vsize` | `WeightToVSize` | 2 / 2 (M87–M88) | `ceil(weight / 4)` at weights 0, 1, 4, and 5 | Floor division fails the odd weight. |
-| `check_bip54_tx_stripped_size` | `CheckBip54TxStrippedSize` | 3 / 3 (M89–M91) | coinbase, or stripped size not 64 | `calculate_transaction_size` is the stripped-size assumption. |
+| `check_bip54_tx_stripped_size` | `CheckBip54TxStrippedSize` | 3 / 3 (M89–M91) | stripped size not 64 | `calculate_transaction_size` is the stripped-size assumption. Coinbase is not exempt. |
 | `check_bip54_timewarp` | `BIP54TimewarpCheck` | 8 / 8 (M92–M99) | 64-bit compares; modulus `D_INTERVAL`; grace 7200 with saturating subtraction | Inactive and off-boundary blocks pass. A missing boundary fails. BIP94's 600-second rule is a different function. |
 | `check_bip112` | CSV value compare | 2 / 2 (M100–M101) | type flags equal, then low 16 bits with `>=` | The disable bit and the version check are the caller. No `#[spec_locked]` attribute. |
 | `calculate_transaction_weight_segwit` | `CalculateTransactionWeight` | 2 / 2 (M102–M103) | `3 * base_size + total_size` | Base size and total size are arguments. The body does not serialize the transaction. |

@@ -225,27 +225,39 @@ fn test_get_transaction_sigop_cost_with_utxos_p2wpkh_witness() {
 
 #[test]
 fn test_get_transaction_sigop_count_for_bip54_uses_accurate_counting() {
-    let script = vec![OP_CHECKSIG; 2];
+    let prevout = OutPoint {
+        hash: [0x54; 32],
+        index: 0,
+    };
+    let mut utxos = UtxoSet::default();
+    utxos.insert(
+        prevout,
+        Arc::new(UTXO {
+            value: 1_000,
+            script_pubkey: vec![OP_3, OP_CHECKMULTISIG].into(),
+            height: 0,
+            is_coinbase: false,
+        }),
+    );
     let tx = Transaction {
         version: 1,
         inputs: vec![TransactionInput {
-            prevout: OutPoint {
-                hash: [0; 32],
-                index: 0xffffffff,
-            },
-            script_sig: vec![].into(),
+            prevout,
+            script_sig: vec![OP_CHECKSIG].into(),
             sequence: 0xffffffff,
         }]
         .into(),
         outputs: vec![TransactionOutput {
             value: 0,
-            script_pubkey: script.into(),
+            script_pubkey: vec![OP_CHECKSIG; 8].into(),
         }]
         .into(),
         lock_time: 0,
     };
-    let count = get_transaction_sigop_count_for_bip54(&tx, &UtxoSet::default(), None, 0).unwrap();
-    assert_eq!(count, 2);
+    let count = get_transaction_sigop_count_for_bip54(&tx, &utxos, None, 0).unwrap();
+    // scriptSig CHECKSIG (1) + prevout accurate CHECKMULTISIG after OP_3 (3).
+    // The spending transaction's own outputs are not counted.
+    assert_eq!(count, 4);
 }
 
 #[test]
