@@ -24,7 +24,7 @@ mod context;
 mod control_flow;
 mod crypto_ops;
 pub mod flags;
-mod signature;
+pub(crate) mod signature;
 mod stack;
 pub mod templates;
 
@@ -1187,6 +1187,14 @@ pub(crate) fn try_verify_p2pk_fast_path_ref(
     let pubkey_bytes = canonical_p2pk_pubkey(script_pubkey)?;
 
     let signature_bytes = parse_p2pk_script_sig(script_sig)?;
+    if let Err(e) = signature::check_eval_checksig_encoding(
+        flags,
+        signature_bytes,
+        pubkey_bytes,
+        SigVersion::Base,
+    ) {
+        return Some(Err(e));
+    }
     if signature_bytes.is_empty() {
         return Some(Ok(false));
     }
@@ -1319,10 +1327,6 @@ pub(crate) fn try_verify_p2pkh_fast_path_ref(
     if pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65 {
         return Some(Ok(false));
     }
-    // Empty signature is valid script but leaves 0 on stack -> verification false
-    if signature_bytes.is_empty() {
-        return Some(Ok(false));
-    }
 
     // HASH160(pubkey) == expected hash (or use precomputed when provided by batch path)
     let pubkey_hash: [u8; 20] = match precomputed_p2pkh_hash {
@@ -1338,6 +1342,19 @@ pub(crate) fn try_verify_p2pkh_fast_path_ref(
         }
     };
     if &pubkey_hash[..] != expected_hash {
+        return Some(Ok(false));
+    }
+
+    // Empty signature is valid encoding. Core still checks the public key.
+    if let Err(e) = signature::check_eval_checksig_encoding(
+        flags,
+        signature_bytes,
+        pubkey_bytes,
+        SigVersion::Base,
+    ) {
+        return Some(Err(e));
+    }
+    if signature_bytes.is_empty() {
         return Some(Ok(false));
     }
 
@@ -1388,6 +1405,12 @@ pub(crate) fn try_verify_p2pkh_fast_path_ref(
     let _t_secp = std::time::Instant::now();
     let height = block_height.unwrap_or(0);
     let is_valid: Result<bool> = {
+        if let Err(e) = signature::check_pubkey_encoding(flags, pubkey_bytes, SigVersion::Base) {
+            return Some(Err(e));
+        }
+        if let Err(e) = signature::check_signature_encoding(flags, signature_bytes) {
+            return Some(Err(e));
+        }
         let der_sig = &signature_bytes[..signature_bytes.len() - 1];
         if flags & flags::SCRIPT_VERIFY_DERSIG != 0
             && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false)
@@ -1585,7 +1608,7 @@ pub(crate) fn verify_p2pkh_inline_parsed_ref(
 
     let expected_hash = &script_pubkey[3..23];
 
-    if (pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65) || signature_bytes.is_empty() {
+    if pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65 {
         return Ok(false);
     }
 
@@ -1600,6 +1623,16 @@ pub(crate) fn verify_p2pkh_inline_parsed_ref(
         }
     };
     if &pubkey_hash[..] != expected_hash {
+        return Ok(false);
+    }
+
+    signature::check_eval_checksig_encoding(
+        flags,
+        signature_bytes,
+        pubkey_bytes,
+        SigVersion::Base,
+    )?;
+    if signature_bytes.is_empty() {
         return Ok(false);
     }
 
@@ -1629,11 +1662,8 @@ pub(crate) fn verify_p2pkh_inline_parsed_ref(
     let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
     let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
 
-    if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
-        return Ok(false);
-    }
-
-    crate::script::signature::reject_strictenc(flags, sighash_byte, pubkey_bytes)?;
+    crate::script::signature::check_pubkey_encoding(flags, pubkey_bytes, SigVersion::Base)?;
+    crate::script::signature::check_signature_encoding(flags, signature_bytes)?;
 
     #[cfg(feature = "profile")]
     let _t_secp = std::time::Instant::now();
@@ -1737,6 +1767,12 @@ pub(crate) fn verify_p2pk_inline_ref(
         Some(s) => s,
         None => return Ok(false),
     };
+    signature::check_eval_checksig_encoding(
+        flags,
+        signature_bytes,
+        pubkey_bytes,
+        SigVersion::Base,
+    )?;
     if signature_bytes.is_empty() {
         return Ok(false);
     }
@@ -1756,11 +1792,8 @@ pub(crate) fn verify_p2pk_inline_ref(
     let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
     let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
 
-    if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
-        return Ok(false);
-    }
-
-    crate::script::signature::reject_strictenc(flags, sighash_byte, pubkey_bytes)?;
+    crate::script::signature::check_pubkey_encoding(flags, pubkey_bytes, SigVersion::Base)?;
+    crate::script::signature::check_signature_encoding(flags, signature_bytes)?;
 
     #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
     if let Some((collector, global_idx)) = ecdsa_collect {
@@ -1905,7 +1938,8 @@ fn try_verify_p2sh_multisig_fast_path(
         let mut sig_empty = Vec::with_capacity(signatures.len());
         // Reuse sighash when multiple sigs share the same sighash byte (common m-of-n).
         let mut sighash_by_type: Vec<(u8, [u8; 32])> = Vec::new();
-        for sig_bytes in &signatures {
+        // Core order: top signature and last script pubkey first.
+        for sig_bytes in signatures.iter().rev() {
             if sig_bytes.is_empty() {
                 sig_empty.push(true);
                 continue;
@@ -1932,11 +1966,11 @@ fn try_verify_p2sh_multisig_fast_path(
                     h
                 };
             let der_sig = &sig_bytes[..sig_bytes.len() - 1];
-            // Invalid DER / high-S: Core treats the sig as non-matching, not hard-fail
-            // (NULLFAIL applied at resolve when the overall match fails).
+            // Invalid DER / high-S without encoding flags is a non-match.
+            // With DERSIG|LOW_S|STRICTENC, resolve aborts on the tried pair.
             let compact =
                 blvm_secp256k1::ecdsa::ecdsa_der_to_compact(der_sig, strict_der, enforce_low_s);
-            for pubkey_bytes in &pubkeys {
+            for pubkey_bytes in pubkeys.iter().rev() {
                 let gidx = collector.alloc_multisig_trial_index();
                 trial_indices.push(gidx);
                 let Some(compact) = compact.as_ref() else {
@@ -1966,6 +2000,10 @@ fn try_verify_p2sh_multisig_fast_path(
             trial_indices,
             sig_empty,
             nullfail,
+            pubkeys: pubkeys.iter().rev().map(|pk| pk.to_vec()).collect(),
+            signatures: signatures.iter().rev().map(|sig| sig.to_vec()).collect(),
+            flags,
+            witness_v0: false,
         });
         #[cfg(feature = "profile")]
         crate::script_profile::note_arm_p2sh_multisig(0);
@@ -1975,14 +2013,25 @@ fn try_verify_p2sh_multisig_fast_path(
     let mut sig_index = 0;
     let mut valid_sigs = 0u8;
 
-    for pubkey_bytes in pubkeys {
+    for (key_index, pubkey_bytes) in pubkeys.iter().rev().enumerate() {
+        let sigs_left = signatures.len().saturating_sub(sig_index);
+        let keys_left = pubkeys.len() - key_index;
+        if sigs_left > keys_left {
+            break;
+        }
         if sig_index >= signatures.len() {
             break;
         }
-        if signatures[sig_index].is_empty() {
+        let signature_bytes = signatures[signatures.len() - 1 - sig_index];
+        if let Err(e) = signature::check_signature_encoding(flags, signature_bytes) {
+            return Some(Err(e));
+        }
+        if let Err(e) = signature::check_pubkey_encoding(flags, pubkey_bytes, SigVersion::Base) {
+            return Some(Err(e));
+        }
+        if signature_bytes.is_empty() {
             continue;
         }
-        let signature_bytes = &signatures[sig_index];
         let sighash_byte = signature_bytes[signature_bytes.len() - 1];
         let sighash_type = SighashType::from_byte(sighash_byte);
         let sighash = match calculate_transaction_sighash_single_input_ref(
@@ -2116,14 +2165,25 @@ fn try_verify_bare_multisig_fast_path(
     let mut sig_index = 0;
     let mut valid_sigs = 0u8;
 
-    for pubkey_bytes in pubkeys {
+    for (key_index, pubkey_bytes) in pubkeys.iter().rev().enumerate() {
+        let sigs_left = signatures.len().saturating_sub(sig_index);
+        let keys_left = pubkeys.len() - key_index;
+        if sigs_left > keys_left {
+            break;
+        }
         if sig_index >= signatures.len() {
             break;
         }
-        if signatures[sig_index].is_empty() {
+        let signature_bytes = signatures[signatures.len() - 1 - sig_index];
+        if let Err(e) = signature::check_signature_encoding(flags, signature_bytes) {
+            return Some(Err(e));
+        }
+        if let Err(e) = signature::check_pubkey_encoding(flags, pubkey_bytes, SigVersion::Base) {
+            return Some(Err(e));
+        }
+        if signature_bytes.is_empty() {
             continue;
         }
-        let signature_bytes = &signatures[sig_index];
         let sighash_byte = signature_bytes[signature_bytes.len() - 1];
         let sighash_type = SighashType::from_byte(sighash_byte);
         let sighash = match calculate_transaction_sighash_single_input_ref(
@@ -2268,14 +2328,8 @@ fn verify_p2sh_p2pkh_redeem(
     let der_sig = &signature_bytes[..signature_bytes.len() - 1];
     let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
     let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
-    if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
-        return Ok(false);
-    }
-    crate::script::signature::reject_strictenc(
-        flags,
-        signature_bytes[signature_bytes.len() - 1],
-        pubkey_bytes,
-    )?;
+    crate::script::signature::check_pubkey_encoding(flags, pubkey_bytes, SigVersion::Base)?;
+    crate::script::signature::check_signature_encoding(flags, signature_bytes)?;
     #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
     if let Some((collector, global_idx)) = ecdsa_collect {
         // Default-on; set BLVM_P2SH_P2PKH_SOA=0 to disable.
@@ -2625,11 +2679,8 @@ fn finish_p2wpkh_ecdsa(
     let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
     let sighash_byte = signature_bytes[signature_bytes.len() - 1];
 
-    if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
-        return Ok(false);
-    }
-
-    crate::script::signature::reject_strictenc(flags, sighash_byte, pubkey_bytes)?;
+    crate::script::signature::check_pubkey_encoding(flags, pubkey_bytes, SigVersion::WitnessV0)?;
+    crate::script::signature::check_signature_encoding(flags, signature_bytes)?;
 
     #[cfg(all(feature = "production", feature = "blvm-secp256k1"))]
     if let Some((collector, global_idx)) = ecdsa_collect {
@@ -2735,7 +2786,7 @@ pub(crate) fn verify_p2wpkh_inline_ref(
     let Some(pubkey_bytes) = witness.get(1) else {
         return Ok(false);
     };
-    if (pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65) || signature_bytes.is_empty() {
+    if pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65 {
         return Ok(false);
     }
     if signature_bytes.len() > MAX_SCRIPT_ELEMENT_SIZE
@@ -2748,6 +2799,16 @@ pub(crate) fn verify_p2wpkh_inline_ref(
     let sha256_hash = OptimizedSha256::new().hash(pubkey_bytes);
     let pubkey_hash = Ripemd160::digest(sha256_hash);
     if &pubkey_hash[..] != expected_hash {
+        return Ok(false);
+    }
+
+    signature::check_eval_checksig_encoding(
+        flags,
+        signature_bytes,
+        pubkey_bytes,
+        SigVersion::WitnessV0,
+    )?;
+    if signature_bytes.is_empty() {
         return Ok(false);
     }
 
@@ -2883,7 +2944,7 @@ pub(crate) fn verify_p2wpkh_in_p2sh_inline_ref(
     let Some(pubkey_bytes) = witness.get(1) else {
         return Ok(false);
     };
-    if (pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65) || signature_bytes.is_empty() {
+    if pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65 {
         return Ok(false);
     }
     if signature_bytes.len() > MAX_SCRIPT_ELEMENT_SIZE
@@ -2895,6 +2956,16 @@ pub(crate) fn verify_p2wpkh_in_p2sh_inline_ref(
     let pubkey_sha256 = OptimizedSha256::new().hash(pubkey_bytes);
     let pubkey_hash = Ripemd160::digest(pubkey_sha256);
     if &pubkey_hash[..] != expected_pubkey_hash {
+        return Ok(false);
+    }
+
+    signature::check_eval_checksig_encoding(
+        flags,
+        signature_bytes,
+        pubkey_bytes,
+        SigVersion::WitnessV0,
+    )?;
+    if signature_bytes.is_empty() {
         return Ok(false);
     }
 
@@ -3060,14 +3131,12 @@ fn try_collect_witness_ecdsa(
     let der_sig = &signature_bytes[..signature_bytes.len() - 1];
     let strict_der = flags & flags::SCRIPT_VERIFY_DERSIG != 0;
     let enforce_low_s = flags & flags::SCRIPT_VERIFY_LOW_S != 0;
-    if strict_der && !crate::bip_validation::is_strict_der(signature_bytes).unwrap_or(false) {
-        return Some(Ok(false));
+    if let Err(err) =
+        crate::script::signature::check_pubkey_encoding(flags, pubkey_bytes, SigVersion::WitnessV0)
+    {
+        return Some(Err(err));
     }
-    if let Err(err) = crate::script::signature::reject_strictenc(
-        flags,
-        signature_bytes[signature_bytes.len() - 1],
-        pubkey_bytes,
-    ) {
+    if let Err(err) = crate::script::signature::check_signature_encoding(flags, signature_bytes) {
         return Some(Err(err));
     }
     let compact =
@@ -3378,7 +3447,7 @@ pub(crate) fn try_verify_p2wsh_fast_path(
                 let mut sig_empty = Vec::with_capacity(signatures.len());
                 // Reuse BIP143 sighash when multiple sigs share sighash byte (common m-of-n).
                 let mut sighash_by_type: Vec<(u8, [u8; 32])> = Vec::new();
-                for sig_bytes in &signatures {
+                for sig_bytes in signatures.iter().rev() {
                     if sig_bytes.is_empty() {
                         sig_empty.push(true);
                         continue;
@@ -3410,7 +3479,7 @@ pub(crate) fn try_verify_p2wsh_fast_path(
                         strict_der,
                         enforce_low_s,
                     );
-                    for pubkey_bytes in &pubkeys {
+                    for pubkey_bytes in pubkeys.iter().rev() {
                         let gidx = collector.alloc_multisig_trial_index();
                         trial_indices.push(gidx);
                         let Some(compact) = compact.as_ref() else {
@@ -3437,6 +3506,10 @@ pub(crate) fn try_verify_p2wsh_fast_path(
                     trial_indices,
                     sig_empty,
                     nullfail,
+                    pubkeys: pubkeys.iter().rev().map(|pk| pk.to_vec()).collect(),
+                    signatures: signatures.iter().rev().map(|sig| sig.to_vec()).collect(),
+                    flags,
+                    witness_v0: true,
                 });
                 #[cfg(feature = "profile")]
                 crate::script_profile::note_arm_p2sh_multisig(0);
@@ -3448,23 +3521,26 @@ pub(crate) fn try_verify_p2wsh_fast_path(
 
             // Pubkeys are script order and signatures are bottom-to-top.
             // CHECKMULTISIG pops the top signature against the last pubkey first.
-            for pubkey_bytes in pubkeys.iter().rev() {
+            for (key_index, pubkey_bytes) in pubkeys.iter().rev().enumerate() {
+                let sigs_left = signatures.len().saturating_sub(sig_index);
+                let keys_left = pubkeys.len() - key_index;
+                if sigs_left > keys_left {
+                    break;
+                }
                 if sig_index >= signatures.len() {
                     break;
                 }
-                let signature_bytes = &signatures[signatures.len() - 1 - sig_index];
+                let signature_bytes = signatures[signatures.len() - 1 - sig_index];
+                if let Err(e) = signature::check_signature_encoding(flags, signature_bytes) {
+                    return Some(Err(e));
+                }
+                if let Err(e) =
+                    signature::check_pubkey_encoding(flags, pubkey_bytes, SigVersion::WitnessV0)
+                {
+                    return Some(Err(e));
+                }
                 if signature_bytes.is_empty() {
                     continue;
-                }
-                if flags & crate::script::flags::SCRIPT_VERIFY_WITNESS_PUBKEYTYPE != 0
-                    && !(pubkey_bytes.len() == 33
-                        && (pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_EVEN
-                            || pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_ODD))
-                {
-                    return Some(Err(ConsensusError::ScriptErrorWithCode {
-                        code: ScriptErrorCode::WitnessPubkeyType,
-                        message: "witness v0 public key must be compressed".into(),
-                    }));
                 }
                 let sighash_byte = signature_bytes[signature_bytes.len() - 1];
                 match crate::transaction_hash::calculate_bip143_sighash_ref(
@@ -4467,9 +4543,6 @@ pub(crate) fn verify_script_with_context_full_ref(
             let Some(pubkey_bytes) = witness_stack.get(1) else {
                 return Ok(false);
             };
-            if signature_bytes.is_empty() {
-                return Ok(false);
-            }
             if pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65 {
                 return Ok(false);
             }
@@ -4481,6 +4554,15 @@ pub(crate) fn verify_script_with_context_full_ref(
             let pubkey_sha256 = OptimizedSha256::new().hash(pubkey_bytes);
             let computed_hash = Ripemd160::digest(pubkey_sha256);
             if &computed_hash[..] != pubkey_hash {
+                return Ok(false);
+            }
+            signature::check_eval_checksig_encoding(
+                flags,
+                signature_bytes,
+                pubkey_bytes,
+                SigVersion::WitnessV0,
+            )?;
+            if signature_bytes.is_empty() {
                 return Ok(false);
             }
             let sighash_byte = signature_bytes[signature_bytes.len() - 1];
@@ -4933,9 +5015,6 @@ pub(crate) fn verify_script_with_context_full_ref(
                     return Ok(false);
                 };
 
-                if signature_bytes.is_empty() {
-                    return Ok(false);
-                }
                 if pubkey_bytes.len() != 33 && pubkey_bytes.len() != 65 {
                     return Ok(false);
                 }
@@ -4944,6 +5023,16 @@ pub(crate) fn verify_script_with_context_full_ref(
                 let pubkey_sha256 = OptimizedSha256::new().hash(pubkey_bytes);
                 let computed_hash = Ripemd160::digest(pubkey_sha256);
                 if &computed_hash[..] != pubkey_hash {
+                    return Ok(false);
+                }
+
+                signature::check_eval_checksig_encoding(
+                    flags,
+                    signature_bytes,
+                    pubkey_bytes,
+                    SigVersion::WitnessV0,
+                )?;
+                if signature_bytes.is_empty() {
                     return Ok(false);
                 }
 
@@ -8686,7 +8775,13 @@ fn execute_opcode_with_context_full(
                     };
                 }
 
-                // Empty signature always fails
+                // Empty signature always fails, after Core encoding checks.
+                signature::check_eval_checksig_encoding(
+                    flags,
+                    &signature_bytes,
+                    &pubkey_bytes,
+                    sigversion,
+                )?;
                 if signature_bytes.is_empty() {
                     return Ok(false);
                 }
@@ -9120,18 +9215,10 @@ fn execute_opcode_with_context_full(
                     if sig_index >= signatures.len() {
                         break;
                     }
-                    if sigversion == SigVersion::WitnessV0
-                        && flags & crate::script::flags::SCRIPT_VERIFY_WITNESS_PUBKEYTYPE != 0
-                        && !(pubkey_bytes.len() == 33
-                            && (pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_EVEN
-                                || pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_ODD))
-                    {
-                        return Err(ConsensusError::ScriptErrorWithCode {
-                            code: ScriptErrorCode::WitnessPubkeyType,
-                            message: "witness v0 public key must be compressed".into(),
-                        });
-                    }
                     let sh_idx = sig_idx_to_sighash_idx[sig_index];
+                    let signature_bytes = &signatures[sig_index];
+                    signature::check_signature_encoding(flags, signature_bytes)?;
+                    signature::check_pubkey_encoding(flags, pubkey_bytes, sigversion)?;
                     // An empty signature is a failed match. It still consumes this
                     // key, and the next iteration can stop before a later signature
                     // is decoded.
@@ -9163,22 +9250,14 @@ fn execute_opcode_with_context_full(
 
                     let signature_bytes = &signatures[sig_index];
 
+                    // Encoding is checked even for an empty signature. Core still
+                    // requires a compressed witness key on the pair it evaluates.
+                    signature::check_signature_encoding(flags, signature_bytes)?;
+                    signature::check_pubkey_encoding(flags, pubkey_bytes, sigversion)?;
                     // An empty signature fails this key. The next key can stop
                     // before a later signature is decoded.
                     if signature_bytes.is_empty() {
                         continue;
-                    }
-                    // Encoding failure aborts the script. It is not "try the next key".
-                    if sigversion == SigVersion::WitnessV0
-                        && flags & crate::script::flags::SCRIPT_VERIFY_WITNESS_PUBKEYTYPE != 0
-                        && !(pubkey_bytes.len() == 33
-                            && (pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_EVEN
-                                || pubkey_bytes[0] == SECP256K1_PUBKEY_COMPRESSED_ODD))
-                    {
-                        return Err(ConsensusError::ScriptErrorWithCode {
-                            code: ScriptErrorCode::WitnessPubkeyType,
-                            message: "witness v0 public key must be compressed".into(),
-                        });
                     }
 
                     let sig_len = signature_bytes.len();
@@ -9271,6 +9350,8 @@ fn execute_opcode_with_context_full(
                         break;
                     }
                     let signature_bytes = &signatures[sig_index];
+                    signature::check_signature_encoding(flags, signature_bytes)?;
+                    signature::check_pubkey_encoding(flags, pubkey_bytes, sigversion)?;
                     if signature_bytes.is_empty() {
                         continue;
                     }

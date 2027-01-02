@@ -35,10 +35,17 @@ pub struct OwnedEcdsaSoA {
 pub struct MultisigPending {
     pub m: u8,
     pub n_pubs: usize,
-    /// Global indices of trials, row-major `sig_j` then `pubkey_i` (interpreter order).
+    /// Global indices of trials, row-major `sig_j` then `pubkey_i` in Core order
+    /// (top signature and last script pubkey first).
     pub trial_indices: Vec<usize>,
     pub sig_empty: Vec<bool>,
     pub nullfail: bool,
+    /// Core-order pubkeys (last script key first).
+    pub pubkeys: Vec<Vec<u8>>,
+    /// Core-order signatures (top stack signature first).
+    pub signatures: Vec<Vec<u8>>,
+    pub flags: u32,
+    pub witness_v0: bool,
 }
 
 /// High bit marks SoA rows that are CHECKMULTISIG trials (failed trials are not block failures).
@@ -488,11 +495,33 @@ pub(crate) fn resolve_multisig_list(
         }
         // Every one of the m signatures has to match. An empty signature
         // stays current and fails against each following key.
+        // Core evaluates the top signature and the last script pubkey first.
         let mut sig_cursor = 0usize;
         let mut valid_sigs = 0u8;
+        let sigversion = if p.witness_v0 {
+            crate::script::SigVersion::WitnessV0
+        } else {
+            crate::script::SigVersion::Base
+        };
         for i in 0..n_pubs {
+            let sigs_left = p.sig_empty.len().saturating_sub(sig_cursor);
+            let keys_left = n_pubs - i;
+            if sigs_left > keys_left {
+                break;
+            }
             if sig_cursor >= p.sig_empty.len() {
                 break;
+            }
+            if i < p.pubkeys.len() && sig_cursor < p.signatures.len() {
+                crate::script::signature::check_signature_encoding(
+                    p.flags,
+                    &p.signatures[sig_cursor],
+                )?;
+                crate::script::signature::check_pubkey_encoding(
+                    p.flags,
+                    &p.pubkeys[i],
+                    sigversion,
+                )?;
             }
             if p.sig_empty[sig_cursor] {
                 continue;
@@ -582,6 +611,10 @@ mod multisig_resolve_tests {
             trial_indices: trials.clone(),
             sig_empty: vec![false, false],
             nullfail: false,
+            pubkeys: vec![vec![0x02; 33]; 3],
+            signatures: vec![vec![0x30, 0x01], vec![0x30, 0x01]],
+            flags: 0,
+            witness_v0: false,
         });
         let mut map = HashMap::new();
         // Core match: pub0×sig0 ok, pub1×sig0 no, pub2×sig0 missing; advance;
@@ -605,6 +638,10 @@ mod multisig_resolve_tests {
             trial_indices: vec![tag(0)],
             sig_empty: vec![false],
             nullfail: true,
+            pubkeys: vec![vec![0x02; 33]],
+            signatures: vec![vec![0x30, 0x01]],
+            flags: 0,
+            witness_v0: false,
         });
         let mut map = HashMap::new();
         map.insert(tag(0), true);
@@ -618,6 +655,10 @@ mod multisig_resolve_tests {
             trial_indices: vec![tag(1)],
             sig_empty: vec![false],
             nullfail: true,
+            pubkeys: vec![vec![0x02; 33]],
+            signatures: vec![vec![0x30, 0x01]],
+            flags: 0,
+            witness_v0: false,
         });
         let map2 = HashMap::new(); // trial false
         assert!(c2.resolve_multisig_pending(&map2).is_err());
@@ -634,6 +675,10 @@ mod multisig_resolve_tests {
             trial_indices: vec![tag(0), tag(1), tag(2), tag(3)],
             sig_empty: vec![false, false],
             nullfail: false,
+            pubkeys: vec![vec![0x02; 33]; 2],
+            signatures: vec![vec![0x30, 0x01], vec![0x30, 0x01]],
+            flags: 0,
+            witness_v0: false,
         });
         let mut map = HashMap::new();
         map.insert(tag(0), true);
@@ -659,6 +704,10 @@ mod multisig_resolve_tests {
                 trial_indices: vec![miss, hit],
                 sig_empty: vec![false],
                 nullfail: false,
+                pubkeys: vec![vec![0x02; 33]; 2],
+                signatures: vec![vec![0x30, 0x01]],
+                flags: 0,
+                witness_v0: false,
             }],
             known: vec![(hit, true)],
         };

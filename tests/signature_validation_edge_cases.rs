@@ -80,9 +80,16 @@ fn test_low_s_requirement() {
         verify_signed(&low_s_der(), 0x01, SCRIPT_VERIFY_LOW_S).unwrap(),
         true
     );
-    assert_eq!(
-        verify_signed(&high_s_der(), 0x01, SCRIPT_VERIFY_LOW_S).unwrap(),
-        false
+    let high = verify_signed(&high_s_der(), 0x01, SCRIPT_VERIFY_LOW_S);
+    assert!(
+        matches!(
+            high,
+            Err(ConsensusError::ScriptErrorWithCode {
+                code: ScriptErrorCode::SigHighS,
+                ..
+            })
+        ),
+        "LOW_S must abort a high-S signature: {high:?}"
     );
 }
 
@@ -92,9 +99,16 @@ fn test_low_s_requirement() {
 /// (when LOW_S flag is enabled)
 #[test]
 fn test_high_s_rejection() {
-    assert_eq!(
-        verify_signed(&high_s_der(), 0x01, SCRIPT_VERIFY_LOW_S).unwrap(),
-        false
+    let high = verify_signed(&high_s_der(), 0x01, SCRIPT_VERIFY_LOW_S);
+    assert!(
+        matches!(
+            high,
+            Err(ConsensusError::ScriptErrorWithCode {
+                code: ScriptErrorCode::SigHighS,
+                ..
+            })
+        ),
+        "LOW_S must abort a high-S signature: {high:?}"
     );
     assert_eq!(verify_signed(&high_s_der(), 0x01, 0).unwrap(), true);
 }
@@ -258,9 +272,16 @@ fn test_combined_signature_flags() {
         .unwrap(),
         true
     );
-    assert_eq!(
-        verify_signed(&high, 0x01, SCRIPT_VERIFY_LOW_S | SCRIPT_VERIFY_STRICTENC).unwrap(),
-        false
+    let high_strict = verify_signed(&high, 0x01, SCRIPT_VERIFY_LOW_S | SCRIPT_VERIFY_STRICTENC);
+    assert!(
+        matches!(
+            high_strict,
+            Err(ConsensusError::ScriptErrorWithCode {
+                code: ScriptErrorCode::SigHighS,
+                ..
+            })
+        ),
+        "LOW_S|STRICTENC must abort a high-S signature: {high_strict:?}"
     );
     let undefined = verify_signed(&low, 0x00, SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_STRICTENC);
     assert!(

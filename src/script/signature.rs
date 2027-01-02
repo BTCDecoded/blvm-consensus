@@ -54,6 +54,108 @@ where
 
 // ---------- core verifier ----------
 
+/// secp256k1 order / 2, big-endian. S above this is high.
+const SECP256K1_HALF_ORDER: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
+];
+
+fn encoding_requires_der(flags: u32) -> bool {
+    flags
+        & (super::flags::SCRIPT_VERIFY_DERSIG
+            | super::flags::SCRIPT_VERIFY_LOW_S
+            | super::flags::SCRIPT_VERIFY_STRICTENC)
+        != 0
+}
+
+fn is_compressed_pubkey(pubkey_bytes: &[u8]) -> bool {
+    pubkey_bytes.len() == 33
+        && (pubkey_bytes[0] == crate::SECP256K1_PUBKEY_COMPRESSED_EVEN
+            || pubkey_bytes[0] == crate::SECP256K1_PUBKEY_COMPRESSED_ODD)
+}
+
+/// True when a strict-DER signature has S <= n/2. Non-DER returns false.
+fn is_low_s(signature_bytes: &[u8]) -> Result<bool> {
+    if !crate::bip_validation::is_strict_der(signature_bytes)? {
+        return Ok(false);
+    }
+    let len_r = signature_bytes[3] as usize;
+    let len_s = signature_bytes[5 + len_r] as usize;
+    let s_bytes = &signature_bytes[6 + len_r..6 + len_r + len_s];
+    let mut s = s_bytes;
+    while s.len() > 1 && s[0] == 0 {
+        s = &s[1..];
+    }
+    if s.len() > 32 {
+        return Ok(false);
+    }
+    let mut padded = [0u8; 32];
+    padded[32 - s.len()..].copy_from_slice(s);
+    Ok(padded <= SECP256K1_HALF_ORDER)
+}
+
+/// Core `CheckSignatureEncoding`. An empty signature is valid encoding.
+pub(crate) fn check_signature_encoding(flags: u32, signature_bytes: &[u8]) -> Result<()> {
+    if signature_bytes.is_empty() {
+        return Ok(());
+    }
+    if encoding_requires_der(flags) && !crate::bip_validation::is_strict_der(signature_bytes)? {
+        return Err(crate::error::ConsensusError::ScriptErrorWithCode {
+            code: crate::error::ScriptErrorCode::SigDer,
+            message: "non-DER signature".into(),
+        });
+    }
+    if flags & super::flags::SCRIPT_VERIFY_LOW_S != 0 && !is_low_s(signature_bytes)? {
+        return Err(crate::error::ConsensusError::ScriptErrorWithCode {
+            code: crate::error::ScriptErrorCode::SigHighS,
+            message: "signature is high-S".into(),
+        });
+    }
+    if flags & super::flags::SCRIPT_VERIFY_STRICTENC != 0 {
+        let sighash_byte = signature_bytes[signature_bytes.len() - 1];
+        let base_sighash = sighash_byte & !crate::taproot::SIGHASH_ANYONECANPAY;
+        if !(crate::taproot::SIGHASH_ALL..=crate::taproot::SIGHASH_SINGLE).contains(&base_sighash) {
+            return Err(crate::error::ConsensusError::ScriptErrorWithCode {
+                code: crate::error::ScriptErrorCode::SigHashType,
+                message: "undefined sighash type under STRICTENC".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Core `EvalChecksig` encoding: signature first, then public key.
+/// An empty signature is valid encoding; the public key is still checked.
+pub(crate) fn check_eval_checksig_encoding(
+    flags: u32,
+    signature_bytes: &[u8],
+    pubkey_bytes: &[u8],
+    sigversion: SigVersion,
+) -> Result<()> {
+    check_signature_encoding(flags, signature_bytes)?;
+    check_pubkey_encoding(flags, pubkey_bytes, sigversion)
+}
+
+/// Core `CheckPubKeyEncoding`.
+pub(crate) fn check_pubkey_encoding(
+    flags: u32,
+    pubkey_bytes: &[u8],
+    sigversion: SigVersion,
+) -> Result<()> {
+    reject_strictenc_pubkey(flags, pubkey_bytes)?;
+    if flags & super::flags::SCRIPT_VERIFY_WITNESS_PUBKEYTYPE != 0
+        && sigversion == SigVersion::WitnessV0
+        && !is_compressed_pubkey(pubkey_bytes)
+    {
+        return Err(crate::error::ConsensusError::ScriptErrorWithCode {
+            code: crate::error::ScriptErrorCode::WitnessPubkeyType,
+            message: "witness v0 public key must be compressed".into(),
+        });
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 pub(crate) fn reject_strictenc(flags: u32, sighash_byte: u8, pubkey_bytes: &[u8]) -> Result<()> {
     if flags & super::flags::SCRIPT_VERIFY_STRICTENC == 0 {
         return Ok(());
@@ -89,6 +191,7 @@ pub(crate) fn reject_strictenc_pubkey(flags: u32, pubkey_bytes: &[u8]) -> Result
 
 /// STRICTENC requires a DER signature and a defined hashtype. An empty signature
 /// is a failed check, not an encoding error.
+#[allow(dead_code)]
 pub(crate) fn reject_strictenc_signature(flags: u32, signature_bytes: &[u8]) -> Result<()> {
     if flags & super::flags::SCRIPT_VERIFY_STRICTENC == 0 || signature_bytes.is_empty() {
         return Ok(());
@@ -126,39 +229,15 @@ pub(crate) fn verify_signature(
     sigversion: SigVersion,
 ) -> Result<bool> {
     let _ = (height, network);
-    reject_strictenc_pubkey(flags, pubkey_bytes)?;
+    check_pubkey_encoding(flags, pubkey_bytes, sigversion)?;
     if signature_bytes.is_empty() {
         return Ok(false);
     }
-    reject_strictenc_signature(flags, signature_bytes)?;
+    check_signature_encoding(flags, signature_bytes)?;
     let sig_len = signature_bytes.len();
-    let sighash_byte = signature_bytes[sig_len - 1];
     let der_sig = &signature_bytes[..sig_len - 1];
 
-    // The flag is the decision. BIP66's height gate belongs to the caller that
-    // sets SCRIPT_VERIFY_DERSIG. Checking the height again drops the flag at
-    // regtest height 0, where the buried deployment has not started.
-    if flags & super::flags::SCRIPT_VERIFY_DERSIG != 0
-        && !crate::bip_validation::is_strict_der(signature_bytes)?
-    {
-        return Err(crate::error::ConsensusError::ScriptErrorWithCode {
-            code: crate::error::ScriptErrorCode::SigDer,
-            message: "non-DER signature".into(),
-        });
-    }
-
-    reject_strictenc(flags, sighash_byte, pubkey_bytes)?;
-
-    if (flags & super::flags::SCRIPT_VERIFY_WITNESS_PUBKEYTYPE) != 0
-        && sigversion == SigVersion::WitnessV0
-        && !(pubkey_bytes.len() == 33
-            && (pubkey_bytes[0] == crate::SECP256K1_PUBKEY_COMPRESSED_EVEN
-                || pubkey_bytes[0] == crate::SECP256K1_PUBKEY_COMPRESSED_ODD))
-    {
-        return Ok(false);
-    }
-
-    let strict_der = flags & super::flags::SCRIPT_VERIFY_DERSIG != 0;
+    let strict_der = encoding_requires_der(flags);
     let enforce_low_s = flags & super::flags::SCRIPT_VERIFY_LOW_S != 0;
 
     #[cfg(feature = "blvm-secp256k1")]
@@ -199,7 +278,10 @@ pub(crate) fn verify_signature(
             let mut normalized = signature;
             normalized.normalize_s();
             if before != normalized.serialize_compact() {
-                return Ok(false);
+                return Err(crate::error::ConsensusError::ScriptErrorWithCode {
+                    code: crate::error::ScriptErrorCode::SigHighS,
+                    message: "signature is high-S".into(),
+                });
             }
         }
 
