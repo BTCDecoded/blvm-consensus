@@ -1386,6 +1386,47 @@ fn test_unknown_opcode_comprehensive() {
 }
 
 #[test]
+fn reserved_opcodes_fail_only_when_executed() {
+    let executed_return = eval_script(&[OP_1, OP_RETURN], &mut Vec::new(), 0, SigVersion::Base);
+    assert!(!executed_return.unwrap());
+
+    let skipped_return = eval_script(
+        &[OP_0, OP_IF, OP_RETURN, OP_ENDIF, OP_1],
+        &mut Vec::new(),
+        0,
+        SigVersion::Base,
+    );
+    assert!(skipped_return.unwrap());
+
+    let executed_ba = eval_script(&[0xba], &mut Vec::new(), 0, SigVersion::Base);
+    assert!(!executed_ba.unwrap());
+
+    let skipped_ba = eval_script(
+        &[OP_0, OP_IF, 0xba, OP_ENDIF, OP_1],
+        &mut Vec::new(),
+        0,
+        SigVersion::Base,
+    );
+    assert!(skipped_ba.unwrap());
+
+    let skipped_ff = eval_script(
+        &[OP_0, OP_IF, 0xff, OP_ENDIF, OP_1],
+        &mut Vec::new(),
+        0,
+        SigVersion::Base,
+    );
+    assert!(skipped_ff.unwrap());
+}
+
+#[test]
+fn tapscript_op_success_is_bb_through_fe_not_ba_or_ff() {
+    assert!(is_op_success(0xbb));
+    assert!(is_op_success(0xfe));
+    assert!(!is_op_success(0xba));
+    assert!(!is_op_success(0xff));
+}
+
+#[test]
 fn test_verify_signature_invalid_pubkey() {
     let secp = signature::new_secp();
     let invalid_pubkey = vec![0x00]; // Invalid pubkey

@@ -342,13 +342,13 @@ pub fn check_bip54_timewarp(
     }
 }
 
-/// BIP54: reject non-coinbase txs with witness-stripped size exactly 64 bytes.
+/// BIP54: reject any transaction whose witness-stripped size is exactly 64 bytes.
 #[cfg_attr(
     feature = "spec-lock",
     spec_locked("5.4.9", "CheckBip54TxStrippedSize")
 )]
 pub fn check_bip54_tx_stripped_size(tx: &Transaction) -> bool {
-    is_coinbase(tx) || crate::transaction::calculate_transaction_size(tx) != 64
+    crate::transaction::calculate_transaction_size(tx) != 64
 }
 
 /// BIP54 per-transaction sigop cap (≤ 2,500 for non-coinbase when active).
@@ -477,7 +477,7 @@ pub(crate) fn check_bip34_ref(
 }
 
 pub(crate) fn check_bip54_tx_stripped_size_ref(tx: blvm_primitives::TxRef<'_>) -> bool {
-    tx.is_coinbase() || tx.stripped_size() != 64
+    tx.stripped_size() != 64
 }
 
 pub(crate) fn check_bip54_sigop_limit_ref<U: crate::utxo_overlay::UtxoLookup>(
