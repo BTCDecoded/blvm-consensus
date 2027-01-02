@@ -1326,12 +1326,27 @@ fn test_connect_rejects_bip54_64_byte_coinbase() {
         64,
         "BIP54 64-byte coinbase fixture must stay exactly 64 bytes stripped"
     );
-    let mut block = block_with_txs(vec![coinbase], 1_231_006_505);
+    let mut block = block_with_txs(vec![coinbase.clone()], 1_231_006_505);
     let ctx = ctx_bip54_active(activation);
     let (result, _, _) = connect_with_ctx(&mut block, UtxoSet::default(), height, &ctx).unwrap();
     assert!(
         matches!(result, ValidationResult::Invalid(ref r) if r.contains("64 bytes")),
         "expected BIP54 64-byte coinbase rejection, got {result:?}"
+    );
+
+    // Inactive BIP54 must not reject the same 64-byte coinbase.
+    let mut block_inactive = block_with_txs(vec![coinbase], 1_231_006_505);
+    let ctx_inactive = BlockValidationContext::for_network(Network::Mainnet);
+    let (result_inactive, _, _) = connect_with_ctx(
+        &mut block_inactive,
+        UtxoSet::default(),
+        height,
+        &ctx_inactive,
+    )
+    .unwrap();
+    assert!(
+        matches!(result_inactive, ValidationResult::Valid),
+        "expected acceptance when BIP54 is inactive, got {result_inactive:?}"
     );
 }
 

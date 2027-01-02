@@ -261,6 +261,100 @@ fn test_get_transaction_sigop_count_for_bip54_uses_accurate_counting() {
 }
 
 #[test]
+fn test_bip54_sigop_count_includes_p2sh_redeem_and_excludes_outputs_and_witness() {
+    // Extra coverage from #124, by MeABzZz. BIP54 counts scriptSig, prevout,
+    // and P2SH redeem scripts. It does not count outputs or witness scripts.
+    let prevout_bare = OutPoint {
+        hash: [0x11; 32],
+        index: 0,
+    };
+    let prevout_p2sh = OutPoint {
+        hash: [0x22; 32],
+        index: 0,
+    };
+    let prevout_p2wpkh = OutPoint {
+        hash: [0x33; 32],
+        index: 0,
+    };
+
+    let redeem = vec![OP_3, OP_1, OP_1, OP_1, OP_3, OP_CHECKMULTISIG];
+    let p2sh_spk = p2sh_scriptpubkey(&redeem);
+    let mut p2sh_scriptsig = vec![redeem.len() as u8];
+    p2sh_scriptsig.extend_from_slice(&redeem);
+
+    let mut p2wpkh_spk = vec![OP_0, PUSH_20_BYTES];
+    p2wpkh_spk.extend_from_slice(&[0xaa; 20]);
+
+    let mut utxo_set = UtxoSet::default();
+    utxo_set.insert(
+        prevout_bare,
+        Arc::new(UTXO {
+            value: 10_000,
+            script_pubkey: vec![OP_CHECKSIG; 5].into(),
+            height: 1,
+            is_coinbase: false,
+        }),
+    );
+    utxo_set.insert(
+        prevout_p2sh,
+        Arc::new(UTXO {
+            value: 10_000,
+            script_pubkey: p2sh_spk.into(),
+            height: 1,
+            is_coinbase: false,
+        }),
+    );
+    utxo_set.insert(
+        prevout_p2wpkh,
+        Arc::new(UTXO {
+            value: 10_000,
+            script_pubkey: p2wpkh_spk.into(),
+            height: 1,
+            is_coinbase: false,
+        }),
+    );
+
+    let tx = Transaction {
+        version: 2,
+        inputs: vec![
+            TransactionInput {
+                prevout: prevout_bare,
+                script_sig: vec![OP_CHECKSIG; 2].into(),
+                sequence: 0xffffffff,
+            },
+            TransactionInput {
+                prevout: prevout_p2sh,
+                script_sig: p2sh_scriptsig.into(),
+                sequence: 0xffffffff,
+            },
+            TransactionInput {
+                prevout: prevout_p2wpkh,
+                script_sig: vec![].into(),
+                sequence: 0xffffffff,
+            },
+        ]
+        .into(),
+        outputs: vec![TransactionOutput {
+            value: 25_000,
+            script_pubkey: vec![OP_CHECKSIG; 2_501].into(),
+        }]
+        .into(),
+        lock_time: 0,
+    };
+
+    let witnesses: Vec<Witness> = vec![vec![], vec![], vec![vec![0u8; 71], vec![0x02; 33]]];
+    let count = get_transaction_sigop_count_for_bip54(
+        &tx,
+        &utxo_set,
+        Some(&witnesses),
+        SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_WITNESS,
+    )
+    .unwrap();
+    // 2 scriptSig + 5 prevout + 3 P2SH redeem. Outputs and witness add nothing.
+    assert_eq!(count, 10);
+}
+
+#[test]
 fn test_count_sigops_accurate_multisig_uses_op_n() {
     let script = vec![OP_3, OP_1, OP_1, OP_1, OP_3, OP_CHECKMULTISIG];
     assert_eq!(count_sigops_in_script(&script, true), 3);
