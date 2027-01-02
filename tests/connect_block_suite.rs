@@ -1624,10 +1624,9 @@ fn test_bip54_sigop_count_exceeds_limit() {
             is_coinbase: false,
         }),
     );
-    let count = blvm_consensus::sigop::get_transaction_sigop_count_for_bip54(
-        &spend, &utxos, None, 0,
-    )
-    .expect("sigop count");
+    let count =
+        blvm_consensus::sigop::get_transaction_sigop_count_for_bip54(&spend, &utxos, None, 0)
+            .expect("sigop count");
     assert!(
         count > BIP54_MAX_SIGOPS_PER_TX,
         "expected >2500 sigops for BIP54 fixture, got {count}"
